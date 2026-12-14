@@ -8,7 +8,6 @@
 // than MAX_OUT_BYTES of output each end that handler's worker (or child) and mark that handler's result, while the others run to
 // the end. The dispatcher never throws out of runHandlers().
 import { readFileSync, readdirSync, writeFileSync, unlinkSync, mkdirSync, statSync, renameSync, appendFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +15,8 @@ import { Worker } from 'node:worker_threads';
 import { selectHandlers } from './dispatch-match.mjs';
 import { mergeResults } from './dispatch-merge.mjs';
 import { redact } from './redact.mjs';
-import { heldDir } from './dispatch-held.mjs';
+import { heldDir, hasLiveFiles } from './dispatch-held.mjs';
+import { stateRoot } from './dispatch-state.mjs';
 
 /** A handler's stdout (and, separately, its stderr) past this many bytes ends the handler: its result is a crash, not a reply. */
 export const MAX_OUT_BYTES = 3 * 1024 * 1024;
@@ -66,11 +66,9 @@ export function forceExit(code) {
 // A dispatcher the V8 worker abort (nodejs/node#67550) or a kill ends leaves no JS behind. So each dispatcher writes one small file
 // before it starts the handlers and removes it when it has printed its reply; the next dispatcher's post-reply step turns a marker
 // whose process is gone (or very old) into a hook-timing row `{ hook: "dispatch-aborted", via: "dispatch", outcome: "aborted" }`.
-// `node scripts/hook-timing.mjs` counts those. The state root is resolved the way context.mjs stateRootPath() does, and
+// `node scripts/hook-timing.mjs` counts those. The state root (dispatch-state.mjs) is resolved the way context.mjs stateRootPath() does, and
 // tests/dispatch-worker-safety.test.mjs checks the two agree.
-export function stateRoot(env = process.env) {
-  return env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');
-}
+export { stateRoot };
 export function inflightDir(env = process.env) {
   return join(stateRoot(env), 'telemetry', 'dispatch-inflight');
 }
@@ -497,7 +495,7 @@ async function addHandover(payload, results, env) {
     const sid = payload && payload.session_id;
     if (typeof sid !== 'string' || !sid) return;
     const root = stateRoot(env);
-    try { if (readdirSync(heldDir(root, sid)).length === 0) return; } catch { return; } // nothing held for this session: no import
+    try { if (!hasLiveFiles(readdirSync(heldDir(root, sid)))) return; } catch { return; } // nothing to hand over for this session: no import
     if (results.some((r) => r.exit === 2 || /"decision"\s*:\s*"block"/.test(r.stdout || ''))) return;
     const { takeHeld } = await import('./notice-gate.mjs');
     const othersChars = results.reduce((n, r) => n + (r.stdout || '').length, 0);

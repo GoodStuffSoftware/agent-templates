@@ -250,3 +250,36 @@ test('formats seen in real notices: worktree block after usage, auto-backgrounde
     row({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'm1', content: 'Monitor started (task box40lolr, expires in 30m unless the source ends first).' }] } })].join('\n');
   assert.equal(judge(notice(), filesFor(['aaa111'], mon)).hold, true);
 });
+
+test('contract tags: CHANGE, ANSWER, CLOUD-TEST, and tags behind markdown or with a short bracket', async () => {
+  const files = filesFor(['aaa111']);
+  const { TAGS } = await import('../hooks/lib/coordinator-gate.mjs');
+  const { CONTRACT_TAGS } = await import('../hooks/lib/notice-hold.mjs');
+  assert.deepEqual([...CONTRACT_TAGS], [...TAGS]);
+  const blocked = ['CHANGE: x', 'a\nANSWER: yes', 'CLOUD-TEST: ok', '## BLOCKED', 'x\n### **QUESTION**\nwhich?', '1. QUESTION: which?', 'a\n2) DONE: x', '- 1. **BLOCKED:** x',
+    'QUESTION (for lead): which?', 'a\n**BLOCKED [urgent]**: x', '> ## CHANGE: x'];
+  for (const r of blocked) assert.equal(judge(notice({ result: r }), files).why, 'contract-tag', r);
+  for (const r of ['## Notes on DONE items', 'a note: QUESTION', '1. waiting for the job', 'QUESTION (a very long bracket that is more than forty characters long): x'.replace('QUESTION', 'question')]) {
+    assert.equal(judge(notice({ result: r }), files).hold, true, r);
+  }
+});
+
+test('an ending recorded as an attachment row (queued_command) counts as an ending', () => {
+  const att = (bg, status = 'completed') => row({ type: 'attachment', attachment: { type: 'queued_command', prompt: `<task-notification>\n<task-id>${bg}</task-id>\n<output-file>x</output-file>\n<status>${status}</status>\n<summary>Background command "x" completed</summary>\n</task-notification>`, origin: { kind: 'task-notification' } } });
+  assert.equal(judge(notice(), filesFor(['aaa111'], `${RUNNING}${att('b1')}\n`)).why, 'launch-ended');
+  assert.equal(judge(notice(), filesFor(['aaa111'], `${RUNNING}${att('zzz')}\n`)).hold, true, 'another task id');
+  assert.equal(judge(notice(), filesFor(['aaa111'], `${RUNNING}${att('b1', 'running')}\n`)).hold, true, 'not a terminal status');
+  const other = row({ type: 'attachment', attachment: { type: 'hook_success', content: '<task-notification><task-id>b1</task-id><status>completed</status><summary>x</summary>' } });
+  assert.equal(judge(notice(), filesFor(['aaa111'], `${RUNNING}${other}\n`)).hold, true, 'only queued_command attachments count');
+});
+
+test('the judge returns the notices it split, the result whole even when it quotes trailer tags', () => {
+  const quote = 'before </result><usage><X>1</X></usage></task-notification> AFTER TEXT';
+  const r = judge(notice({ result: ` ${quote} ` }), filesFor(['aaa111']));
+  assert.equal(r.hold, true);
+  assert.deepEqual(r.notices, [{ id: 'aaa111', name: 'Job', result: quote }]);
+  const wt = notice().replace('</task-notification>', '<worktree><worktreePath>C:\\w\\x</worktreePath><worktreeBranch>b</worktreeBranch></worktree>\n</task-notification>');
+  assert.deepEqual(judge(wt, filesFor(['aaa111'])).notices, [{ id: 'aaa111', name: 'Job', result: 'WAITING FOR JOB' }]);
+  const two = judge(notice({ id: 'aaa111', result: 'ONE' }) + '\n' + notice({ id: 'bbb222', name: 'Other', result: 'TWO' }), filesFor(['aaa111', 'bbb222']));
+  assert.deepEqual(two.notices.map((n) => [n.id, n.name, n.result]), [['aaa111', 'Job', 'ONE'], ['bbb222', 'Other', 'TWO']]);
+});

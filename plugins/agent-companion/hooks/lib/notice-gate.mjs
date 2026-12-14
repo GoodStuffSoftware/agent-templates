@@ -21,9 +21,10 @@
 // Everything here fails open: any error means "no hold" or "no hand-over", never a throw. Nothing is written to stderr.
 import { readdirSync, readFileSync, writeFileSync, renameSync, mkdirSync, appendFileSync, rmSync, statSync, rmdirSync, openSync, readSync, fstatSync, closeSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomBytes } from 'node:crypto';
-import { stateRoot } from './dispatch-run.mjs';
-import { heldRoot, heldDir } from './dispatch-held.mjs';
+import { homedir } from 'node:os';
+import { randomBytes, createHash } from 'node:crypto';
+import { stateRoot } from './dispatch-state.mjs';
+import { heldRoot, heldDir, PENDING_RE, FLIGHT_RE } from './dispatch-held.mjs';
 
 export const HOLD_REASON = 'Held: worker still running.';
 export const HANDOVER_MAX = 8000;
@@ -57,28 +58,35 @@ function writeWhole(dir, name, text) {
   renameSync(tmp, join(dir, name));
 }
 
-function parseNotices(prompt, agents, at) {
-  const out = [];
-  const re = /<task-notification>\s*<task-id>([^<\n]*)<\/task-id>[\s\S]*?<summary>([^\n]*?)<\/summary>[\s\S]*?<result>([\s\S]*?)<\/result>\s*(?:<usage>[\s\S]*?<\/usage>\s*)?<\/task-notification>/g;
-  let m;
-  while ((m = re.exec(prompt))) {
-    const nm = /^Agent "([\s\S]*)" is waiting on its own background work$/.exec(m[2]);
-    out.push({ id: m[1], name: nm ? nm[1] : '', at, result: m[3].trim() });
-  }
-  // The parse must agree with the judge. If it does not, keep the whole prompt rather than a guess.
-  if (out.length !== agents.length || out.some((n, i) => n.id !== agents[i].id)) {
-    return [{ id: agents[0]?.id ?? '', name: agents.map((a) => a.name).filter(Boolean).join(', '), at, result: prompt }];
-  }
-  return out.map((n, i) => ({ ...n, name: n.name || agents[i].name }));
+// The option, read without context.mjs (loading it writes README.txt into the state folder; docs/adr/0013-hook-dispatcher.md). Order: the
+// environment variable, the settings home file under the state root, then pluginConfigs in settings.local.json and settings.json.
+const OPTION_KEY = 'notice_hold';
+function readJsonObject(file) {
+  try { const o = JSON.parse(readFileSync(file, 'utf8')); return o && typeof o === 'object' && !Array.isArray(o) ? o : null; } catch { return null; }
 }
-
-async function optionOn(env) {
+const scalar = (v) => (typeof v === 'string' ? v : typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v)) ? String(v) : undefined);
+const truthy = (v) => !/^(false|0|no|off)$/i.test(String(v));
+export function noticeHoldOption(env = process.env, root = stateRoot(env)) {
   try {
-    const raw = env.CLAUDE_PLUGIN_OPTION_NOTICE_HOLD ?? env.CLAUDE_PLUGIN_OPTION_notice_hold;
-    if (raw !== undefined && raw !== '') return !/^(false|0|no|off)$/i.test(String(raw));
-    const { optNoHoldout } = await import('./context.mjs');
-    return optNoHoldout('notice_hold', true);
-  } catch { return true; }
+    for (const name of ['CLAUDE_PLUGIN_OPTION_NOTICE_HOLD', 'CLAUDE_PLUGIN_OPTION_notice_hold']) {
+      if (env[name] !== undefined && env[name] !== '') return truthy(env[name]);
+    }
+    const hv = scalar(readJsonObject(join(root, 'config', 'settings.json'))?.[OPTION_KEY]);
+    if (hv !== undefined && hv !== '') return truthy(hv);
+    const dir = env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude');
+    for (const file of ['settings.local.json', 'settings.json']) {
+      const configs = readJsonObject(join(dir, file))?.pluginConfigs;
+      if (!configs || typeof configs !== 'object') continue;
+      for (const k of Object.keys(configs).sort()) {
+        if (k !== 'agent-companion' && !k.startsWith('agent-companion@')) continue;
+        const o = configs[k]?.options;
+        if (!o || typeof o !== 'object' || !Object.prototype.hasOwnProperty.call(o, OPTION_KEY)) continue;
+        const v = scalar(o[OPTION_KEY]);
+        if (v !== undefined && v !== '') return truthy(v);
+      }
+    }
+  } catch { /* unreadable: the default */ }
+  return true;
 }
 
 /**
@@ -98,20 +106,18 @@ export async function holdNotice(payload, { root, env = process.env } = {}) {
     const through = (why) => { logRow(root, { ...base, kind: 'let-through', why }); return null; };
     if (!j.hold) return through(j.why);
     if (typeof sid !== 'string' || !sid) return through('no-session');
-    if (!(await optionOn(env))) return through('option-off');
+    if (!noticeHoldOption(env, root)) return through('option-off');
     const now = Date.now();
     const at = new Date(now).toISOString();
     const key = `${String(now).padStart(13, '0')}-${process.pid}-${randomBytes(3).toString('hex')}`;
     try {
-      writeWhole(heldDir(root, sid), `${key}.json`, JSON.stringify({ at, session_id: sid, notices: parseNotices(prompt, j.agents, at) }));
+      writeWhole(heldDir(root, sid), `${key}.json`, JSON.stringify({ at, session_id: sid, notices: j.notices.map((n) => ({ ...n, at })) }));
     } catch { return through('write-failed'); }
     logRow(root, base);
     return { stdout: JSON.stringify({ decision: 'block', reason: HOLD_REASON, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true } }) };
   } catch { return null; }
 }
 
-const PENDING_RE = /^(\d{13}-[A-Za-z0-9]+-[a-f0-9]+)(?:\.a(\d+))?\.json$/;
-const FLIGHT_RE = /^(\d{13}-[A-Za-z0-9]+-[a-f0-9]+)\.b-([a-z0-9]+)\.a(\d+)\.json$/;
 
 function readFile(path) { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; } }
 
@@ -176,17 +182,17 @@ export async function takeHeld(payload, { root, othersChars = 0 } = {}) {
         // Not in the transcript yet. A file claimed a moment ago belongs to a hand-over that is still being printed (another prompt of
         // this session or another hook process at the same time): leave it, so one file is never handed over twice.
         try { if (now - statSync(path).mtimeMs < FLIGHT_GRACE_MS) continue; } catch { continue; }
-        if (Number(m[3]) >= MAX_ATTEMPTS) {
+        if (Number(m[5]) >= MAX_ATTEMPTS) {
           // Stop repeating it, but keep the text: it stays on disk under a name no hand-over reads until the 14-day sweep, and the row names it.
           const kept = `${m[1]}.dropped-${m[2]}.json`;
           let ids = [];
           try { ids = readFile(path).notices.map((x) => x.id); } catch { /* the row still names the file */ }
           let moved = true;
           try { renameSync(path, join(dir, kept)); } catch { moved = false; }
-          logRow(root, { session_id: sid, kind: 'dropped', why: 'unconfirmed', batch: m[2], count: 1, file: moved ? kept : n, attempts: Number(m[3]), ...(ids.length ? { agent_ids: ids } : {}) });
+          logRow(root, { session_id: sid, kind: 'dropped', why: 'unconfirmed', batch: m[2], count: 1, file: moved ? kept : n, attempts: Number(m[5]), ...(ids.length ? { agent_ids: ids } : {}) });
           continue;
         }
-        try { renameSync(path, join(dir, `${m[1]}.a${m[3]}.json`)); } catch { /* stays in flight: tried again next prompt */ }
+        try { renameSync(path, join(dir, `${m[1]}.a${m[5]}.json`)); } catch { /* stays in flight: tried again next prompt */ }
       }
       if (confirmed > 0) logRow(root, { session_id: sid, kind: 'confirmed', count: confirmed });
       names = readdirSync(dir);
