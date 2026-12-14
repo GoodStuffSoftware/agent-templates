@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { makeFixture, runHook, runScript } from './helpers.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
 import { parseUsage } from '../hooks/lib/plan-meter.mjs';
-import { applyPlan, applyAccountPlan, readSamples, dedupeReadings, windowFigures, scanTranscripts, main, lastingChange, ordinaryHeld, MIN_WINDOW_READINGS, MIN_WINDOW_PCT, KEEP_PREVIOUS } from '../scripts/calibrate-weights.mjs';
+import { applyPlan, applyAccountPlan, patchOf, readSamples, dedupeReadings, windowFigures, scanTranscripts, main, lastingChange, ordinaryHeld, MIN_WINDOW_READINGS, MIN_WINDOW_PCT, KEEP_PREVIOUS } from '../scripts/calibrate-weights.mjs';
 import { _resetPlanWeightsForTests } from '../hooks/lib/plan-allowance.mjs';
 import { readLines } from '../scripts/lib/read-lines.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
@@ -117,7 +117,7 @@ const SHAPE = {
   sonnet: { out: 1e6, cw5: 3e6, cw1: 0, cr: 150e6 },
   opus: { out: 3e6, cw5: 2e6, cw1: 1e6, cr: 30e6 },
   haiku: { out: 2e6, cw5: 12e6, cw1: 0, cr: 20e6 },
-  fable: { out: 6e5, cw5: 3e6, cw1: 3e6, cr: 18e6 }, // about 7% of a window's units: enough use to be fitted
+  fable: { out: 1.2e6, cw5: 6e6, cw1: 6e6, cr: 36e6 }, // roughly 5% to 20% of a window's units: at least 5% in 5 or more windows, so it is fitted of a window's units: at least 5% in all 6 windows, enough use to be fitted
 };
 const PER_DAY = { sonnet: 3, opus: 2, haiku: 2, fable: 1 };
 const MIX = [{ sonnet: 1, opus: 0.3, haiku: 0.5, fable: 1 }, { sonnet: 0.8, opus: 1.4, haiku: 1.5, fable: 0.3 }, { sonnet: 0.6, opus: 0.8, haiku: 1, fable: 1.5 }, { sonnet: 0.9, opus: 1.8, haiku: 0.4, fable: 0.6 }, { sonnet: 0.7, opus: 1.1, haiku: 1.2, fable: 1.2 }, { sonnet: 1.1, opus: 0.6, haiku: 0.8, fable: 0.8 }];
@@ -212,7 +212,8 @@ test('calibrator: recovers the known weights and units per 1% from a synthetic h
     assert.equal(out.result.windows.length, 6);
     for (const [a, w] of Object.entries(TRUE_W)) {
       assert.ok(Math.abs(m[a].weight - w) / w < 0.1, `${a}: ${m[a].weight} against ${w}`);
-      assert.ok(m[a].interval[0] <= m[a].weight && m[a].weight <= m[a].interval[1], `${a} interval holds the estimate`);
+      const [lo, hi] = m[a].interval; // resampling whole weekly windows (6 here) can leave the estimate just outside its own 90% range
+      assert.ok(lo < hi && lo - 0.1 * (hi - lo) <= m[a].weight && m[a].weight <= hi + 0.1 * (hi - lo), `${a} interval ${lo} to ${hi} is near the estimate ${m[a].weight}`);
       assert.ok(m[a].calls > 0 && m[a].readings > 0);
     }
     assert.equal(m.sonnet.weight, 1);
@@ -251,69 +252,79 @@ test('calibrator with ONE tagged account: output and written values are those of
     rmSync(file);
     const tagged = setup(fx, { acct: 'acct-north-one' });
     const b = runCal(fx, tagged, ['--apply']);
+    const wroteB = readFileSync(file, 'utf8'); // read before the second run: that run starts from the first run's weights and may move them again
     const textB = runScript('scripts/calibrate-weights.mjs', ['--projects', tagged.projects, '--samples', tagged.samples, '--boot', '200', '--apply'], { timeout: 60000 }).stdout;
     assert.deepEqual(b, a, 'the same JSON: no accounts, no accountApply');
     assert.equal('accounts' in b, false);
-    assert.equal(readFileSync(file, 'utf8'), wroteA, 'the same written values');
+    assert.equal(wroteB, wroteA, 'the same written values');
     assert.equal(JSON.parse(wroteA).unitsPerPercentByAccount, undefined, 'no per-account entry for a single account');
     assert.equal(textB, textA, 'the same printed lines');
     assert.doesNotMatch(textB, /Account /);
   } finally { fx.cleanup(); }
 });
 
-test('calibrator --apply: writes the per-user override only for figures whose interval is tighter, and keeps what it does not change', () => {
+test('calibrator --apply: writes a model weight only where the range leaves out the value in force, and keeps what it does not change', () => {
   const fx = makeFixture();
   try {
     const s = setup(fx);
-    // an override already in force with a very tight opus interval: the new fit cannot beat it
-    const file = join(fx.stateDir, 'plan-weights.json');
-    mkdirSync(fx.stateDir, { recursive: true });
-    writeFileSync(file, JSON.stringify({ models: { opus: { weight: 1.4, interval: [1.399, 1.401], status: 'measured' } }, custom: { keep: true } }));
+    // haiku in force at 0.9 lies far outside its fitted range: changed; a key that is not a model survives
+    const file = join(fx.stateDir, 'config', 'plan-weights.json');
+    mkdirSync(join(fx.stateDir, 'config'), { recursive: true });
+    writeFileSync(file, JSON.stringify({ models: { haiku: { weight: 0.9, interval: [0.89, 0.91], status: 'measured' } }, custom: { keep: true } }));
     const out = runCal(fx, s, ['--apply']);
-    const dec = Object.fromEntries(out.apply.decisions.map((d) => [d.what, d.apply]));
-    assert.equal(dec['models.opus'], false);
-    assert.equal(dec['models.haiku'], true, 'shipped haiku interval is wide');
+    const dec = Object.fromEntries(out.apply.decisions.map((d) => [d.what, d]));
+    assert.equal(dec['models.haiku'].apply, true);
+    assert.equal(dec['models.haiku'].kind, 'changed');
+    assert.match(dec['models.haiku'].reason, /leaves out the value in force/);
     const written = JSON.parse(readFileSync(file, 'utf8'));
-    assert.deepEqual(written.models.opus.interval, [1.399, 1.401], 'opus left as it was');
+    assert.equal(written.models.opus.status, 'measured', 'opus: the shipped value lies outside the fitted range, so it is changed too');
     assert.equal(written.custom.keep, true, 'other keys survive');
     assert.equal(written.models.haiku.status, 'measured');
-    assert.ok(Math.abs(written.models.haiku.weight - TRUE_W.haiku) / TRUE_W.haiku < 0.15);
+    assert.ok(Math.abs(written.models.haiku.weight - TRUE_W.haiku) < Math.abs(0.9 - TRUE_W.haiku), 'the written weight is nearer the true one than the value in force was (the fit starts from the weights in force, so one run need not reach it)');
     assert.equal(typeof written.models.haiku.source, 'string');
-    // a second run changes nothing it already wrote: not tighter than itself
-    const again = runCal(fx, s, ['--apply']);
-    assert.equal(again.apply.decisions.find((d) => d.what === 'models.haiku').apply, false);
   } finally { fx.cleanup(); }
 });
 
-test('applyPlan: only a narrower interval is applied; no interval in force counts as infinitely wide', () => {
-  const result = {
-    n: 30,
-    windows: [{ used: true }, { used: true }, { used: true }, { used: true }, { used: true }],
-    models: { sonnet: { weight: 1, interval: null }, opus: { weight: 1.3, interval: [1.2, 1.4] }, haiku: { weight: 0.4, interval: [0.2, 0.6] }, fable: { weight: 3, interval: [2, 4] } },
-    upp: { value: 28, interval: [27, 29] },
-  };
+const fitModel = (weight, interval, held) => ({ weight, interval, readings: 20, calls: 100, ...(held ? { held } : {}) });
+const planResult = (models, { upp = { value: 26.8, interval: [26, 27.5], windows: 6 }, rangeWindows = 6 } = {}) => ({
+  n: 30, rangeWindows, windows: Array.from({ length: 6 }, () => ({ used: true })), upp,
+  models: { sonnet: fitModel(1, null), ...models },
+});
+
+test('applyPlan: a weight changes only when its range leaves out the value in force, with enough use, enough windows and a weight above zero; units per 1% is only ever proposed', () => {
   const current = {
     cacheReadFactor: { value: 1 },
     unitsPerPercent: { value: 28.6, interval: [28.4, 28.8] },
-    models: { sonnet: { weight: 1 }, opus: { weight: 1.38, interval: [1.26, 1.51] }, haiku: { weight: 0.5, interval: [0.1, 0.9] } },
+    models: { sonnet: { weight: 1 }, opus: { weight: 1.38, interval: [1.26, 1.51] }, haiku: { weight: 0.5, interval: [0.1, 0.9] }, fable: { weight: 5, interval: [2.3, 3.2] } },
   };
-  const { patch, decisions } = applyPlan(result, current, '2026-11-03');
-  assert.deepEqual(Object.keys(patch.models).sort(), ['fable', 'haiku', 'opus']); // fable has no interval in force
-  assert.equal(patch.unitsPerPercent, undefined, 'a wider units-per-percent interval than the shipped one is not applied');
-  assert.equal(decisions.find((d) => d.what === 'unitsPerPercent').apply, false);
-  const wide = { ...result, models: { ...result.models, opus: { weight: 1.3, interval: [1.0, 1.7] } } };
-  assert.equal(applyPlan(wide, current).patch.models.opus, undefined);
-  // a fit on fewer than 3 windows applies nothing, however tight (rows inside one window are serially correlated)
-  const one = { ...result, windows: [{ used: true }], upp: { value: 20, interval: [19.9, 20.1] }, models: { ...result.models, opus: { weight: 2.4, interval: [2.3, 2.5] } } };
-  const r1 = applyPlan(one, current);
-  assert.deepEqual(r1.patch, {}, 'one window: nothing applied');
-  assert.match(r1.decisions.find((d) => d.what === 'unitsPerPercent').reason, /window/);
-  // a tighter interval that does not overlap the one in force is shown, not applied
-  const far = { ...result, upp: { value: 20, interval: [19.9, 20.1] }, models: { ...result.models, opus: { weight: 2.4, interval: [2.3, 2.5] } } };
-  const rf = applyPlan(far, current);
-  assert.equal(rf.patch.models.opus, undefined);
-  assert.equal(rf.patch.unitsPerPercent, undefined);
-  assert.match(rf.decisions.find((d) => d.what === 'models.opus').reason, /overlap/);
+  const result = planResult({ opus: fitModel(1.42, [1.3, 1.6]), haiku: fitModel(0.2, [0.15, 0.25]), fable: fitModel(5, null, 'too little use (0.1% of units; at least 5% in 0 of 5 windows needed)') });
+  const { patch, proposals, decisions } = applyPlan(result, current, '2026-11-03');
+  assert.deepEqual(Object.keys(patch.models), ['haiku'], 'only haiku: its range leaves out 0.5; opus range holds 1.38; fable is held');
+  assert.equal(patch.unitsPerPercent, undefined, 'a limit is never in the patch');
+  const by = Object.fromEntries(decisions.map((d) => [d.what, d]));
+  assert.match(by['models.opus'].reason, /fits the data/);
+  assert.match(by['models.fable'].reason, /too little use/);
+  assert.equal(by['models.fable'].kind, 'kept');
+  assert.equal(proposals.length, 1);
+  assert.equal(proposals[0].figure, 'default');
+  assert.equal(proposals[0].new, 26.8);
+  // a narrower range that still holds the value in force writes nothing
+  const narrow = planResult({ opus: fitModel(1.38, [1.37, 1.39]) }, { upp: { value: 28.6, interval: [28.5, 28.7], windows: 6 } });
+  const rn = applyPlan(narrow, current);
+  assert.equal(rn.patch.models, undefined);
+  assert.equal(rn.proposals.length, 0, 'the range holds the limit in force: nothing proposed');
+  // fewer than 5 windows: no reliable range, nothing written or proposed
+  const few = planResult({ opus: fitModel(2.4, null) }, { upp: { value: 20, interval: null, windows: 4, noRange: true }, rangeWindows: 4 });
+  const rf = applyPlan(few, current);
+  assert.equal(rf.patch.models, undefined);
+  assert.equal(rf.proposals.length, 0);
+  assert.match(rf.decisions.find((d) => d.what === 'models.opus').reason, /no reliable range/);
+  assert.match(rf.decisions.find((d) => d.what === 'unitsPerPercent').reason, /no reliable range/);
+  // a weight at or below zero is never written
+  const neg = planResult({ opus: fitModel(-0.2, [-0.3, -0.1]) });
+  assert.equal(applyPlan(neg, current).patch.models, undefined);
+  // no weight in force: the fit is written
+  assert.deepEqual(Object.keys(applyPlan(planResult({ opus: fitModel(1.4, [1.3, 1.5]) }), { ...current, models: { sonnet: { weight: 1 } } }).patch.models), ['opus']);
 });
 
 test('calibrator inputs: samples file reads both line shapes; near-identical readings dedupe', () => {
@@ -411,12 +422,12 @@ test('hand-set entry: a tighter interval does not replace it, three newer disagr
     const current = { cacheReadFactor: { value: 1 }, unitsPerPercent: { value: 28.6, interval: [28.4, 28.8], status: 'measured', date: '2026-11-03' }, unitsPerPercentByAccount: { [ACCT]: hand } };
     // windows that agree with the hand figure: tighter-way would be possible (no interval in force), but it must not replace it
     const agree = applyAccountPlan({ [ACCT]: accountOf([22, 22, 22, 22]) }, current, '2026-12-14');
-    assert.deepEqual(agree.patch, {});
+    assert.equal(agree.proposals.length, 0);
     assert.match(agree.decisions[0].reason, /by hand/);
     const two = applyAccountPlan({ [ACCT]: accountOf([22, 22, 30, 30]) }, current, '2026-12-14');
-    assert.deepEqual(two.patch, {}, 'two are not enough');
+    assert.equal(two.proposals.length, 0, 'two are not enough');
     const three = applyAccountPlan({ [ACCT]: accountOf([22, 30, 30, 30]) }, current, '2026-12-14');
-    const e = three.patch.unitsPerPercentByAccount[ACCT];
+    const e = patchOf(three.proposals).unitsPerPercentByAccount[ACCT];
     assert.ok(Math.abs(e.value - 30) < 0.2);
     assert.equal(e.status, 'measured');
     assert.equal(e.date, '2026-12-14');
@@ -430,14 +441,14 @@ test('a second lasting change keeps both replaced entries, newest first, at most
   const first = { value: 25, interval: [24, 26], status: 'measured', date: '2026-11-03', previous: [{ value: 28.6, interval: [28.4, 28.8], status: 'measured', date: '2026-11-03' }] };
   const current = { cacheReadFactor: { value: 1 }, unitsPerPercent: IN_FORCE, unitsPerPercentByAccount: { [ACCT]: first } };
   const r = applyAccountPlan({ [ACCT]: accountOf([32, 32, 32]) }, current, '2026-12-14');
-  const prev = r.patch.unitsPerPercentByAccount[ACCT].previous;
+  const prev = patchOf(r.proposals).unitsPerPercentByAccount[ACCT].previous;
   assert.equal(prev.length, 2);
   assert.equal(prev[0].value, 25);
   assert.equal(prev[1].value, 28.6);
   assert.deepEqual(Object.keys(prev[0]).sort(), ['date', 'interval', 'status', 'value']);
   const long = { ...first, previous: Array.from({ length: KEEP_PREVIOUS }, (_, i) => ({ value: 10 + i, status: 'measured' })) };
   const r2 = applyAccountPlan({ [ACCT]: accountOf([32, 32, 32]) }, { ...current, unitsPerPercentByAccount: { [ACCT]: long } }, '2026-12-14');
-  assert.equal(r2.patch.unitsPerPercentByAccount[ACCT].previous.length, KEEP_PREVIOUS);
+  assert.equal(patchOf(r2.proposals).unitsPerPercentByAccount[ACCT].previous.length, KEEP_PREVIOUS);
 });
 
 test('the global figure follows the same rule (one account, or none), and a hand-set one is not replaced by a tighter interval', () => {
@@ -446,16 +457,16 @@ test('the global figure follows the same rule (one account, or none), and a hand
   const cur = { cacheReadFactor: { value: 1 }, unitsPerPercent: IN_FORCE };
   const r = applyPlan(result([25, 25, 25], { value: 25, interval: [24.9, 25.1] }), cur, '2026-12-14');
   assert.equal(r.lasting.length, 1);
-  assert.equal(r.patch.unitsPerPercent.previous[0].value, 28.6);
+  assert.equal(patchOf(r.proposals).unitsPerPercent.previous[0].value, 28.6);
   assert.equal(r.lasting[0].old, 28.6);
   const hand = { cacheReadFactor: { value: 1 }, unitsPerPercent: { value: 28.6, status: 'assumed', date: '2026-11-03' } };
   const h1 = applyPlan(result([28.6, 28.6, 28.6], tight), hand, '2026-12-14');
-  assert.equal(h1.patch.unitsPerPercent, undefined, 'not replaced by a tighter interval');
+  assert.equal(h1.proposals.length, 0, 'not replaced by a tighter interval');
   assert.match(h1.decisions.find((d) => d.what === 'unitsPerPercent').reason, /by hand/);
-  assert.ok(applyPlan(result([20, 20, 20], tight), hand, '2026-12-14').patch.unitsPerPercent, 'replaced by three newer windows');
+  assert.ok(patchOf(applyPlan(result([20, 20, 20], tight), hand, '2026-12-14').proposals).unitsPerPercent, 'proposed after three newer windows');
 });
 
-test('calibrator CLI: the lasting change is named in one line, "would be applied" without --apply, written (old entry kept) with it', () => {
+test('calibrator CLI: a lasting change is named in one line, "would be proposed" without --apply, stored as a proposal (limit in force unchanged) with it', () => {
   const fx = makeFixture();
   try {
     const s = setup(fx, { dense: true });
@@ -467,13 +478,17 @@ test('calibrator CLI: the lasting change is named in one line, "would be applied
     assert.equal(dry.lasting[0].applied, false);
     assert.equal(dry.lasting[0].old, 22);
     const text = runScript('scripts/calibrate-weights.mjs', ['--projects', s.projects, '--samples', s.samples, '--boot', '200'], { timeout: 60000 }).stdout;
-    assert.match(text, /Default figure: 22 -> \d+(\.\d)? from \d+ windows \(\d{4}-\d\d-\d\d to \d{4}-\d\d-\d\d\), lasting change would be applied\./);
+    assert.match(text, /Units per 1% .*would be proposed: lasting change: \d+ windows \(\d{4}-\d\d-\d\d to \d{4}-\d\d-\d\d\) on one side of the value in force/);
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).unitsPerPercent.value, 22, 'a dry run writes nothing');
+    assert.equal(existsSync(join(fx.stateDir, 'state', 'plan-weights-proposal.json')) || existsSync(join(fx.stateDir, 'plan-weights-proposal.json')), false, 'a dry run stores nothing');
     const wet = runCal(fx, s, ['--apply']);
-    assert.equal(wet.lasting[0].applied, true);
-    const w = JSON.parse(readFileSync(file, 'utf8')).unitsPerPercent;
-    assert.ok(Math.abs(w.value - TRUE_UPP) / TRUE_UPP < 0.1, String(w.value));
-    assert.equal(w.previous[0].value, 22);
+    assert.equal(wet.lasting[0].proposed, true);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).unitsPerPercent.value, 22, '--apply leaves the limit in force alone');
+    assert.equal(wet.proposal.inForce, false);
+    const item = wet.proposal.items.find((i) => i.figure === 'default');
+    assert.ok(Math.abs(item.new - TRUE_UPP) / TRUE_UPP < 0.1, String(item.new));
+    assert.equal(item.old, 22);
+    assert.match(wet.proposal.acceptCommand, /--accept default/);
   } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
 });
 

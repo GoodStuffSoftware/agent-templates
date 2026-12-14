@@ -362,9 +362,9 @@ export function useOf(rows, fams) {
   }
   const out = {};
   for (const f of fams) {
-    let sum = 0; let tot = 0; let windows = 0;
-    for (const { t, U } of last.values()) { tot += t; sum += U[f]; if (t > 0 && U[f] / t >= MIN_USE_SHARE) windows++; }
-    out[f] = { share: tot > 0 ? sum / tot : 0, windows };
+    let sum = 0; let tot = 0; let windows = 0; const shares = [];
+    for (const { t, U } of last.values()) { tot += t; sum += U[f]; if (t > 0) shares.push(Math.round(U[f] / t * 1000) / 1000); if (t > 0 && U[f] / t >= MIN_USE_SHARE) windows++; }
+    out[f] = { share: tot > 0 ? sum / tot : 0, windows, shares: shares.sort((a, b) => b - a) };
   }
   return out;
 }
@@ -663,7 +663,7 @@ export function fitAccounts(readings, reqs, history, { boot = 400, since = NaN, 
     const unattributedWindows = new Set(known.filter((r) => !covered.includes(r)).map((r) => r.win)).size;
     const f = fitRate(covered, { boot });
     const perWindow = windowFigures(rows.filter((r) => r.win - WEEK >= start && !spans.some((s) => s.from < r.t && s.to > r.win - WEEK)), { changes: changes[acct] || changes[String(acct).toLowerCase()] || [] });
-    out[acct] = f ? { enough: true, n: f.n, windows, unattributedWindows, upp: { value: f.value, interval: f.interval }, perWindow } : { enough: false, n: covered.length, windows, unattributedWindows, perWindow };
+    out[acct] = f ? { enough: true, n: f.n, windows, unattributedWindows, upp: { value: f.value, interval: f.interval, windows: f.windows, noRange: f.noRange }, perWindow } : { enough: false, n: covered.length, windows, unattributedWindows, perWindow };
   }
   return out;
 }
@@ -680,6 +680,7 @@ const r1 = (v) => Math.round(v * 10) / 10;
 // the weight in force (a narrower range that still holds it changes nothing), the family has enough use to be fitted, the weight is above
 // zero, and no transcript was left unread (main). Units per 1% (the default figure and each account's) only become a PROPOSAL, stored in
 // the state folder; `--accept <figure>` puts a stored one in force. Every figure gets a verdict: kept, changed or proposed, and why.
+const lastingWhy = (lc) => `lasting change: ${lc.windows} windows (${lc.from.slice(0, 10)} to ${lc.to.slice(0, 10)}) on one side of the value in force`;
 const excludes = (iv, v) => Array.isArray(iv) && iv.length === 2 && Number.isFinite(v) && (v < iv[0] || v > iv[1]);
 
 export function weightVerdict(m, curWeight, windows) {
@@ -727,11 +728,11 @@ export function applyPlan(result, current = planWeights(), today = new Date().to
   const curU = current.unitsPerPercent;
   const lc = Array.isArray(result.perWindow) ? lastingChange(result.perWindow, curU) : { apply: false, reason: 'no per-window figures' };
   const held = ordinaryHeld(result.perWindow, curU);
-  const vu = lc.apply ? { apply: true, reason: 'lasting change' } : isHandSet(curU) ? { apply: false, reason: `set by hand (status ${curU.status}): only a lasting change replaces it (${lc.reason})` } : held ? { apply: false, reason: held } : rateVerdict(result.upp, curU?.value);
+  const vu = lc.apply ? { apply: true, reason: lastingWhy(lc) } : isHandSet(curU) ? { apply: false, reason: `set by hand (status ${curU.status}): only a lasting change replaces it (${lc.reason})` } : held ? { apply: false, reason: held } : rateVerdict(result.upp, curU?.value);
   decisions.push({ what: 'unitsPerPercent', kind: vu.apply ? 'proposed' : 'kept', ...vu });
   if (lc.apply) {
     const entry = lastingEntry(lc, curU, today, 'the default figure');
-    proposals.push({ figure: 'default', old: curU.value, new: entry.value, range: entry.interval, windows: lc.windows, why: `lasting change: ${lc.windows} windows (${lc.from.slice(0, 10)} to ${lc.to.slice(0, 10)}) on one side of the value in force`, entry });
+    proposals.push({ figure: 'default', old: curU.value, new: entry.value, range: entry.interval, windows: lc.windows, why: lastingWhy(lc), entry });
     lasting.push({ what: 'unitsPerPercent', account: null, old: curU.value, new: entry.value, windows: lc.windows, from: lc.from, to: lc.to });
   } else if (vu.apply) {
     const entry = { value: r1(result.upp.value), interval: result.upp.interval.map(r1), status: 'measured', date: today, n: result.upp.n, source };
@@ -765,8 +766,8 @@ export function applyAccountPlan(accounts, current = planWeights(), today = new 
     const lc = Array.isArray(a.perWindow) ? lastingChange(a.perWindow, inF) : { apply: false, reason: 'no per-window figures' };
     if (lc.apply) { // a lasting change replaces what is in force, hand-set or measured
       const entry = lastingEntry(lc, inF, today, `account ${acct.slice(0, 8)}`);
-      decisions.push({ what, kind: 'proposed', apply: true, reason: 'lasting change' });
-      proposals.push({ figure: `account:${acct}`, old: inF.value, new: entry.value, range: entry.interval, windows: lc.windows, why: `lasting change: ${lc.windows} windows (${lc.from.slice(0, 10)} to ${lc.to.slice(0, 10)}) on one side of the value in force`, entry });
+      decisions.push({ what, kind: 'proposed', apply: true, reason: lastingWhy(lc) });
+      proposals.push({ figure: `account:${acct}`, old: inF.value, new: entry.value, range: entry.interval, windows: lc.windows, why: lastingWhy(lc), entry });
       lasting.push({ what, account: acct.slice(0, 8), old: inF.value, new: entry.value, windows: lc.windows, from: lc.from, to: lc.to });
       continue;
     }
@@ -857,7 +858,6 @@ function argOf(argv, name) {
 
 // The lasting-change lines: one per figure. A lasting change is only ever proposed.
 const lastingReport = (list) => list.map((l) => ({ ...l, applied: false, proposed: true }));
-const lastingLine = (l) => `${l.account ? `Account ${l.account}` : 'Default figure'}: ${l.old} -> ${l.new} from ${l.windows} windows (${l.from.slice(0, 10)} to ${l.to.slice(0, 10)}), lasting change proposed, not in force.`;
 
 // A figure this run writes (or would write) for an account whose weekly limit is typed does not count: the typed limit still wins
 // (weeklyLimitAt). One entry per account, compared with the NEW figure. Accounts with no typed limit give no entry.
@@ -920,7 +920,6 @@ function pooledRows(accts, readings, reqs, history, since) {
 const proposalOut = (items, file) => ({ inForce: false, stored: file, items: items.map(({ entry, ...rest }) => rest), ...(items.length ? { acceptCommand: acceptCommand(items) } : {}) });
 function printProposal(items, file, applying) {
   if (!items.length) { console.log(applying ? 'No units per 1% is proposed (an earlier stored proposal, if any, was removed).' : 'No units per 1% would be proposed.'); return; }
-  for (const i of items) console.log(`${i.figure === 'default' ? 'Default figure' : `Account ${i.figure.slice(8, 16)}`}: ${i.old} -> ${i.new}${i.range ? ` [${i.range[0]}, ${i.range[1]}]` : ''}, ${i.windows} windows: ${i.why}.`);
   if (applying) console.log(`Proposed, not in force. Stored in ${file}. To put it in force: ${acceptCommand(items)}`);
   else console.log('Run again with --apply to store this as a proposal (it stays out of force until you accept it).');
 }
@@ -990,7 +989,6 @@ export function main(argv = process.argv.slice(2), opts = {}) {
     else {
       console.log(`Not enough usable weekly readings to fit (${result.n} rows, need ${MIN_ROWS}; ${readings.length} readings found, ${scan.reqs.length} requests). No weight was changed.`);
       printAccounts(accounts, accPlan, apply);
-      for (const l of out.lasting) console.log(lastingLine(l));
       for (const n of out.typedLimits) console.log(typedLine(n));
       if (apply) printProposal(proposals, proposalFileWritten, true);
     }
@@ -1021,7 +1019,6 @@ export function main(argv = process.argv.slice(2), opts = {}) {
   if (result.upp) console.log(`Units per 1% of the weekly limit (Sonnet-priced): ${f(result.upp.value, 1)} ${ivs(result.upp.interval, 1)} from ${result.upp.windows} windows; in force ${cu ? `${cu.value} ${ivs(cu.interval, 1)}` : '-'}; ${du ? `${wordOf(du, apply)}: ${du.reason}` : 'kept'}.`);
   else console.log(`Units per 1% of the weekly limit: in force ${cu ? `${cu.value} ${ivs(cu.interval, 1)}` : '-'}; default left alone.`);
   printAccounts(accounts, accPlan, apply);
-  for (const l of out.lasting) console.log(lastingLine(l));
   for (const n of out.typedLimits) console.log(typedLine(n));
   if (apply) console.log(out.written ? `Changed model weights written to ${out.written}.` : 'No model weight changed: no file written.');
   else if (scan.gaps.length === 0 && plan.patch.models) console.log('Run again with --apply to write the changed model weights.');
