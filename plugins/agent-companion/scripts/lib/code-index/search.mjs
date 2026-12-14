@@ -37,7 +37,9 @@ const MAX_AMBIGUOUS = 5;
 const SNIPPET_CHARS = 200;
 const SIG_CHARS = 160;
 const REFS_TEXT_FALLBACK = 8; // text lines shown when a one-name --kind refs search found no reference and the text search answers instead
-const NAME_TEXT_LINES = 6; // text lines of the names found in a sentence kept in an "any" search (definitions and files are all kept)
+const NAME_TEXT_LINES = 4; // text lines of the names found in a sentence kept in an "any" search (definitions and files are all kept)
+const NAME_AMBIGUOUS = 3; // candidates listed for an ambiguous name found in a sentence (the cursor lists the rest)
+const NAME_SIG_CHARS = 70; // signature length in that list
 const TEXT_AFTER_NAMES = 3; // text lines of the whole sentence kept after the name results of a several-word search
 
 // ---------- open ----------
@@ -582,7 +584,14 @@ function searchNames(db, q, kind, ctx) {
     for (const h of dedupe(otherFiles, key)) if (!have.has(key(h))) all.push(h);
     all = all.concat(dedupe(mem, (m) => `${m.memory}\u0000${m.path}\u0000${m.symbol}`));
   }
-  if (wantDef && uniqDefs.length && !exactFiles.length) ambiguous = ambiguityOf(uniqDefs.filter((d) => d.name === uniqDefs[0].name));
+  if (wantDef && uniqDefs.length && !exactFiles.length) {
+    ambiguous = ambiguityOf(uniqDefs.filter((d) => d.name === uniqDefs[0].name));
+    // A name found inside a sentence lists fewer candidates with shorter signatures; the cursor gives the rest.
+    if (ambiguous) {
+      ambiguous.candidates = ambiguous.candidates.slice(0, NAME_AMBIGUOUS).map((c) => ({ ...c, sig: c.sig && c.sig.length > NAME_SIG_CHARS ? c.sig.slice(0, NAME_SIG_CHARS - 3) + '...' : c.sig }));
+      ambiguous.fromNames = true;
+    }
+  }
   return { all, ambiguous, names: tried };
 }
 
@@ -819,7 +828,7 @@ export function formatSearch(result, opts = {}) {
   if (result.ambiguous && result.offset === 0) {
     const a = result.ambiguous;
     const cut = a.count > a.candidates.length;
-    lines.push(`ambiguous: ${a.count} definitions of ${a.name}${cut ? ` (${a.candidates.length} shown)` : ''}`);
+    lines.push(`ambiguous: ${a.count} definitions of ${a.name}${cut ? ` (${a.candidates.length} shown${a.fromNames ? `, ${a.count - a.candidates.length} more via the cursor` : ''})` : ''}`);
     for (const c of a.candidates) {
       lines.push(`  ${result.multiRepo ? c.repo + ':' : ''}${c.path}:${c.line} ${c.kind}${c.sig ? ' sig: ' + c.sig : ''}`);
     }

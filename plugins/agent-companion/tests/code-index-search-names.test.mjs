@@ -80,9 +80,9 @@ function seed(fx) {
     const cid = id(ins.content.run(`oid-${n++}`, lang, src.length, 'ok', 'fake', now));
     ins.vf.run(view, rel, cid, Math.floor(st.mtimeMs), st.size);
     ins.cFts.run(cid, tokenString(src));
-    syms.forEach(([name, kind, s, e], ord) => {
-      const sid = id(ins.sym.run(cid, ord, null, internName(db, name), name, kind, `${kind} ${name}`, 'sh', 'bh', s, e));
-      ins.symFts.run(sid, symbolFtsText(name), symbolFtsText(name), tokenString(`${kind} ${name}`));
+    syms.forEach(([name, kind, s, e, sig = `${kind} ${name}`], ord) => {
+      const sid = id(ins.sym.run(cid, ord, null, internName(db, name), name, kind, sig, 'sh', 'bh', s, e));
+      ins.symFts.run(sid, symbolFtsText(name), symbolFtsText(name), tokenString(sig));
     });
     calls.forEach(([name, line]) => ins.xref.run(cid, line, internName(db, name), 'call', null));
     return cid;
@@ -99,6 +99,8 @@ function seed(fx) {
   file('src/widget.js', 'javascript', 'export function planWidget() {}\n', [['planWidget', 'function', 1, 1]]);
   for (let i = 0; i < 9; i++) file(`docs/ck${i}.md`, 'markdown', `Section ${i} uses cacheKey in prose.\n`, []);
   for (let i = 0; i < 6; i++) file(`notes/w${i}.md`, 'markdown', `Note ${i}: see the planning notes about the tokenizer.\n`, []);
+  const longSig = `function wideName(${Array.from({ length: 30 }, (_, i) => `argument${i}`).join(', ')})`;
+  for (let i = 0; i < 5; i++) file(`wide/w${i}.js`, 'javascript', `export function wideName() {}\n`, [['wideName', 'function', 1, 1, longSig]]);
   closeDb(db);
   return { dir };
 }
@@ -403,13 +405,13 @@ test('names first: the options keep their meaning (--kind, --path, --lang) and o
 
 // ---- the names' own text lines are cut (kind any), and an empty one-name --kind refs answer falls back to the text search ----
 
-test('names: of the names own text lines six stay, definitions are never cut, and the notice counts the rest', { skip }, () => withStore((s) => {
+test('names: of the names own text lines four stay, definitions are never cut, and the notice counts the rest', { skip }, () => withStore((s) => {
   const r = nf(s, 'where is cacheKey used in the thing');
   assert.equal(r.nameFallback.found, true);
-  assert.equal(r.hits.filter((h) => h.type === 'text').length, 6);
-  assert.equal(r.nameFallback.cut, 3);
+  assert.equal(r.hits.filter((h) => h.type === 'text').length, 4);
+  assert.equal(r.nameFallback.cut, 5);
   const out = formatSearch(r).text;
-  assert.match(out, /3 more text lines of the names not shown; one name with --kind text lists them\./);
+  assert.match(out, /5 more text lines of the names not shown; one name with --kind text lists them\./);
   // a name with definitions keeps them: genericName has thirty
   const d = nf(s, 'what is genericName doing in the thing');
   assert.ok(d.hits.filter((h) => h.type === 'def').length >= 20);
@@ -451,4 +453,22 @@ test('refs fallback: only an empty one-name refs reply changes', { skip }, () =>
     assert.equal(nf(s, 'cacheKey', { kind }).refsFallback, undefined);
     assert.equal(formatSearch(nf(s, 'cacheKey', { kind })).text, formatSearch(x).text, kind);
   }
+}));
+
+// ---- length limits of a sentence reply ----
+
+test('lengths: an ambiguous name in a sentence lists three candidates with signatures of at most 70 characters, and says how many more', { skip }, () => withStore((s) => {
+  const r = nf(s, 'where is wideName used in the thing');
+  assert.equal(r.ambiguous.count, 5);
+  assert.equal(r.ambiguous.candidates.length, 3);
+  assert.ok(r.ambiguous.candidates.every((c) => c.sig.length <= 70));
+  const out = formatSearch(r).text.split('\n');
+  assert.ok(out.some((l) => /^ambiguous: 5 definitions of wideName \(3 shown, 2 more via the cursor\)$/.test(l)));
+  assert.equal(out.filter((l) => /^ {2}wide\/w\d\.js:1 function sig: /.test(l)).length, 3);
+  assert.ok(out.every((l) => l.length < 230));
+  assert.match(out.at(-1), /^has_more: yes cursor=/);
+  // the same name asked alone keeps five candidates and the full signature
+  const one = search(s.db, 'wideName', { cwd: s.dir });
+  assert.equal(one.ambiguous.candidates.length, 5);
+  assert.ok(one.ambiguous.candidates[0].sig.length > 70);
 }));
