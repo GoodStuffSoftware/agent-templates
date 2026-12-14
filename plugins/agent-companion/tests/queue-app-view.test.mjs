@@ -491,3 +491,37 @@ test('an absurd stop time never prints "Invalid Date"', () => {
   assert.doesNotMatch(JSON.stringify(view(s)), /Invalid Date/);
   assert.deepEqual(view(s).waiting[0].blockedBy, ['New jobs are stopped.']);
 });
+
+// ---- how each cancel ended: view.cancels ----
+const REC = { id: 'job-a', kind: 'run', startedAt: NOW - 5000, queuedAt: null, label: 'unit tests', at: NOW - 1000, how: 'ended', spared: [], sparedMore: 0, left: [], leftMore: 0 };
+const cancelsOf = (c) => view(status({ cancels: c })).cancels;
+
+test('view.cancels is always an array: empty when the queue sends none, on a failed reading too', () => {
+  assert.deepEqual(view(status()).cancels, []);
+  assert.deepEqual(view(status({ cancels: 'nope' })).cancels, []);
+  assert.deepEqual(view({ ok: false, error: 'x' }).cancels, []);
+  assert.deepEqual(buildQueueView().cancels, []);
+});
+
+test('a good cancel record is passed on, oldest first as sent', () => {
+  const wait = { ...REC, id: 'job-b', kind: 'wait', startedAt: null, queuedAt: NOW - 9000, how: 'left', left: ['node'], leftMore: 2, spared: ['gradle'], sparedMore: 1 };
+  assert.deepEqual(cancelsOf([REC, wait]), [REC, wait]);
+});
+
+test('malformed cancel records are dropped, good ones around them stay', () => {
+  const bad = [
+    null, 5, 'x', [], {}, { ...REC, id: '' }, { ...REC, id: 7 }, { ...REC, kind: 'other' }, { ...REC, how: 'maybe' },
+    { ...REC, startedAt: 'soon' }, { ...REC, startedAt: null }, { ...REC, kind: 'wait', startedAt: null, queuedAt: null },
+    { ...REC, at: 'now' }, { ...REC, spared: 'gradle' }, { ...REC, left: {} },
+  ];
+  assert.deepEqual(cancelsOf([...bad, REC]), [REC]);
+});
+
+test('names and label are cleaned and cut like the other names; at most 5 names, the rest counted', () => {
+  const [c] = cancelsOf([{ ...REC, label: '  "unit\ntests"  ', spared: ['a', '', 7, null, 'b\tb', 'c', 'd', 'e', 'f', 'g'], sparedMore: 2, left: ['x'.repeat(300)], leftMore: -3 }]);
+  assert.equal(c.label, 'unit tests');
+  assert.deepEqual(c.spared, ['a', 'b b', 'c', 'd', 'e']);
+  assert.equal(c.sparedMore, 2 + 2, 'names past five join the count');
+  assert.equal(c.left[0].length, 160);
+  assert.equal(c.leftMore, 0, 'a count that is not a whole number of at least 0 is 0');
+});

@@ -296,6 +296,37 @@ export function runControlOf(holder) {
   };
 }
 
+const MAX_CANCEL_NAMES = 5;
+function cancelNames(list, more) {
+  if (!Array.isArray(list)) return null;
+  const names = [...new Set(list.filter((n) => typeof n === 'string').map(cleanLabel).filter(Boolean))];
+  const extra = Number.isInteger(more) && more > 0 ? more : 0;
+  return { names: names.slice(0, MAX_CANCEL_NAMES), more: extra + Math.max(0, names.length - MAX_CANCEL_NAMES) };
+}
+
+/**
+ * How each cancel of the last minute ended, from status.cancels (oldest first): one entry per cancel, checked field by field.
+ * Always an array; an older queue without the field, and any entry that is not in the agreed shape, give nothing. Pure.
+ */
+export function cancelsOf(status) {
+  const out = [];
+  for (const raw of arr(obj(status).cancels)) {
+    const c = obj(raw);
+    const id = typeof c.id === 'string' ? c.id.trim() : '';
+    const kind = c.kind;
+    if (!id || (kind !== 'run' && kind !== 'wait') || (c.how !== 'ended' && c.how !== 'left')) continue;
+    const startedAt = kind === 'run' ? num(c.startedAt) : null;
+    const queuedAt = kind === 'wait' ? num(c.queuedAt) : null;
+    const at = num(c.at);
+    if (at === null || (kind === 'run' ? startedAt === null : queuedAt === null)) continue;
+    const spared = cancelNames(c.spared, c.sparedMore);
+    const left = cancelNames(c.left, c.leftMore);
+    if (spared === null || left === null) continue;
+    out.push({ id, kind, startedAt, queuedAt, label: cleanLabel(c.label), at, how: c.how, spared: spared.names, sparedMore: spared.more, left: left.names, leftMore: left.more });
+  }
+  return out;
+}
+
 function runningJobs(status) {
   const jobs = new Map();
   const holders = new Map();
@@ -372,7 +403,7 @@ export function buildQueueView({ status, busyCores, cores, now, loadLimit = null
     box: { capacity: null, held: null, lost: null, free: null },
     cpu: { busy: null, cores: null, outside: null },
     full: null, stop: null,
-    named: [], running: [], waiting: [],
+    named: [], running: [], waiting: [], cancels: [],
   };
   const s = status && typeof status === 'object' && !Array.isArray(status) ? status : null;
   const machine = obj(s?.machine);
@@ -397,6 +428,7 @@ export function buildQueueView({ status, busyCores, cores, now, loadLimit = null
   })).sort((a, b) => a.name.localeCompare(b.name));
   base.running = runningJobs(s);
   base.waiting = waitingJobs(s, byName, at);
+  base.cancels = cancelsOf(s);
   // New jobs stopped by the operator: { until, notCovered } while the stop lasts (notCovered: waiting jobs of an older version the stop does not hold).
   const st = obj(s.stop);
   if (num(st.until) !== null && (at === null || st.until > at)) base.stop = { at: num(st.at), until: st.until, notCovered: Math.max(0, Math.floor(num(st.notCovered) ?? 0)) };
