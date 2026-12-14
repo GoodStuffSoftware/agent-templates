@@ -6,7 +6,7 @@ requires: {}
 status: active
 since: 2026-09-28
 provenance: [contrib-2]
-corroborated: 1
+corroborated: 2
 ---
 A launcher wrapper that does its heavy lifting on demand (fetch, rebuild what moved, deploy, then start) turns every upstream change into an outage report from the person waiting on it, even though nothing actually failed.
 
