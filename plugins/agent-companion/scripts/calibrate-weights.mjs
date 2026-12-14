@@ -35,7 +35,7 @@
 // --days <n> (default 60; 0 = all) skips transcripts not modified in n days. Default: print the fit. --apply writes <state root>/config/plan-weights.json (or updates the old top-level <state root>/plan-weights.json when only that exists; the per-user file read by
 // hooks/lib/plan-allowance.mjs), only for figures whose interval is TIGHTER than the one now in force (shipped plus user file).
 
-import { readFileSync, writeFileSync, readdirSync, renameSync, mkdirSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, renameSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
 import { join, relative, basename, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readLines, readLinesCounted } from './lib/read-lines.mjs';
@@ -308,7 +308,7 @@ export function buildRows(readings, reqs, { since = NaN } = {}) {
       const U = {};
       const C = {};
       for (const f of FAMILIES) { U[f] = cum[f][i1] - cum[f][i0]; C[f] = cnt[f][i1] - cnt[f][i0]; }
-      rows.push({ t: r.t, y: r.weekly, win: reset, U, C, plan: r.plan || null });
+      rows.push({ t: r.t, y: r.weekly, win: reset, grp: reset, U, C, plan: r.plan || null });
       w.used += 1;
     }
   }
@@ -328,13 +328,112 @@ function rng(seed) { // mulberry32: a fixed seed keeps the intervals the same ru
 }
 const quant = (a, p) => a[Math.min(a.length - 1, Math.max(0, Math.round(p * (a.length - 1))))];
 
-// The fit over rows: { n, windows, rms, models: {alias: {weight, interval, readings, calls}}, upp: {value, interval}, excludedWindows }.
+// --- The weights: one rate per weekly window, a range from whole windows -------------------------------------------------
+//
+// A weekly window has a limit of its own (a plan change, a promotion, a step nobody announced), so a weight must not depend on one
+// shared rate. Each window gets its own rate a_j: weekly % = a_j * (Sonnet units + sum of weight_f * units of family f), and the weights
+// are the figures that fit all windows at once (alternating least squares: the a_j given the weights, then the weights given the a_j).
+// The range resamples whole windows with replacement, within each account (a window's readings are serially correlated, single readings
+// are not independent: resampling them gave 1.75 to 1.80 where whole weeks gave 0.73 to 2.53). Each draw refits the weights.
+//
+// Too few windows for a range: a resample of k windows has C(2k-1, k) distinct outcomes: 10 for 3 windows, 35 for 4, 126 for 5. With
+// fewer than 5 the 5% and 95% quantiles rest on a handful of resamples and mean nothing, so no range is printed and nothing is offered.
+export const MIN_RANGE_WINDOWS = 5;
+// Too little use to fit a model family. Measured 2026-12-14 on two accounts, files over 512 MB included: Sonnet and Opus carry most units,
+// while haiku and fable are a few percent of a window at most or absent, and free fits gave haiku 7.18 and fable -0.98. A family can be fitted
+// only when it is at least MIN_USE_SHARE of a window's units in at least MIN_USE_WINDOWS windows; otherwise it is held at its value in force.
+export const MIN_USE_SHARE = 0.05;
+export const MIN_USE_WINDOWS = 5;
+const WEIGHT_MAX = 8;
+
+const groupBy = (rows) => {
+  const m = new Map();
+  for (const r of rows) { const k = r.grp ?? r.win; if (!m.has(k)) m.set(k, { acct: r.acct || '', rows: [] }); m.get(k).rows.push(r); }
+  return [...m.values()];
+};
+
+// Per family: its share of all units, and in how many windows it is at least MIN_USE_SHARE of that window's units (the window's last row holds the whole window).
+export function useOf(rows, fams) {
+  const last = new Map();
+  for (const r of rows) {
+    const k = r.grp ?? r.win;
+    const t = fams.reduce((a, f) => a + r.U[f], 0);
+    if (!last.has(k) || t > last.get(k).t) last.set(k, { t, U: r.U });
+  }
+  const out = {};
+  for (const f of fams) {
+    let sum = 0; let tot = 0; let windows = 0;
+    for (const { t, U } of last.values()) { tot += t; sum += U[f]; if (t > 0 && U[f] / t >= MIN_USE_SHARE) windows++; }
+    out[f] = { share: tot > 0 ? sum / tot : 0, windows };
+  }
+  return out;
+}
+
+function als(groups, free, heldW, start) {
+  const w = { ...start };
+  const base = (r) => r.U.sonnet + Object.keys(heldW).reduce((a, f) => a + heldW[f] * r.U[f], 0);
+  const rates = () => groups.map((g) => {
+    let sxy = 0; let sxx = 0;
+    for (const r of g.rows) { const x = base(r) + free.reduce((a, f) => a + w[f] * r.U[f], 0); sxy += x * r.y; sxx += x * x; }
+    return sxx > 0 ? sxy / sxx : 0;
+  });
+  for (let it = 0; it < 60; it++) {
+    const a = rates();
+    const X = []; const y = [];
+    groups.forEach((g, j) => { if (!(a[j] > 0)) return; for (const r of g.rows) { X.push(free.map((f) => a[j] * r.U[f])); y.push(r.y - a[j] * base(r)); } });
+    const o = X.length > free.length ? ols(X, y) : null;
+    if (!o) break;
+    let d = 0;
+    free.forEach((f, i) => { const v = Math.min(WEIGHT_MAX, Math.max(0, o.beta[i])); d = Math.max(d, Math.abs(v - w[f])); w[f] = v; });
+    if (d < 1e-4) break;
+  }
+  const a = rates();
+  let rss = 0; let n = 0;
+  groups.forEach((g, j) => { for (const r of g.rows) { const x = base(r) + free.reduce((s, f) => s + w[f] * r.U[f], 0); rss += (r.y - a[j] * x) ** 2; n++; } });
+  return { w, rss, n };
+}
+
+// { weights: {family: weight} for the free families, intervals: {family: [lo, hi] | null}, held: {family: reason}, windows, use, rms }.
+export function fitWeights(rows, { boot = 400, current = planWeights() } = {}) {
+  const fams = FAMILIES.filter((f) => rows.reduce((s, r) => s + r.U[f], 0) > 0);
+  const use = useOf(rows, fams);
+  const heldW = {}; const held = {}; const free = [];
+  for (const f of fams) {
+    if (f === 'sonnet') continue;
+    if (use[f].windows >= MIN_USE_WINDOWS) { free.push(f); continue; }
+    heldW[f] = typeof current.models?.[f]?.weight === 'number' ? current.models[f].weight : 1;
+    held[f] = `too little use (${(use[f].share * 100).toFixed(1)}% of units; at least ${MIN_USE_SHARE * 100}% in ${use[f].windows} of ${MIN_USE_WINDOWS} windows needed)`;
+  }
+  const groups = groupBy(rows);
+  const windows = groups.length;
+  if (!free.length) return { weights: {}, intervals: {}, held, heldW, windows, use, rms: null, free };
+  const start = Object.fromEntries(free.map((f) => [f, typeof current.models?.[f]?.weight === 'number' ? current.models[f].weight : 1]));
+  const base = als(groups, free, heldW, start);
+  const intervals = Object.fromEntries(free.map((f) => [f, null]));
+  if (windows >= MIN_RANGE_WINDOWS) {
+    const strata = new Map();
+    for (const g of groups) { if (!strata.has(g.acct)) strata.set(g.acct, []); strata.get(g.acct).push(g); }
+    const rand = rng(20261214);
+    const draws = Object.fromEntries(free.map((f) => [f, []]));
+    for (let b = 0; b < boot; b++) {
+      const smp = [];
+      for (const list of strata.values()) for (let i = 0; i < list.length; i++) smp.push(list[Math.floor(rand() * list.length)]);
+      const r = als(smp, free, heldW, base.w);
+      for (const f of free) draws[f].push(r.w[f]);
+    }
+    for (const f of free) if (draws[f].length >= 20) { draws[f].sort((x, y) => x - y); intervals[f] = [quant(draws[f], 0.05), quant(draws[f], 0.95)]; }
+  }
+  return { weights: base.w, intervals, held, heldW, windows, use, rms: Math.sqrt(base.rss / Math.max(1, base.n - groups.length - free.length)), free };
+}
+
+// The fit over rows: { n, windows, rms, models: {alias: {weight, interval, readings, calls, held?}}, rangeWindows, upp: {value, interval, windows, noRange}, ... }.
 // `uppFrom` (ms): the units per 1% is then fitted over the windows that opened at or after it only (the figure in force came from a lasting
-// change, so weeks from before it must not pull it back); the model weights are still fitted over all rows.
-export function fit(readings, reqs, { boot = 400, since = NaN, uppFrom = NaN, changes = [] } = {}) {
-  let { rows, windows } = buildRows(readings, reqs, { since });
+// change, so weeks from before it must not pull it back). The units per 1% is fitted at the weights in force. `prebuilt` ({rows, windows}):
+// the rows of several accounts, each already scoped to its account (the weights are then fitted over all of them, windows resampled per account).
+export function fit(readings, reqs, { boot = 400, since = NaN, uppFrom = NaN, changes = [], prebuilt = null, current = planWeights() } = {}) {
+  let { rows, windows } = prebuilt || buildRows(readings, reqs, { since });
   // a window the others cannot explain: residual far above the rest (after a first fit)
-  for (let pass = 0; pass < 2; pass++) {
+  for (let pass = 0; pass < 2 && !prebuilt; pass++) {
     const fams0 = FAMILIES.filter((f) => rows.reduce((s, r) => s + r.U[f], 0) > 0);
     if (rows.length < MIN_ROWS || !fams0.includes('sonnet')) break;
     const s = solve(rows, fams0);
@@ -359,52 +458,41 @@ export function fit(readings, reqs, { boot = 400, since = NaN, uppFrom = NaN, ch
   if (rows.length < MIN_ROWS) return { n: rows.length, windows, enough: false };
   const fams = FAMILIES.filter((f) => rows.reduce((s, r) => s + r.U[f], 0) > 0);
   if (!fams.includes('sonnet')) return { n: rows.length, windows, enough: false };
-  const base = solve(rows, fams);
-  if (!base) return { n: rows.length, windows, enough: false };
-  const draws = Object.fromEntries(fams.map((f) => [f, []]));
-  const uppDraws = [];
-  const rand = rng(20261103);
-  for (let b = 0; b < boot; b++) {
-    const s = [];
-    for (let i = 0; i < rows.length; i++) s.push(rows[Math.floor(rand() * rows.length)]);
-    const r = solve(s, fams);
-    if (!r) continue;
-    for (const f of fams) draws[f].push(r.weights[f]);
-    uppDraws.push(r.upp);
-  }
-  const iv = (a) => (a.length >= 20 ? (a.sort((x, y) => x - y), [quant(a, 0.05), quant(a, 0.95)]) : null);
-  const calls = (f) => [...new Set(rows.map((r) => r.win))].reduce((s, w) => {
-    const rs = rows.filter((r) => r.win === w);
-    return s + Math.max(...rs.map((r) => r.C[f]));
-  }, 0);
-  let uppOwn = null;
-  if (Number.isFinite(uppFrom)) {
-    const fr = fitRate(rows.filter((r) => r.win - WEEK >= uppFrom), { boot });
-    uppOwn = fr ? { value: fr.value, interval: fr.interval } : { value: base.upp, interval: null }; // too few rows since: nothing to replace the figure with
-  }
+  const fw = fitWeights(rows, { boot, current });
+  const calls = (f) => groupBy(rows).reduce((s, g) => s + Math.max(...g.rows.map((r) => r.C[f])), 0);
   const models = {};
   for (const f of fams) {
-    models[f] = { weight: base.weights[f], interval: f === 'sonnet' ? null : iv(draws[f]), readings: rows.filter((r) => r.U[f] > 0).length, calls: calls(f) };
+    const common = { readings: rows.filter((r) => r.U[f] > 0).length, calls: calls(f), use: fw.use[f] };
+    if (f === 'sonnet') models[f] = { weight: 1, interval: null, ...common };
+    else if (fw.held[f]) models[f] = { weight: fw.heldW[f], interval: null, held: fw.held[f], ...common };
+    else models[f] = { weight: fw.weights[f], interval: fw.intervals[f], ...common };
+  }
+  let upp = null;
+  if (!prebuilt) {
+    const fr = fitRate(Number.isFinite(uppFrom) ? rows.filter((r) => r.win - WEEK >= uppFrom) : rows, { boot });
+    upp = fr || { value: null, interval: null, windows: 0, noRange: true }; // too few rows since: nothing to compare with
   }
   return {
     n: rows.length,
     enough: true,
     windows,
-    rms: Math.sqrt(base.o.rss / Math.max(1, base.o.n - base.o.p)),
+    rms: fw.rms,
+    rangeWindows: fw.windows,
     models,
-    upp: uppOwn || { value: base.upp, interval: iv(uppDraws) },
+    upp,
     omitted: FAMILIES.filter((f) => !fams.includes(f)),
     perWindow: windowFigures(rows, { changes }),
   };
 }
 
-// --- Units per 1% for one account ----------------------------------------------------------------------------------------
+// --- Units per 1% ---------------------------------------------------------------------------------------------------------
 
 // y = x / upp with x the plan units since the window opened (model weights in force, Sonnet-priced), no intercept: upp = sum(x^2) / sum(xy).
-// { value, interval (90% bootstrap, null when thin), n } or null when there are too few rows.
+// The range resamples whole weekly windows with replacement. { value, interval (90%; null with fewer than MIN_RANGE_WINDOWS windows),
+// n, windows, noRange } or null when there are too few rows.
 export function fitRate(rows, { boot = 400 } = {}) {
   const wt = (f) => (typeof planWeights().models?.[f]?.weight === 'number' ? planWeights().models[f].weight : 1);
-  const pts = rows.map((r) => ({ x: FAMILIES.reduce((a, f) => a + wt(f) * r.U[f], 0), y: r.y })).filter((q) => q.x > 0);
+  const pts = rows.map((r) => ({ g: r.grp ?? r.win, x: FAMILIES.reduce((a, f) => a + wt(f) * r.U[f], 0), y: r.y })).filter((q) => q.x > 0);
   if (pts.length < MIN_ROWS) return null;
   const upp = (a) => {
     let sxy = 0; let sxx = 0;
@@ -413,16 +501,20 @@ export function fitRate(rows, { boot = 400 } = {}) {
   };
   const value = upp(pts);
   if (!(value > 0)) return null;
+  const byG = new Map();
+  for (const q of pts) { if (!byG.has(q.g)) byG.set(q.g, []); byG.get(q.g).push(q); }
+  const wins = [...byG.values()];
+  if (wins.length < MIN_RANGE_WINDOWS) return { value, interval: null, n: pts.length, windows: wins.length, noRange: true };
   const rand = rng(20261120);
   const draws = [];
   for (let b = 0; b < boot; b++) {
     const smp = [];
-    for (let i = 0; i < pts.length; i++) smp.push(pts[Math.floor(rand() * pts.length)]);
+    for (let i = 0; i < wins.length; i++) smp.push(...wins[Math.floor(rand() * wins.length)]);
     const v = upp(smp);
     if (v > 0) draws.push(v);
   }
   draws.sort((x, y) => x - y);
-  return { value, interval: draws.length >= 20 ? [quant(draws, 0.05), quant(draws, 0.95)] : null, n: pts.length };
+  return { value, interval: draws.length >= 20 ? [quant(draws, 0.05), quant(draws, 0.95)] : null, n: pts.length, windows: wins.length, noRange: draws.length < 20 };
 }
 
 // --- One figure per weekly window, and the lasting-change rule ---------------------------------------------------------------
@@ -582,52 +674,73 @@ const width = (iv) => (Array.isArray(iv) && iv.length === 2 && iv.every(Number.i
 const r2 = (v) => Math.round(v * 100) / 100;
 const r1 = (v) => Math.round(v * 10) / 10;
 
-// The figures --apply would write: only those whose new interval is tighter than the one in force (shipped plus user file).
-// --apply only TIGHTENS: a figure replaces the one in force only when its interval is narrower, it overlaps the interval in force (a
-// fit that lands far outside what is in force is shown, not applied) and the fit rests on at least MIN_APPLY_WINDOWS weekly windows
-// (rows inside one window are serially correlated, so their bootstrap interval is too tight).
-export const MIN_APPLY_WINDOWS = 3;
-const overlaps = (a, b) => !Array.isArray(b) || b.length < 2 || (Array.isArray(a) && a.length >= 2 && a[0] <= b[1] && b[0] <= a[1]);
+// --- What --apply does -----------------------------------------------------------------------------------------------------
+//
+// Model weights apply themselves, but only when all of these hold: the range comes from whole weekly windows (fitWeights), it leaves out
+// the weight in force (a narrower range that still holds it changes nothing), the family has enough use to be fitted, the weight is above
+// zero, and no transcript was left unread (main). Units per 1% (the default figure and each account's) only become a PROPOSAL, stored in
+// the state folder; `--accept <figure>` puts a stored one in force. Every figure gets a verdict: kept, changed or proposed, and why.
+const excludes = (iv, v) => Array.isArray(iv) && iv.length === 2 && Number.isFinite(v) && (v < iv[0] || v > iv[1]);
+
+export function weightVerdict(m, curWeight, windows) {
+  if (m.held) return { apply: false, reason: `held: ${m.held}; the value in force stays` };
+  if (!Array.isArray(m.interval)) return { apply: false, reason: `no reliable range: ${windows} windows (need ${MIN_RANGE_WINDOWS})` };
+  if (!(r2(m.weight) > 0)) return { apply: false, reason: 'the fitted weight is at or below zero' };
+  if (curWeight === null || excludes(m.interval, curWeight)) return { apply: true, reason: curWeight === null ? 'no value in force' : `the range [${r2(m.interval[0])}, ${r2(m.interval[1])}] over ${windows} windows leaves out the value in force (${curWeight})` };
+  return { apply: false, reason: `the value in force (${curWeight}) fits the data: it lies inside the range [${r2(m.interval[0])}, ${r2(m.interval[1])}]` };
+}
+
+export function rateVerdict(upp, curValue) {
+  if (!upp || !(upp.value > 0)) return { apply: false, reason: 'no fit' };
+  if (!Array.isArray(upp.interval)) return { apply: false, reason: `no reliable range: ${upp.windows} windows (need ${MIN_RANGE_WINDOWS})` };
+  if (excludes(upp.interval, curValue)) return { apply: true, reason: `the range [${r1(upp.interval[0])}, ${r1(upp.interval[1])}] over ${upp.windows} windows leaves out the value in force (${curValue})` };
+  return { apply: false, reason: `the value in force (${curValue}) fits the data: it lies inside the range [${r1(upp.interval[0])}, ${r1(upp.interval[1])}]` };
+}
+
+// The proposal items to patch shape (what typedLimitNotes and the file writer take).
+export function patchOf(items) {
+  const patch = {};
+  for (const it of items) {
+    if (it.figure === 'default') patch.unitsPerPercent = it.entry;
+    else (patch.unitsPerPercentByAccount ||= {})[it.figure.slice('account:'.length)] = it.entry;
+  }
+  return patch;
+}
+
+// Returns { patch (model weights to write now), proposals (units per 1% items to store), decisions, lasting }.
 export function applyPlan(result, current = planWeights(), today = new Date().toISOString().slice(0, 10)) {
   const rho = typeof current.cacheReadFactor?.value === 'number' ? current.cacheReadFactor.value : 1;
-  const source = `calibrate-weights.mjs ${today}: ${result.n} official weekly readings in ${result.windows.filter((w) => w.used).length} windows against local transcripts, cache reads at ${rho} x API price; 90% bootstrap interval.`;
+  const source = `calibrate-weights.mjs ${today}: ${result.n} official weekly readings in ${result.windows.filter((w) => w.used).length} windows against local transcripts, cache reads at ${rho} x API price; 90% range from resampling whole weekly windows within each account, each with its own rate.`;
   const decisions = [];
   const patch = { models: {} };
-  const usedWindows = result.windows.filter((w) => w.used).length;
-  const verdict = (newI, curI) => {
-    if (usedWindows < MIN_APPLY_WINDOWS) return { apply: false, reason: `only ${usedWindows} window(s) behind the fit (need ${MIN_APPLY_WINDOWS})` };
-    if (!(width(newI) < width(curI))) return { apply: false, reason: 'interval not tighter than the one in force' };
-    if (!overlaps(newI, curI)) return { apply: false, reason: 'interval does not overlap the one in force' };
-    return { apply: true, reason: 'interval tighter' };
-  };
+  const proposals = [];
+  const lasting = [];
   for (const [alias, m] of Object.entries(result.models)) {
     if (alias === 'sonnet') continue;
     const cur = current.models?.[alias];
-    const v = verdict(m.interval, cur?.interval);
-    decisions.push({ what: `models.${alias}`, ...v });
-    if (v.apply) {
-      patch.models[alias] = { weight: r2(m.weight), interval: m.interval.map(r2), status: 'measured', date: today, n: m.readings, source };
-    }
+    const v = weightVerdict(m, typeof cur?.weight === 'number' ? cur.weight : null, result.rangeWindows);
+    decisions.push({ what: `models.${alias}`, kind: v.apply ? 'changed' : 'kept', ...v });
+    if (v.apply) patch.models[alias] = { weight: r2(m.weight), interval: m.interval.map(r2), status: 'measured', date: today, n: m.readings, source };
   }
+  if (!Object.keys(patch.models).length) delete patch.models;
+  if (!result.upp) return { patch, proposals, decisions, lasting }; // several accounts: the default figure is not fitted
   const curU = current.unitsPerPercent;
   const lc = Array.isArray(result.perWindow) ? lastingChange(result.perWindow, curU) : { apply: false, reason: 'no per-window figures' };
-  const vu = lc.apply ? { apply: true, reason: 'lasting change' } : isHandSet(curU) ? { apply: false, reason: `set by hand (status ${curU.status}): only a lasting change replaces it (${lc.reason})` } : ordinaryHeld(result.perWindow, curU) ? { apply: false, reason: ordinaryHeld(result.perWindow, curU) } : verdict(result.upp.interval, curU?.interval);
-  decisions.push({ what: 'unitsPerPercent', ...vu });
-  const lasting = [];
+  const held = ordinaryHeld(result.perWindow, curU);
+  const vu = lc.apply ? { apply: true, reason: 'lasting change' } : isHandSet(curU) ? { apply: false, reason: `set by hand (status ${curU.status}): only a lasting change replaces it (${lc.reason})` } : held ? { apply: false, reason: held } : rateVerdict(result.upp, curU?.value);
+  decisions.push({ what: 'unitsPerPercent', kind: vu.apply ? 'proposed' : 'kept', ...vu });
   if (lc.apply) {
-    patch.unitsPerPercent = lastingEntry(lc, curU, today, 'the default figure');
-    lasting.push({ what: 'unitsPerPercent', account: null, old: curU.value, new: patch.unitsPerPercent.value, windows: lc.windows, from: lc.from, to: lc.to });
-  } else if (vu.apply) patch.unitsPerPercent = { value: r1(result.upp.value), interval: result.upp.interval.map(r1), status: 'measured', date: today, source };
-  if (!Object.keys(patch.models).length) delete patch.models;
-  return { patch, decisions, lasting };
+    const entry = lastingEntry(lc, curU, today, 'the default figure');
+    proposals.push({ figure: 'default', old: curU.value, new: entry.value, range: entry.interval, windows: lc.windows, why: `lasting change: ${lc.windows} windows (${lc.from.slice(0, 10)} to ${lc.to.slice(0, 10)}) on one side of the value in force`, entry });
+    lasting.push({ what: 'unitsPerPercent', account: null, old: curU.value, new: entry.value, windows: lc.windows, from: lc.from, to: lc.to });
+  } else if (vu.apply) {
+    const entry = { value: r1(result.upp.value), interval: result.upp.interval.map(r1), status: 'measured', date: today, n: result.upp.n, source };
+    proposals.push({ figure: 'default', old: curU?.value ?? null, new: entry.value, range: entry.interval, windows: result.upp.windows, why: vu.reason, entry });
+  }
+  return { patch, proposals, decisions, lasting };
 }
 
-// The per-account figures --apply would write, held to the same bar as the global figure: at least MIN_APPLY_WINDOWS windows behind the
-// fit and an interval TIGHTER than the one in force. In force is the account's own entry, else the default (another plan is EXPECTED to
-// land far from the default, so there is no overlap test, and the widths are compared relative to their value: a figure of 14 and one
-// of 28 are compared by how sure they are, not by their size). A thin fit (few windows, no or a wide interval) is shown, not written.
-const relWidth = (iv, value) => (value > 0 ? width(iv) / value : Infinity);
-// The figure in force for an account as the lasting-change rule needs it (raw entry, so its `previous` list is there): the account's own
+// The per-account figure in force as the lasting-change rule needs it (raw entry, so its `previous` list is there): the account's own
 // entry (a bare number is a hand-set figure), else the default.
 export function figureInForce(current, acct) {
   const map = current.unitsPerPercentByAccount;
@@ -639,48 +752,89 @@ export function figureInForce(current, acct) {
   return { value: d && d.value > 0 ? d.value : 28.6, interval: d?.interval, date: d?.date, windowsFrom: d?.windowsFrom, status: d?.status, source: d?.source, previous: d?.previous, basis: 'default' };
 }
 
+// The per-account units per 1% to PROPOSE. In force is the account's own entry, else the default.
 export function applyAccountPlan(accounts, current = planWeights(), today = new Date().toISOString().slice(0, 10)) {
   const decisions = [];
-  const patch = {};
+  const proposals = [];
   const lasting = [];
   const rho = typeof current.cacheReadFactor?.value === 'number' ? current.cacheReadFactor.value : 1;
+  const no = (what, reason) => decisions.push({ what, kind: 'kept', apply: false, reason });
   for (const [acct, a] of Object.entries(accounts)) {
     const what = `unitsPerPercentByAccount.${acct}`;
     const inF = figureInForce(current, acct);
     const lc = Array.isArray(a.perWindow) ? lastingChange(a.perWindow, inF) : { apply: false, reason: 'no per-window figures' };
-    if (lc.apply) { // a lasting change replaces what is in force, hand-set or measured, and does not wait for a tighter interval
-      decisions.push({ what, apply: true, kind: 'lasting', reason: 'lasting change' });
-      (patch.unitsPerPercentByAccount ||= {})[acct] = lastingEntry(lc, inF, today, `account ${acct.slice(0, 8)}`);
-      lasting.push({ what, account: acct.slice(0, 8), old: inF.value, new: patch.unitsPerPercentByAccount[acct].value, windows: lc.windows, from: lc.from, to: lc.to });
+    if (lc.apply) { // a lasting change replaces what is in force, hand-set or measured
+      const entry = lastingEntry(lc, inF, today, `account ${acct.slice(0, 8)}`);
+      decisions.push({ what, kind: 'proposed', apply: true, reason: 'lasting change' });
+      proposals.push({ figure: `account:${acct}`, old: inF.value, new: entry.value, range: entry.interval, windows: lc.windows, why: `lasting change: ${lc.windows} windows (${lc.from.slice(0, 10)} to ${lc.to.slice(0, 10)}) on one side of the value in force`, entry });
+      lasting.push({ what, account: acct.slice(0, 8), old: inF.value, new: entry.value, windows: lc.windows, from: lc.from, to: lc.to });
       continue;
     }
     const held = inF.basis === 'account' ? ordinaryHeld(a.perWindow, inF) : null; // an account without its own entry is compared with the default: its figure comes from this run
-    if (held) { decisions.push({ what, apply: false, reason: held }); continue; }
-    if (!a.enough) { decisions.push({ what, apply: false, reason: `only ${a.n} usable readings (need ${MIN_ROWS})` }); continue; }
-    if (a.windows < MIN_APPLY_WINDOWS) { decisions.push({ what, apply: false, reason: `only ${a.windows} window(s) behind the fit (need ${MIN_APPLY_WINDOWS})` }); continue; }
-    const cur = inF.basis === 'account' ? inF : unitsPerPercentFor({ account: acct }); // the entry in `current` itself (same as the file read in use)
-    if (inF.basis === 'account' && isHandSet(inF)) { decisions.push({ what, apply: false, reason: `set by hand (status ${inF.status}): only a lasting change replaces it (${lc.reason})` }); continue; }
-    if (!(relWidth(a.upp.interval, a.upp.value) < relWidth(cur.interval, cur.value))) {
-      decisions.push({ what, apply: false, reason: `interval not tighter than the ${cur.basis === 'account' ? 'one in force' : 'default'}` });
-      continue;
-    }
-    decisions.push({ what, apply: true, reason: cur.basis === 'account' ? 'interval tighter' : 'no figure for this account yet, interval tighter than the default' });
-    (patch.unitsPerPercentByAccount ||= {})[acct] = {
-      value: r1(a.upp.value), ...(a.upp.interval ? { interval: a.upp.interval.map(r1) } : {}), status: 'measured', date: today, n: a.n,
-      source: `calibrate-weights.mjs ${today}: ${a.n} official weekly readings in ${a.windows} windows of this account against the requests made while it was signed in, model weights as in force, cache reads at ${rho} x API price; 90% bootstrap interval.`,
+    if (held) { no(what, held); continue; }
+    if (!a.enough) { no(what, `only ${a.n} usable readings (need ${MIN_ROWS})`); continue; }
+    if (inF.basis === 'account' && isHandSet(inF)) { no(what, `set by hand (status ${inF.status}): only a lasting change replaces it (${lc.reason})`); continue; }
+    const v = rateVerdict(a.upp, inF.value);
+    if (!v.apply) { no(what, v.reason); continue; }
+    const entry = {
+      value: r1(a.upp.value), interval: a.upp.interval.map(r1), status: 'measured', date: today, n: a.n,
+      source: `calibrate-weights.mjs ${today}: ${a.n} official weekly readings in ${a.windows} windows of this account against the requests made while it was signed in, model weights as in force, cache reads at ${rho} x API price; 90% range from resampling whole weekly windows.`,
     };
+    decisions.push({ what, kind: 'proposed', apply: true, reason: v.reason });
+    proposals.push({ figure: `account:${acct}`, old: inF.value, new: entry.value, range: entry.interval, windows: a.windows, why: v.reason, entry });
   }
-  return { patch, decisions, lasting };
+  return { patch: {}, proposals, decisions, lasting };
 }
 
-export function writeUserFile(patch, file = configFilePath('plan-weights.json', stateRoot())) { // where the file already is (config/ first, then the old top-level place); config/ when new
+// --- The stored proposal and the accept step -------------------------------------------------------------------------------
+
+export const PROPOSAL_MAX_DAYS = 14;
+export const proposalFile = () => join(stateRoot(), 'state', 'plan-weights-proposal.json');
+
+// Replaces any earlier proposal; with nothing to propose the old one is removed (it described an older fit). Returns the file, or null.
+export function storeProposal(items, { now = new Date(), file = proposalFile() } = {}) {
+  if (!items.length) { try { unlinkSync(file); } catch { /* none */ } return null; }
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify({ version: 1, date: now.toISOString(), items }, null, 2)}\n`);
+  renameSync(tmp, file);
+  return file;
+}
+
+export const acceptCommand = (items) => `node scripts/calibrate-weights.mjs --accept ${items.map((i) => (i.figure === 'default' ? 'default' : `account:${i.figure.slice('account:'.length, 'account:'.length + 8)}`)).join(',')}`;
+
+// Writes exactly the stored entries of the named figures, with no refit. Refuses (writing nothing) when there is no proposal, a figure is
+// not in it, the value in force changed since, or the proposal is older than PROPOSAL_MAX_DAYS. Returns { ok, reason?, accepted?, file? }.
+export function acceptProposal(names, { current = planWeights(), now = Date.now(), file = proposalFile(), target } = {}) {
+  let prop = null;
+  try { prop = JSON.parse(readFileSync(file, 'utf8')); } catch { /* none */ }
+  if (!prop || !Array.isArray(prop.items) || !prop.items.length) return { ok: false, reason: 'there is no stored proposal: run calibrate-weights.mjs --apply first' };
+  if (!names.length) return { ok: false, reason: `name the figures to accept: ${prop.items.map((i) => i.figure.replace(/^account:(.{8}).*/, 'account:$1')).join(', ')}` };
+  const ageDays = (now - Date.parse(prop.date)) / 86_400_000;
+  if (!(ageDays <= PROPOSAL_MAX_DAYS)) return { ok: false, reason: `the proposal is from ${String(prop.date).slice(0, 10)}, older than ${PROPOSAL_MAX_DAYS} days: run --apply again` };
+  const picked = [];
+  for (const n of names) {
+    const hits = prop.items.filter((i) => i.figure === n || (n.startsWith('account:') && n.length >= 'account:'.length + 4 && i.figure.toLowerCase().startsWith(n.toLowerCase())));
+    if (hits.length !== 1) return { ok: false, reason: hits.length ? `${n} matches more than one stored figure: use more characters` : `${n} is not in the stored proposal (it holds: ${prop.items.map((i) => i.figure.replace(/^account:(.{8}).*/, 'account:$1')).join(', ')})` };
+    const it = hits[0];
+    const nowValue = it.figure === 'default' ? current.unitsPerPercent?.value : figureInForce(current, it.figure.slice('account:'.length)).value;
+    if (nowValue !== it.old) return { ok: false, reason: `the value in force for ${n} is ${nowValue} now, not ${it.old} as when it was proposed: run --apply again` };
+    if (!picked.includes(it)) picked.push(it);
+  }
+  const wrote = writeUserFile(patchOf(picked), target, { replace: true });
+  const left = prop.items.filter((i) => !picked.includes(i));
+  if (left.length) { prop.items = left; writeFileSync(file, `${JSON.stringify(prop, null, 2)}\n`); } else { try { unlinkSync(file); } catch { /* gone */ } }
+  return { ok: true, accepted: picked.map((i) => ({ figure: i.figure, old: i.old, new: i.new })), file: wrote };
+}
+
+export function writeUserFile(patch, file = configFilePath('plan-weights.json', stateRoot()), { replace = false } = {}) { // where the file already is (config/ first, then the old top-level place); config/ when new
   let cur = {};
   try { cur = JSON.parse(readFileSync(file, 'utf8')); } catch { /* none yet */ }
   if (!cur || typeof cur !== 'object' || Array.isArray(cur)) cur = {};
-  const next = { ...cur, ...(patch.unitsPerPercent ? { unitsPerPercent: { ...(cur.unitsPerPercent || {}), ...patch.unitsPerPercent } } : {}) };
+  const next = { ...cur, ...(patch.unitsPerPercent ? { unitsPerPercent: { ...(replace ? {} : cur.unitsPerPercent || {}), ...patch.unitsPerPercent } } : {}) };
   if (patch.unitsPerPercentByAccount) {
     next.unitsPerPercentByAccount = { ...(cur.unitsPerPercentByAccount || {}) };
-    for (const [a, v] of Object.entries(patch.unitsPerPercentByAccount)) next.unitsPerPercentByAccount[a] = { ...(next.unitsPerPercentByAccount[a] || {}), ...v };
+    for (const [a, v] of Object.entries(patch.unitsPerPercentByAccount)) next.unitsPerPercentByAccount[a] = { ...(replace ? {} : next.unitsPerPercentByAccount[a] || {}), ...v };
   }
   if (patch.models) {
     next.models = { ...(cur.models || {}) };
@@ -701,9 +855,9 @@ function argOf(argv, name) {
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : null;
 }
 
-// The lasting-change lines: one per figure, "applied" once written, else "would be applied".
-const lastingReport = (list, applied) => list.map((l) => ({ ...l, applied }));
-const lastingLine = (l) => `${l.account ? `Account ${l.account}` : 'Default figure'}: ${l.old} -> ${l.new} from ${l.windows} windows (${l.from.slice(0, 10)} to ${l.to.slice(0, 10)}), lasting change ${l.applied ? 'applied' : 'would be applied'}.`;
+// The lasting-change lines: one per figure. A lasting change is only ever proposed.
+const lastingReport = (list) => list.map((l) => ({ ...l, applied: false, proposed: true }));
+const lastingLine = (l) => `${l.account ? `Account ${l.account}` : 'Default figure'}: ${l.old} -> ${l.new} from ${l.windows} windows (${l.from.slice(0, 10)} to ${l.to.slice(0, 10)}), lasting change proposed, not in force.`;
 
 // A figure this run writes (or would write) for an account whose weekly limit is typed does not count: the typed limit still wins
 // (weeklyLimitAt). One entry per account, compared with the NEW figure. Accounts with no typed limit give no entry.
@@ -733,17 +887,55 @@ function printScanNotes(scan, applyBlocked) {
   if (applyBlocked) console.log(applyBlocked);
 }
 
+// kept, changed or proposed (without --apply: would be changed, would be proposed)
+const wordOf = (d, applying) => (d.kind === 'kept' ? 'kept' : d.kind === 'changed' ? (applying ? 'changed' : 'would be changed') : (applying ? 'proposed' : 'would be proposed'));
+
 // Per-account lines (account ids shortened to 8 characters).
 function printAccounts(accounts, accPlan, applying) {
   for (const [acct, a] of Object.entries(accounts)) {
     const d = accPlan.decisions.find((x) => x.what === `unitsPerPercentByAccount.${acct}`);
     const cur = unitsPerPercentFor({ account: acct });
     const fit1 = a.enough ? `${a.upp.value.toFixed(1)} ${a.upp.interval ? `[${a.upp.interval[0].toFixed(1)}, ${a.upp.interval[1].toFixed(1)}]` : '-'} from ${a.n} readings in ${a.windows} windows` : `no fit (${a.n} usable readings in ${a.windows} windows)`;
-    console.log(`Account ${acct.slice(0, 8)}: units per 1% ${fit1}; in force ${cur.value} (${cur.basis}); ${d && d.apply ? (applying ? 'written' : 'would be written') : `not written: ${d ? d.reason : 'no fit'}`}${a.unattributedWindows ? `; ${a.unattributedWindows} window(s) left out as unattributed (the switch time inside them is unknown)` : ''}.`);
+    console.log(`Account ${acct.slice(0, 8)}: units per 1% ${fit1}; in force ${cur.value} (${cur.basis}); ${d ? `${wordOf(d, applying)}: ${d.reason}` : 'kept: no fit'}${a.unattributedWindows ? `; ${a.unattributedWindows} window(s) left out as unattributed (the switch time inside them is unknown)` : ''}.`);
   }
 }
 
+// The rows of every account for the weights: each account's own readings and requests, windows from the history's start on and without a
+// span of unknown switch time, tagged with the account so that a window is resampled within its account.
+function pooledRows(accts, readings, reqs, history, since) {
+  const start = history.length ? Date.parse(history[0].at) : Infinity;
+  const spans = uncertainSpans(history);
+  const rows = [];
+  const windows = [];
+  for (const acct of accts) {
+    const sc = scopeToAccount(acct, readings, reqs, history);
+    const b = buildRows(sc.readings, sc.reqs, { since });
+    const mine = b.rows.filter((r) => r.win - WEEK >= start && !spans.some((s) => s.from < r.t && s.to > r.win - WEEK)).map((r) => ({ ...r, acct, grp: `${acct}|${r.win}` }));
+    rows.push(...mine);
+    for (const w of b.windows) windows.push({ ...w, acct, used: mine.filter((r) => r.win === Date.parse(w.reset)).length });
+  }
+  return { rows, windows };
+}
+
+const proposalOut = (items, file) => ({ inForce: false, stored: file, items: items.map(({ entry, ...rest }) => rest), ...(items.length ? { acceptCommand: acceptCommand(items) } : {}) });
+function printProposal(items, file, applying) {
+  if (!items.length) { console.log(applying ? 'No units per 1% is proposed (an earlier stored proposal, if any, was removed).' : 'No units per 1% would be proposed.'); return; }
+  for (const i of items) console.log(`${i.figure === 'default' ? 'Default figure' : `Account ${i.figure.slice(8, 16)}`}: ${i.old} -> ${i.new}${i.range ? ` [${i.range[0]}, ${i.range[1]}]` : ''}, ${i.windows} windows: ${i.why}.`);
+  if (applying) console.log(`Proposed, not in force. Stored in ${file}. To put it in force: ${acceptCommand(items)}`);
+  else console.log('Run again with --apply to store this as a proposal (it stays out of force until you accept it).');
+}
+
+function acceptMain(argv) {
+  const names = (argOf(argv, '--accept') || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const r = acceptProposal(names);
+  if (argv.includes('--json')) console.log(JSON.stringify(r, null, 2));
+  else if (r.ok) for (const a of r.accepted) console.log(`Accepted ${a.figure === 'default' ? 'the default figure' : `account ${a.figure.slice(8, 16)}`}: ${a.old} -> ${a.new}, written to ${r.file}.`);
+  else console.log(`Nothing was written: ${r.reason}.`);
+  return r.ok ? 0 : 2;
+}
+
 export function main(argv = process.argv.slice(2), opts = {}) {
+  if (argv.includes('--accept')) return acceptMain(argv);
   const projects = argOf(argv, '--projects') || join(claudeDir(), 'projects');
   const samplesFile = argOf(argv, '--samples') || join(stateRootPath(), 'state', 'plan-meter-samples.jsonl'); // a read: never creates the state root
   const since = argOf(argv, '--since') ? Date.parse(argOf(argv, '--since')) : NaN;
@@ -752,11 +944,11 @@ export function main(argv = process.argv.slice(2), opts = {}) {
   const scan = scanTranscripts(projects, { days, ...(opts.scan || {}) });
   // The meter samples file counts like a transcript: one that cannot be read to its end is a gap too.
   const fromSamples = readSamples(samplesFile, scan.gaps);
-  // A gap (a transcript or the samples file that could not be listed, dated or read to its end) means the figures may be wrong: nothing is applied then.
+  // A gap (a transcript or the samples file that could not be listed, dated or read to its end) means the figures may be wrong: nothing is applied or proposed then.
   const wantApply = argv.includes('--apply');
   const apply = wantApply && scan.gaps.length === 0;
   const blockedApply = wantApply && !apply;
-  const applyBlocked = blockedApply ? `--apply wrote nothing: ${scan.gaps.length} transcript file(s) or folder(s) could not be read in full (listed above). Fix them and run again.` : null;
+  const applyBlocked = blockedApply ? `--apply wrote nothing and stored no proposal: ${scan.gaps.length} transcript file(s) or folder(s) could not be read in full (listed above). Fix them and run again.` : null;
   if (!argv.includes('--json')) printScanNotes(scan, applyBlocked);
   const readings = dedupeReadings([...fromSamples, ...scan.readings]);
   const current = planWeights();
@@ -768,17 +960,12 @@ export function main(argv = process.argv.slice(2), opts = {}) {
   const changes = {};
   for (const c of configuredAccounts()) changes[c.id] = c.limitChanges.map((x) => x.fromMs);
   const accounts = perAccount ? fitAccounts(readings, scan.reqs, history, { boot, since, changes, current }) : {};
-  let fitReadings = readings;
-  let fitReqs = scan.reqs;
   let scopeNote = '';
-  if (perAccount) { // two meters in one regression would mean nothing: fit the model weights on the account in use
-    const mine = currentAccount() || [...readings].reverse().find((r) => r.acct)?.acct;
-    const sc = scopeToAccount(mine, readings, scan.reqs, history);
-    fitReadings = sc.readings; fitReqs = sc.reqs;
-    scopeNote = `${tagged.length} accounts have tagged readings: the model weights were fitted on account ${String(mine).slice(0, 8)} only, and the default unitsPerPercent is left alone (per-account rates below).`;
-  }
+  // Each window has a rate of its own, so the weights are fitted over the windows of all accounts, resampled within each account.
+  const prebuilt = perAccount ? pooledRows(tagged, readings, scan.reqs, history, since) : null;
+  if (perAccount) scopeNote = `${tagged.length} accounts have tagged readings: the model weights were fitted over the windows of all of them (each window with its own rate, resampled within its account), and the default unitsPerPercent is left alone (per-account rates below).`;
   const own = tagged.length === 1 ? tagged[0] : currentAccount(); // the account whose meter the default figure follows
-  const result = fit(fitReadings, fitReqs, { boot, since, uppFrom: perAccount ? NaN : Date.parse(current.unitsPerPercent?.windowsFrom), changes: perAccount || !own ? [] : changes[String(own).toLowerCase()] || changes[own] || [] });
+  const result = fit(readings, scan.reqs, { boot, since, uppFrom: perAccount ? NaN : Date.parse(current.unitsPerPercent?.windowsFrom), changes: perAccount || !own ? [] : changes[String(own).toLowerCase()] || changes[own] || [], prebuilt, current });
   const out = {
     sources: { transcripts: scan.files, requests: scan.reqs.length, samples: fromSamples.length, transcriptReadings: scan.readings.length, readings: readings.length },
     cacheReadFactor: current.cacheReadFactor?.value ?? 1,
@@ -787,29 +974,28 @@ export function main(argv = process.argv.slice(2), opts = {}) {
     result,
     ...(perAccount ? { accounts, accountApply: null } : {}),
   };
-  const accPlan = perAccount ? applyAccountPlan(accounts, current) : { patch: {}, decisions: [], lasting: [] };
+  const accPlan = perAccount ? applyAccountPlan(accounts, current) : { patch: {}, proposals: [], decisions: [], lasting: [] };
   if (perAccount) out.accountApply = accPlan;
+  const plan = result.enough ? applyPlan(result, current) : { patch: {}, proposals: [], decisions: [], lasting: [] };
+  if (result.enough) out.apply = plan;
+  const proposals = [...plan.proposals, ...accPlan.proposals];
+  // The weights apply themselves (only the ones applyPlan found safe); units per 1% is stored as a proposal and stays out of force.
+  if (apply && plan.patch.models) out.written = writeUserFile({ models: plan.patch.models });
+  const proposalFileWritten = apply ? storeProposal(proposals.map((p) => ({ ...p }))) : null;
+  if (apply) out.proposal = proposalOut(proposals, proposalFileWritten);
+  out.lasting = lastingReport([...plan.lasting, ...accPlan.lasting]);
+  out.typedLimits = typedLimitNotes(patchOf(proposals), own);
   if (!result.enough) {
-    const wrote = apply && accPlan.patch.unitsPerPercentByAccount ? writeUserFile(accPlan.patch) : null;
-    if (wrote) out.written = wrote;
-    out.lasting = lastingReport(accPlan.lasting, apply && !!wrote);
-    out.typedLimits = typedLimitNotes(accPlan.patch, own);
     if (argv.includes('--json')) console.log(JSON.stringify(out, null, 2));
     else {
-      console.log(`Not enough usable weekly readings to fit (${result.n} rows, need ${MIN_ROWS}; ${readings.length} readings found, ${scan.reqs.length} requests). ${wrote ? 'Wrote the per-account rates only.' : 'Nothing changed.'}`);
+      console.log(`Not enough usable weekly readings to fit (${result.n} rows, need ${MIN_ROWS}; ${readings.length} readings found, ${scan.reqs.length} requests). No weight was changed.`);
       printAccounts(accounts, accPlan, apply);
       for (const l of out.lasting) console.log(lastingLine(l));
       for (const n of out.typedLimits) console.log(typedLine(n));
+      if (apply) printProposal(proposals, proposalFileWritten, true);
     }
-    return blockedApply ? 2 : wrote ? 0 : 1;
+    return blockedApply ? 2 : proposalFileWritten ? 0 : 1;
   }
-  const plan = applyPlan(result, current);
-  if (perAccount) { delete plan.patch.unitsPerPercent; plan.decisions = plan.decisions.filter((d) => d.what !== 'unitsPerPercent'); plan.lasting = []; }
-  out.apply = plan;
-  const patchAll = { ...plan.patch, ...accPlan.patch };
-  if (apply && (patchAll.models || patchAll.unitsPerPercent || patchAll.unitsPerPercentByAccount)) out.written = writeUserFile(patchAll);
-  out.lasting = lastingReport([...plan.lasting, ...accPlan.lasting], !!out.written);
-  out.typedLimits = typedLimitNotes(patchAll, own);
   if (argv.includes('--json')) { console.log(JSON.stringify(out, null, 2)); return blockedApply ? 2 : 0; }
 
   const f = (v, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : '-');
@@ -818,24 +1004,28 @@ export function main(argv = process.argv.slice(2), opts = {}) {
   console.log(`Plan weights fit: ${result.n} weekly readings in ${win.filter((w) => w.used).length} windows (${readings.length} distinct readings found: ${fromSamples.length} in the samples file, ${scan.readings.length} in transcripts; ${scan.reqs.length} requests from ${scan.files} transcript files). Residual sd ${f(result.rms)} points. Cache reads at ${out.cacheReadFactor} x API price.`);
   for (const w of win.filter((x) => x.excluded)) console.log(`Left out: window ending ${w.reset.slice(0, 16)}Z (${w.readings} readings): ${w.excluded}.`);
   console.log('');
-  console.log('model   weight   90% interval     readings  calls      in force (interval, status)       change');
+  console.log('model   weight   90% range        readings  calls      in force (interval, status)       verdict');
   for (const [alias, m] of Object.entries(result.models)) {
     const cur = current.models?.[alias];
     const d = plan.decisions.find((x) => x.what === `models.${alias}`);
     const inForce = cur ? `${cur.weight} ${ivs(cur.interval, 2)} ${cur.status || ''}` : '-';
-    console.log(`${alias.padEnd(7)} ${f(m.weight).padEnd(8)} ${ivs(m.interval).padEnd(16)} ${String(m.readings).padEnd(9)} ${String(m.calls).padEnd(10)} ${inForce.padEnd(33)} ${alias === 'sonnet' ? 'baseline' : d && d.apply ? 'tighter' : 'no'}`);
+    console.log(`${alias.padEnd(7)} ${f(m.weight).padEnd(8)} ${ivs(m.interval).padEnd(16)} ${String(m.readings).padEnd(9)} ${String(m.calls).padEnd(10)} ${inForce.padEnd(33)} ${alias === 'sonnet' ? 'baseline' : d ? wordOf(d, apply) : '-'}`);
   }
   for (const a of result.omitted) console.log(`${a.padEnd(7)} no usage in the fitted windows: weight left as it is`);
+  console.log('');
+  for (const d of plan.decisions.filter((x) => x.what.startsWith('models.'))) console.log(`${d.what.slice(7)}: ${wordOf(d, apply)}. ${d.reason}.`);
   const cu = current.unitsPerPercent;
   const du = plan.decisions.find((x) => x.what === 'unitsPerPercent');
   console.log('');
   if (scopeNote) console.log(scopeNote);
-  console.log(`Units per 1% of the weekly limit (Sonnet-priced): ${f(result.upp.value, 1)} ${ivs(result.upp.interval, 1)}; in force ${cu ? `${cu.value} ${ivs(cu.interval, 1)}` : '-'}; ${perAccount ? 'default left alone' : du && du.apply ? 'tighter' : 'not tighter'}.`);
+  if (result.upp) console.log(`Units per 1% of the weekly limit (Sonnet-priced): ${f(result.upp.value, 1)} ${ivs(result.upp.interval, 1)} from ${result.upp.windows} windows; in force ${cu ? `${cu.value} ${ivs(cu.interval, 1)}` : '-'}; ${du ? `${wordOf(du, apply)}: ${du.reason}` : 'kept'}.`);
+  else console.log(`Units per 1% of the weekly limit: in force ${cu ? `${cu.value} ${ivs(cu.interval, 1)}` : '-'}; default left alone.`);
   printAccounts(accounts, accPlan, apply);
   for (const l of out.lasting) console.log(lastingLine(l));
   for (const n of out.typedLimits) console.log(typedLine(n));
-  if (apply) console.log(out.written ? `Wrote the tighter figures to ${out.written}.` : 'Nothing is tighter than what is in force: no file written.');
-  else if (scan.gaps.length === 0 && (patchAll.models || patchAll.unitsPerPercent || patchAll.unitsPerPercentByAccount)) console.log('Run again with --apply to write the tighter figures to the per-user file.');
+  if (apply) console.log(out.written ? `Changed model weights written to ${out.written}.` : 'No model weight changed: no file written.');
+  else if (scan.gaps.length === 0 && plan.patch.models) console.log('Run again with --apply to write the changed model weights.');
+  if (apply || (scan.gaps.length === 0 && proposals.length)) printProposal(proposals, proposalFileWritten, apply);
   return blockedApply ? 2 : 0;
 }
 
