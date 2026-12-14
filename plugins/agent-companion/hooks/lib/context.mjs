@@ -2323,7 +2323,7 @@ export function configFilePath(name, root = stateRootPath()) {
 export const KNOWN_CONFIG_FILES = Object.freeze([
   { name: 'settings.json', note: 'plugin options (the settings home)' },
   { name: 'model-tiers.json', note: 'user routing table, merged by alias' },
-  { name: 'plan-weights.json', note: 'user plan weights; written by scripts/calibrate-weights.mjs --apply' },
+  { name: 'plan-weights.json', note: 'user plan weights; model weights written by scripts/calibrate-weights.mjs --apply, limits by its --accept' },
   { name: 'compaction.json', note: 'user compaction figures' },
   { name: 'model-pricing.json', note: 'user price table' },
   { name: 'rollout.json', note: '{change-id: activeFrom UTC} schedule' },
