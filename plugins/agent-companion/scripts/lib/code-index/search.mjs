@@ -511,7 +511,7 @@ function queryHashOf(query, kind, scope, opts) {
  * The fallback of a several-word search that found nothing: search for the names in the words (see names.mjs), one name at a time,
  * with the kind, scope, path and language filters of the search itself. Returns null when the words hold no name to search.
  * Order, for kind any: files named exactly like a name, definitions (exact first), text hits, other file hits, memory anchors.
- * A plain word (no name shape) is used only when the sentence holds no shaped name, only as the exact name of an indexed
+ * A plain word (no name shape) is used only when the sentence holds no shaped name at all (not when the shaped names find nothing), only as the exact name of an indexed
  * definition (or its references, for --kind refs), never for --kind text or file.
  */
 function searchNames(db, q, kind, ctx) {
@@ -540,8 +540,8 @@ function searchNames(db, q, kind, ctx) {
     }
   };
   if (names.length) fromNames(names);
-  const found = () => defs.length || refs.length || text.some((l) => l.length) || files.length || mem.length;
-  if (!(names.length && found()) && (kind === 'def' || kind === 'any' || kind === 'refs')) {
+  // Plain words only when the sentence holds no shaped name at all: names that find nothing are an answer (nothing), not a reason to guess.
+  if (!names.length && (kind === 'def' || kind === 'any' || kind === 'refs')) {
     let used = 0;
     for (const w of plain) {
       if (used >= MAX_PLAIN) break;
@@ -758,6 +758,10 @@ export function formatSearch(result, opts = {}) {
   if (result.transcriptsUnavailable) head.push(result.transcriptsNeedUpgrade ? 'note: transcript store needs upgrading (the next ingest does it)' : 'note: transcript store not built');
   const lines = [];
   let hits = result.hits;
+  const nf = result.nameFallback;
+  const nameList = nf ? nf.names.join(', ') : '';
+  // The notice comes before every result: the ambiguity list too, for every kind and on every page.
+  if (nf && !result.empty) lines.push(`the full search found nothing; searched the names in it instead: ${nameList}. Next time send one name (function, class, file or exact string).`);
   if (result.ambiguous && result.offset === 0) {
     const a = result.ambiguous;
     const cut = a.count > a.candidates.length;
@@ -767,9 +771,6 @@ export function formatSearch(result, opts = {}) {
     }
     hits = [];
   }
-  const nf = result.nameFallback;
-  const nameList = nf ? nf.names.join(', ') : '';
-  if (nf && !result.empty) lines.push(`the full search found nothing; searched the names in it instead: ${nameList}. Next time send one name (function, class, file or exact string).`);
   if (result.empty) lines.push(`${result.noIndexedFileUnder ? `no indexed file under --path ${result.noIndexedFileUnder}` : 'no matches'}${nf ? ` (the full search found nothing, and neither did the names in it: ${nameList}; send one name next time)` : ''}. ${result.fallback}`);
   const tailFor = (shown) => {
     const more = result.has_more || shown < result.hits.length;

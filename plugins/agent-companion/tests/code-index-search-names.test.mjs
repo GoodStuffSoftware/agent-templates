@@ -292,6 +292,45 @@ test('fallback: an absolute path inside the checkout finds the file', { skip }, 
 
 test('fallback: prose such as and/or does not hide an indexed plain word', { skip }, () => withStore((s) => {
   const r = nf(s, 'where does the tokenizer handle and/or stuff');
-  assert.deepEqual(r.nameFallback.names, ['and/or', 'tokenizer']);
+  assert.deepEqual(r.nameFallback.names, ['tokenizer'], 'and/or is prose, not a path');
   assert.ok(r.hits.some((h) => h.type === 'def' && h.name === 'tokenizer'));
+}));
+
+// ---- no plain-word guesses next to a shaped name; the notice comes first ----
+
+test('fallback: a shaped name that finds nothing is never replaced by plain words from the sentence', { skip }, () => withStore((s) => {
+  for (const q of ['what calls missingThing in tokenizer land', 'where is the function that resolves the scope, noSuchName, defined', 'is tokenizer used by lookup_missing_thing here']) {
+    for (const kind of [undefined, 'def', 'refs']) {
+      const r = nf(s, q, kind ? { kind } : {});
+      assert.equal(r.empty, true, `${q} ${kind}`);
+      assert.equal(r.nameFallback.found, false);
+      assert.ok(r.nameFallback.names.every((n) => n !== 'tokenizer' && n !== 'scope'), r.nameFallback.names.join());
+    }
+  }
+  assert.match(formatSearch(nf(s, 'what calls missingThing in tokenizer land')).text, /neither did the names in it: missingThing;/);
+  // without any shaped name the plain word still works
+  assert.deepEqual(nf(s, 'where is tokenizer used in the thing').nameFallback.names, ['tokenizer']);
+}));
+
+test('fallback: the notice comes before the ambiguity list and the hits, for every kind and on page 2', { skip }, () => withStore((s) => {
+  const notice = /^the full search found nothing; searched the names in it instead: genericName\./m;
+  for (const kind of [undefined, 'def']) {
+    const r = nf(s, 'which file defines the genericName constant', kind ? { kind } : {});
+    assert.ok(r.ambiguous, 'ambiguous');
+    const lines = formatSearch(r).text.split('\n');
+    const n = lines.findIndex((l) => notice.test(l));
+    const a = lines.findIndex((l) => l.startsWith('ambiguous:'));
+    assert.ok(n >= 0 && a > n, `${kind}: notice ${n} before ambiguous ${a}`);
+  }
+  const p1 = nf(s, 'which file defines the genericName constant', { limit: 10, kind: 'def' });
+  const p2 = nf(s, 'which file defines the genericName constant', { limit: 10, kind: 'def', cursor: p1.cursor });
+  const lines = formatSearch(p2).text.split('\n');
+  const n = lines.findIndex((l) => notice.test(l));
+  const firstHit = lines.findIndex((l) => /^def /.test(l) || /\.js:/.test(l));
+  assert.ok(n >= 1 && (firstHit < 0 || n < firstHit), 'notice on page 2 before the hits');
+  for (const kind of ['text', 'file', 'refs']) {
+    const t = formatSearch(nf(s, 'what about the parseFooBar thing', { kind })).text.split('\n');
+    const i = t.findIndex((l) => notice.test(l) || /^the full search found nothing/.test(l));
+    if (i >= 0) assert.equal(i, 1, `${kind}: notice right after the index line`);
+  }
 }));

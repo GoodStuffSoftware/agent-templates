@@ -77,6 +77,8 @@ export function recogniseNames(query) {
       if (plain.length < 12) plain.push(raw);
       return;
     }
+    // prose written as a path (and/or, he/she): every segment a stop word, so not a name
+    if (shape === 'path' && raw.split(/[/\\]/).filter(Boolean).every((p) => PLAIN_STOP.has(p.toLowerCase()))) return;
     const text = shape === 'path' ? raw.replace(/\\/g, '/').replace(/^\.\//, '') : raw;
     if (seen.has('n:' + text)) return;
     seen.add('n:' + text);
