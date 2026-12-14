@@ -332,7 +332,7 @@ const quant = (a, p) => a[Math.min(a.length - 1, Math.max(0, Math.round(p * (a.l
 //
 // A weekly window has a limit of its own (a plan change, a promotion, a step nobody announced), so a weight must not depend on one
 // shared rate. Each window gets its own rate a_j: weekly % = a_j * (Sonnet units + sum of weight_f * units of family f), and the weights
-// are the figures that fit all windows at once (alternating least squares: the a_j given the weights, then the weights given the a_j).
+// are the figures that fit all windows at once (the a_j are taken out exactly, so the error is a function of the weights alone).
 // The range resamples whole windows with replacement, within each account (a window's readings are serially correlated, single readings
 // are not independent: resampling them gave 1.75 to 1.80 where whole weeks gave 0.73 to 2.53). Each draw refits the weights.
 //
@@ -342,6 +342,8 @@ export const MIN_RANGE_WINDOWS = 5;
 // Too little use to fit a model family. Measured 2026-12-14 on two accounts, files over 512 MB included: Sonnet and Opus carry most units,
 // while haiku and fable are a few percent of a window at most or absent, and free fits gave haiku 7.18 and fable -0.98. A family can be fitted
 // only when it is at least MIN_USE_SHARE of a window's units in at least MIN_USE_WINDOWS windows; otherwise it is held at its value in force.
+// Why 5% in 5 windows at least: of the 13 real windows Opus is at least 21% in all 13, haiku 6% in one and at most 2.4% in the others,
+// fable at most 0.7%. A family with this little use cannot be told apart from noise, so the rule keeps Opus free and holds haiku and fable.
 export const MIN_USE_SHARE = 0.05;
 export const MIN_USE_WINDOWS = 5;
 const WEIGHT_MAX = 8;
@@ -369,28 +371,76 @@ export function useOf(rows, fams) {
   return out;
 }
 
-function als(groups, free, heldW, start) {
-  const w = { ...start };
-  const base = (r) => r.U.sonnet + Object.keys(heldW).reduce((a, f) => a + heldW[f] * r.U[f], 0);
-  const rates = () => groups.map((g) => {
-    let sxy = 0; let sxx = 0;
-    for (const r of g.rows) { const x = base(r) + free.reduce((a, f) => a + w[f] * r.U[f], 0); sxy += x * r.y; sxx += x * x; }
-    return sxx > 0 ? sxy / sxx : 0;
-  });
-  for (let it = 0; it < 60; it++) {
-    const a = rates();
-    const X = []; const y = [];
-    groups.forEach((g, j) => { if (!(a[j] > 0)) return; for (const r of g.rows) { X.push(free.map((f) => a[j] * r.U[f])); y.push(r.y - a[j] * base(r)); } });
-    const o = X.length > free.length ? ols(X, y) : null;
-    if (!o) break;
-    let d = 0;
-    free.forEach((f, i) => { const v = Math.min(WEIGHT_MAX, Math.max(0, o.beta[i])); d = Math.max(d, Math.abs(v - w[f])); w[f] = v; });
-    if (d < 1e-4) break;
+// Per window, the sums the fit needs, kept once: with x = base + sum w_f u_f (base = Sonnet units plus the held families at their weights),
+// the best rate is Sxy / Sxx and the window's squared error is Syy - Sxy^2 / Sxx, a function of the weights alone.
+function windowSums(g, free, heldW) {
+  const k = free.length;
+  const s = { n: g.rows.length, yy: 0, by: 0, bb: 0, fy: new Array(k).fill(0), bf: new Array(k).fill(0), ff: Array.from({ length: k }, () => new Array(k).fill(0)) };
+  for (const r of g.rows) {
+    const b = r.U.sonnet + Object.keys(heldW).reduce((a, f) => a + heldW[f] * r.U[f], 0);
+    s.yy += r.y * r.y; s.by += b * r.y; s.bb += b * b;
+    for (let i = 0; i < k; i++) {
+      const ui = r.U[free[i]];
+      s.fy[i] += ui * r.y; s.bf[i] += b * ui;
+      for (let j = 0; j < k; j++) s.ff[i][j] += ui * r.U[free[j]];
+    }
   }
-  const a = rates();
-  let rss = 0; let n = 0;
-  groups.forEach((g, j) => { for (const r of g.rows) { const x = base(r) + free.reduce((s, f) => s + w[f] * r.U[f], 0); rss += (r.y - a[j] * x) ** 2; n++; } });
-  return { w, rss, n };
+  return s;
+}
+function errorAt(sums, v) {
+  const k = v.length;
+  let e = 0;
+  for (const s of sums) {
+    let sxy = s.by; let sxx = s.bb;
+    for (let i = 0; i < k; i++) {
+      sxy += v[i] * s.fy[i]; sxx += 2 * v[i] * s.bf[i];
+      for (let j = 0; j < k; j++) sxx += v[i] * v[j] * s.ff[i][j];
+    }
+    e += sxy > 0 && sxx > 0 ? s.yy - sxy * sxy / sxx : s.yy; // a rate cannot be negative
+  }
+  return e;
+}
+
+// The weights that minimise the summed error over the windows, each window's rate taken out exactly. Not alternating between rates and
+// weights: Opus use moves with Sonnet use inside a window, so each round moved the weight a tiny step and the result stayed near its start.
+// Search: a coarse grid over 0..WEIGHT_MAX, then a joint pattern search (all combined +-step moves) from the best grid points and from `hint`.
+function minimise(sums, k, hint) {
+  const per = k === 1 ? 81 : k === 2 ? 17 : k === 3 ? 9 : 5;
+  const pts = [];
+  const idx = new Array(k).fill(0);
+  for (;;) {
+    const v = idx.map((i) => WEIGHT_MAX * i / (per - 1));
+    pts.push({ v, e: errorAt(sums, v) });
+    let d = 0;
+    while (d < k && ++idx[d] === per) idx[d++] = 0;
+    if (d === k) break;
+  }
+  pts.sort((a, b) => a.e - b.e);
+  const starts = pts.slice(0, 3).map((p) => p.v);
+  if (hint) starts.push(hint.map((x) => Math.min(WEIGHT_MAX, Math.max(0, x))));
+  const dirs = [];
+  const total = 3 ** k;
+  for (let c = 0; c < total; c++) { const d = []; let q = c; for (let i = 0; i < k; i++) { d.push((q % 3) - 1); q = Math.floor(q / 3); } if (d.some((x) => x)) dirs.push(d); }
+  let best = null;
+  for (const s0 of starts) {
+    let v = s0; let e = errorAt(sums, v); let step = WEIGHT_MAX / (per - 1);
+    while (step > 1e-5) {
+      let moved = false;
+      for (const d of dirs) {
+        const u = v.map((x, i) => Math.min(WEIGHT_MAX, Math.max(0, x + d[i] * step)));
+        const eu = errorAt(sums, u);
+        if (eu < e - 1e-12) { v = u; e = eu; moved = true; }
+      }
+      if (!moved) step /= 2;
+    }
+    if (!best || e < best.e) best = { v, e };
+  }
+  return best;
+}
+
+function fitSums(sums, free, hint) {
+  const best = minimise(sums, free.length, hint);
+  return { w: Object.fromEntries(free.map((f, i) => [f, best.v[i]])), rss: best.e, n: sums.reduce((a, s) => a + s.n, 0), sums };
 }
 
 // { weights: {family: weight} for the free families, intervals: {family: [lo, hi] | null}, held: {family: reason}, windows, use, rms }.
@@ -407,18 +457,18 @@ export function fitWeights(rows, { boot = 400, current = planWeights() } = {}) {
   const groups = groupBy(rows);
   const windows = groups.length;
   if (!free.length) return { weights: {}, intervals: {}, held, heldW, windows, use, rms: null, free };
-  const start = Object.fromEntries(free.map((f) => [f, typeof current.models?.[f]?.weight === 'number' ? current.models[f].weight : 1]));
-  const base = als(groups, free, heldW, start);
+  const sumsOf = groups.map((g) => ({ acct: g.acct, s: windowSums(g, free, heldW) }));
+  const base = fitSums(sumsOf.map((x) => x.s), free, null); // the weight in force is not a start: the result must not depend on it
   const intervals = Object.fromEntries(free.map((f) => [f, null]));
   if (windows >= MIN_RANGE_WINDOWS) {
     const strata = new Map();
-    for (const g of groups) { if (!strata.has(g.acct)) strata.set(g.acct, []); strata.get(g.acct).push(g); }
+    for (const g of sumsOf) { if (!strata.has(g.acct)) strata.set(g.acct, []); strata.get(g.acct).push(g.s); }
     const rand = rng(20261214);
     const draws = Object.fromEntries(free.map((f) => [f, []]));
     for (let b = 0; b < boot; b++) {
       const smp = [];
       for (const list of strata.values()) for (let i = 0; i < list.length; i++) smp.push(list[Math.floor(rand() * list.length)]);
-      const r = als(smp, free, heldW, base.w);
+      const r = fitSums(smp, free, free.map((f) => base.w[f]));
       for (const f of free) draws[f].push(r.w[f]);
     }
     for (const f of free) if (draws[f].length >= 20) { draws[f].sort((x, y) => x - y); intervals[f] = [quant(draws[f], 0.05), quant(draws[f], 0.95)]; }
