@@ -38,6 +38,7 @@
 import { isMain } from './lib/is-main.mjs';
 import { runAnalysis, writeStatus, readStatus, readLatest, rerenderReport, usagePaths } from './lib/usage/runner.mjs';
 import { isDayKey } from './lib/usage/days.mjs';
+import { incompleteOf } from './lib/usage/incomplete.mjs';
 
 const VALUE_FLAGS = new Set(['root', 'transcripts', 'now', 'hold-ms', 'max-seconds', 'max-days', 'day', 'from', 'to', 'scenario', 'report-dir', 'register', 'lock-wait-seconds', 'lock-poll-ms']);
 // The scout calls `--scheduled` in a foreground step, so the run is bounded unless the caller says otherwise.
@@ -73,6 +74,8 @@ function human(out, latest, run) {
   if (out.error) return [`usage analysis failed: ${out.error}`];
   lines.push(`usage analysis: computed ${out.computed.length}, unchanged ${out.skipped_days ?? 0}, deferred ${out.deferred.length}${out.partial ? ' (more days remain; the next run resumes)' : ''}`);
   for (const d of out.deferred) lines.push(`  deferred ${d.day}: ${d.kind}: ${d.reason}`);
+  if (out.retried > 0) lines.push(`  recomputed ${out.retried} stored incomplete day${out.retried === 1 ? '' : 's'} (their transcripts changed)`);
+  for (const x of out.incomplete || []) lines.push(`  ${x.day}: ${x.files} transcript file${x.files === 1 ? '' : 's'} not read; lead compaction counts too low`);
   if (latest) for (const l of latest.lines) lines.push(l);
   return lines;
 }
@@ -196,6 +199,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`) }
       });
       if (analysis.error) errors.push(`analysis: ${analysis.error}`);
       Object.assign(result, analysis, { skipped_days: (analysis.skipped || []).length });
+      result.incomplete = Object.keys(analysis.results || {}).sort().map((d) => [d, incompleteOf(analysis.results[d])]).filter(([, m]) => m).map(([day, m]) => ({ day, files: m.files }));
       delete result.skipped; delete result.results;
       result.unchanged = analysis.skipped || [];
       if (!f['dry-run'] && analysis.persisted !== false) {
@@ -216,7 +220,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`) }
     }
   }
   if (!f.quiet) {
-    if (f.json || scheduled) out(JSON.stringify({ computed: result.computed, unchanged: result.unchanged || [], deferred: result.deferred, remaining: result.remaining || 0, skipped: result.skipped, lockTimeout: result.lockTimeout, error: result.error, errors: result.errors }));
+    if (f.json || scheduled) out(JSON.stringify({ computed: result.computed, unchanged: result.unchanged || [], deferred: result.deferred, remaining: result.remaining || 0, ...(result.retried > 0 ? { retried: result.retried } : {}), ...(result.incomplete && result.incomplete.length ? { incomplete: result.incomplete } : {}), skipped: result.skipped, lockTimeout: result.lockTimeout, error: result.error, errors: result.errors }));
     else {
       const latest = readLatest(stateRoot);
       for (const l of human({ ...result, skipped: result.skipped }, latest, run)) out(l);

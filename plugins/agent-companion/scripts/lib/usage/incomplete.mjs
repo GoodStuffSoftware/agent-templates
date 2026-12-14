@@ -144,3 +144,55 @@ export function nextHistory(prior, cur, { nowT, reason, version }) {
     : keep;
   return all.slice(-MAX_VALUE_HISTORY);
 }
+
+// ------------------------------------------------------------------- words --
+
+const FIGURES = { 'efficiency.compactions': 'lead compaction counts' };
+const figuresOf = (mark) => {
+  const names = (mark && Array.isArray(mark.fields) && mark.fields.length ? mark.fields : [FIELD]).map((f) => FIGURES[f] || f);
+  return names.join(' and ');
+};
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+/** Plain words for an incomplete mark: how many files were not read and which figures are too low. '' for a complete day. */
+export function incompleteText(mark) {
+  if (!isObj(mark) || !(mark.files > 0)) return '';
+  const list = Array.isArray(mark.unread) ? mark.unread : [];
+  const missing = list.filter((u) => u && u.why === 'missing').length;
+  const err = list.length - missing;
+  const parts = [];
+  if (missing) parts.push(`${missing} missing`);
+  if (err) parts.push(`${plural(err, 'read error', 'read errors')}`);
+  const detail = list.length === mark.files && parts.length ? ` (${parts.join(', ')})` : '';
+  return `${plural(mark.files, 'transcript file', 'transcript files')} not read${detail}: ${figuresOf(mark)} too low`;
+}
+
+/** "was X, now Y" for the changed headline figures of the newest history entry (at most `max`), with its date. '' when the day was never corrected. */
+export function correctedText(res, max = 3) {
+  const h = isObj(res) && Array.isArray(res.valueHistory) ? res.valueHistory.filter(isObj) : [];
+  const e = h[h.length - 1];
+  if (!e || !isObj(e.was) || !Object.keys(e.was).length) return '';
+  const f = (v) => (v === null || v === undefined ? 'n/a' : String(v));
+  const keys = Object.keys(e.was).sort();
+  const shown = keys.slice(0, max).map((k) => `${k} was ${f(e.was[k])}, now ${f(e.now && e.now[k])}`).join('; ');
+  return `corrected ${String(e.at || '').slice(0, 10)}: ${shown}${keys.length > max ? `; +${keys.length - max} more` : ''}`.replace('corrected :', 'corrected:');
+}
+
+/** Of `days`, those whose stored result is marked incomplete: { days: [sorted], fields } or null. `markOfDay(day)` gives the mark or null. */
+export function incompleteAmong(days, markOfDay) {
+  const hit = []; const fields = new Set();
+  for (const d of [...new Set(days || [])].sort()) {
+    const m = markOfDay(d);
+    if (!m) continue;
+    hit.push(d);
+    for (const f of Array.isArray(m.fields) && m.fields.length ? m.fields : [FIELD]) fields.add(f);
+  }
+  return hit.length ? { days: hit, fields: [...fields] } : null;
+}
+
+/** "uses 3 incomplete days (2026-11-29, ...): lead compaction counts too low" for a combined figure. */
+export function combinedText(c) {
+  if (!c || !Array.isArray(c.days) || !c.days.length) return '';
+  const shown = c.days.slice(0, 4).join(', ') + (c.days.length > 4 ? `, +${c.days.length - 4} more` : '');
+  return `uses ${plural(c.days.length, 'incomplete day', 'incomplete days')} (${shown}); ${figuresOf(c)} there are too low`;
+}
