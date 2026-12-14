@@ -334,12 +334,12 @@ async function cmdSearch({ flags, pos }) {
   try {
     const budget = Number(flags.budget) > 0 ? Number(flags.budget) : Number(opt('code_index_budget_tokens', 1500)) || 1500;
     const trFiltered = trKind && !!(flags.session || flags.since || flags.cwd);
-    const result = search(db, pos.join(' '), { kind: flags.kind, scope: scopeArg || (trFiltered ? 'all' : undefined), cwd, session: trKind ? flags.session : undefined, since: trKind ? flags.since : undefined, cwdPrefix: trKind ? flags.cwd : undefined, lang: flags.lang, path: pathArg, fallbackPath: otherNote || rewritten ? flags.path : undefined, limit: flags.limit, cursor: flags.cursor, currentHead: (v) => readHead(v.path) });
+    const result = search(db, pos.join(' '), { kind: flags.kind, scope: scopeArg || (trFiltered ? 'all' : undefined), cwd, session: trKind ? flags.session : undefined, since: trKind ? flags.since : undefined, cwdPrefix: trKind ? flags.cwd : undefined, lang: flags.lang, path: pathArg, fallbackPath: otherNote || rewritten ? flags.path : undefined, limit: flags.limit, cursor: flags.cursor, nameFallback: true, currentHead: (v) => readHead(v.path) });
     if (fr.partial && result.header) result.header = result.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
     if (otherNote && result.header) result.header += otherNote;
     const text = flags.json ? JSON.stringify(result) : formatSearch(result, { budgetTokens: budget }).text;
     out(text);
-    row('query', { ...provenance({ agent: flags['agent-id'], cwd, fr, kick0, answer: result }), kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    row('query', { ...provenance({ agent: flags['agent-id'], cwd, fr, kick0, answer: result }), kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, ...(result.nameFallback ? { name_fallback: result.nameFallback.found ? 'answered' : 'empty', names: result.nameFallback.names.length } : {}), out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
   } finally { closeDb(db); }
   return 0;
 }
@@ -742,6 +742,8 @@ function cmdStats({ flags }) {
   for (const [a, rs] of Object.entries(by)) out(`  ${a}: ${rs.length}`);
   const q = (by.query || []).filter((r) => r.ms != null).map((r) => r.ms).sort((a, b) => a - b);
   if (q.length) out(`  query ms p50 ${nearestRank(q, 0.5)} p95 ${nearestRank(q, 0.95)}; empty ${(by.query || []).filter((r) => r.empty).length}`);
+  const nfq = (by.query || []).filter((r) => r.name_fallback);
+  if (nfq.length) out(`  name fallback (several words, searched by the names in them): ${nfq.length} (${nfq.filter((r) => r.name_fallback === 'answered').length} answered)`);
   if (by['fallback-exec']) {
     const reasons = {}; for (const r of by['fallback-exec']) reasons[r.reason] = (reasons[r.reason] || 0) + 1;
     out(`  fallbacks: ${Object.entries(reasons).map(([k, v]) => `${k} x${v}`).join('; ')}`);
