@@ -317,7 +317,7 @@ if (IS_MAIN) try {
   // heredoc on the launcher, keeps poll-guard's refusal. The row is its own outcome ('rewrite') in denials.jsonl. Steps 0a on see the new text.
   try {
     if (!isPs && /<</.test(input.command) && /py/i.test(input.command)) {
-      const r = pythonStdinRewriteFor(p, { mode: String(opt('python_stdin_guard', 'deny')), hit: permissionHit, cap: capChars });
+      const r = pythonStdinRewriteFor({ ...p, tool_input: input }, { mode: String(opt('python_stdin_guard', 'deny')), hit: permissionHit, cap: capChars });
       if (r) {
         gateRow(p, { event: 'python-stdin-rewritten', tool: p.tool_name, command_chars: input.command.length, count: r.count });
         try { recordDenial('python-stdin', p, 'empty heredoc on python -: rewritten to -c \'\': ' + input.command, 'rewrite'); } catch { /* telemetry never blocks */ }

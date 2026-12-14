@@ -535,6 +535,24 @@ export async function dispatch({ event, group, stdin, registryPath, rows, hooksD
     const merged = mergeResults({ event, toolName: typeof payload.tool_name === 'string' ? payload.tool_name : undefined, results: ran.results });
     out.stdout = merged.stdout; out.stderr = merged.stderr; out.exit = merged.exit; out.meta = merged.meta;
   } catch { /* a merge that throws prints nothing: fail open */ }
+  // The python_stdin_guard safety net (lib/python-stdin-net.mjs): poll-guard stands down for an empty heredoc on `python3 -` because
+  // bash-tail rewrites it; when the merged reply does not carry that fix (a handler lost, a served call, a rewrite that did not
+  // happen) the call is refused here. Only a Bash call whose command has a heredoc and "py" in it loads the module.
+  if (event === 'PreToolUse' && payload.tool_name === 'Bash') {
+    try {
+      const c = payload.tool_input && payload.tool_input.command;
+      if (typeof c === 'string' && c.includes('<<') && /py/i.test(c)) {
+        const { pythonStdinNet } = await import('./python-stdin-net.mjs');
+        const net = pythonStdinNet(payload, out.stdout);
+        if (net) {
+          const extra = { id: 'python-stdin.net', exit: 0, stdout: net.reply, stderr: '', timedOut: false, crashed: false, ms: 0, outcome: 'ok', started: Date.now(), chars: net.reply.length };
+          out.results = [...ran.results, extra];
+          const m2 = mergeResults({ event, toolName: payload.tool_name, results: out.results });
+          out.stdout = m2.stdout; out.stderr = m2.stderr; out.exit = m2.exit; out.meta = m2.meta;
+        }
+      }
+    } catch { /* fail open: the merged reply stands */ }
+  }
   return out;
 }
 
