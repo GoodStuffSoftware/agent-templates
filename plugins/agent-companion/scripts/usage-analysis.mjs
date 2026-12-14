@@ -171,7 +171,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`) }
         try { scan = dc.runCheckup({ root: f.transcripts || undefined, nowT, ...(f['hold-ms'] !== undefined && Number.isFinite(Number(f['hold-ms'])) ? { holdMs: Number(f['hold-ms']) } : {}) }); } catch (e) { errors.push(`scan: ${String((e && e.message) || e).slice(0, 200)}`); }
       }
       run.scanned = scan;
-      run.bytesRead = scan ? scan.bytesRead : null;
+      run.bytesRead = scan ? scan.bytesRead : null; result.unreadNote = scan && scan.unreadNote ? scan.unreadNote : '';
       const reportDir = f['report-dir'] || ctx.opt('usage_analysis_report_dir', '') || null;
       const days = f.day ? [f.day] : null;
       const explicitDays = !!(f.day || f.from || f.to);
@@ -220,10 +220,11 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`) }
     }
   }
   if (!f.quiet) {
-    if (f.json || scheduled) out(JSON.stringify({ computed: result.computed, unchanged: result.unchanged || [], deferred: result.deferred, remaining: result.remaining || 0, ...(result.retried > 0 ? { retried: result.retried } : {}), ...(result.incomplete && result.incomplete.length ? { incomplete: result.incomplete } : {}), skipped: result.skipped, lockTimeout: result.lockTimeout, error: result.error, errors: result.errors }));
+    if (f.json || scheduled) out(JSON.stringify({ computed: result.computed, unchanged: result.unchanged || [], deferred: result.deferred, remaining: result.remaining || 0, ...(result.retried > 0 ? { retried: result.retried } : {}), ...(result.incomplete && result.incomplete.length ? { incomplete: result.incomplete } : {}), ...(result.unreadNote ? { unread: result.unreadNote } : {}), skipped: result.skipped, lockTimeout: result.lockTimeout, error: result.error, errors: result.errors }));
     else {
       const latest = readLatest(stateRoot);
       for (const l of human({ ...result, skipped: result.skipped }, latest, run)) out(l);
+      if (result.unreadNote) out(`checkup: ${result.unreadNote}`);
     }
   }
   if (scheduled) return result.lockTimeout ? EXIT_LOCK_TIMEOUT : 0;

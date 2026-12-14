@@ -456,3 +456,22 @@ test('the option is declared, defaults on, and is documented in the README and T
   const doc = readFileSync(join(PLUGIN_ROOT, 'docs', 'TELEMETRY.md'), 'utf8');
   assert.match(doc, /### `hook-timing\.jsonl`/);
 });
+
+test('one unreadable timing file is named in the unread list and in the CLI output; the other rows stay', () => {
+  const fx = makeFixture();
+  try {
+    mkdirSync(join(fx.stateDir, 'telemetry'), { recursive: true });
+    writeFileSync(tele(fx), `${JSON.stringify(C1[0])}\n`);
+    mkdirSync(tele(fx, 'hook-timing.1.jsonl'), { recursive: true }); // a directory named like a rotated log
+    const unread = [];
+    const rows = readTimingRows({ unread });
+    assert.deepEqual(rows.map((r) => r.hook), ['a']);
+    assert.equal(unread.length, 1);
+    assert.match(unread[0].file, /hook-timing\.1\.jsonl$/);
+    const t = runScript('scripts/hook-timing.mjs', ['--since', '2000-01-01']);
+    assert.equal(t.status, 0, t.stderr);
+    assert.match(t.stdout, /1 file not read: hook-timing\.1\.jsonl/);
+    const ok = readTimingRows({ files: [tele(fx)], unread: [] });
+    assert.equal(ok.length, 1);
+  } finally { fx.cleanup(); }
+});
