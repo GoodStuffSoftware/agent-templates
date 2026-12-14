@@ -202,12 +202,16 @@ export function requestUnits(usage, model) {
 
 // Median plan cost of one call at this model and effort, as a percent of the weekly limit: { pct, estimated }.
 // The cell is rescaled by weight / basisWeight; a missing cell uses the model's nearest effort and says estimated.
-export function perCallPct(alias, effort) {
+// The table is a percent of the week measured at perCall.basisUnitsPerPercent units per 1% (28.6 when a table does not say). `rate` is the
+// units per 1% of the account in question (default: the account in use now). A call costs the same units whatever the limit, so on a
+// smaller limit it is a larger percent. Pass the rate when the caller already has it, so no figure is read twice.
+export function perCallPct(alias, effort, rate) {
   const pc = planWeights().perCall || {};
   const c = pickCell(pc.medianPct, alias, effort);
   if (!c) return null;
   const basis = num(pc.basisWeight?.[c.useAlias], 1);
-  const pct = c.value * (modelWeight(c.useAlias).weight / basis);
+  const per1 = rate > 0 ? rate : currentRate().value;
+  const pct = c.value * (modelWeight(c.useAlias).weight / basis) * (num(pc.basisUnitsPerPercent, 28.6) / per1);
   const listed = Array.isArray(pc.estimated) && pc.estimated.includes(`${c.useAlias}.${c.pick}`);
   return { pct, estimated: c.pick !== c.want || c.useAlias !== alias || listed };
 }
@@ -236,8 +240,9 @@ export function perCallTokens(alias, effort) {
 }
 
 // What an allowance of pct% is in tokens at the model's typical mix: the calls it buys times the median tokens of a call. null without data.
-export function allowanceTokens(pct, alias, effort) {
-  const per = perCallPct(alias, effort);
+// `rate`: units per 1% of the account (see perCallPct). 3% of a smaller limit is fewer units, so fewer tokens and calls.
+export function allowanceTokens(pct, alias, effort, rate) {
+  const per = perCallPct(alias, effort, rate);
   const tok = perCallTokens(alias, effort);
   return per && per.pct > 0 && tok ? (pct / per.pct) * tok : null;
 }
@@ -283,8 +288,8 @@ export function rungOf(agentType, { model = '', effort = '' } = {}) {
 export function allowanceNoteText({ pct, alias, effort, assumed = false, root, agentId, noticePct = 80 }) {
   const rate = currentRate();
   const units = pct * rate.value;
-  const per = perCallPct(alias, effort);
-  const toks = allowanceTokens(pct, alias, effort);
+  const per = perCallPct(alias, effort, rate.value);
+  const toks = allowanceTokens(pct, alias, effort, rate.value);
   const est = assumed || (per && per.estimated) ? ' (est.)' : '';
   const size = toks
     ? `about ${fmtTokens(toks)} tokens at ${alias}/${effort}'s usual mix${est}`
@@ -651,7 +656,7 @@ export function agentSpend(agentId, claudeDirPath) {
   const topModel = Object.entries(own.byModel).sort((a, b) => b[1].calls - a[1].calls)[0]?.[0];
   const alias = loc.record?.model || (topModel && topModel !== 'unknown' ? topModel : 'sonnet');
   const effort = loc.record?.effort || 'high';
-  const allowTok = pct ? allowanceTokens(pct, alias, effort) : null;
+  const allowTok = pct ? allowanceTokens(pct, alias, effort, per) : null;
   return {
     ok: true,
     rate,

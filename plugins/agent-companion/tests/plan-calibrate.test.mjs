@@ -531,3 +531,26 @@ test('one account, no tags: the default figure also skips a window of another li
   assert.equal(r.apply, true);
   assert.equal(r.windows, 3);
 });
+
+test('calibrator CLI: a typed limit gets one line saying it still wins, against the NEW figure; no line without a typed limit', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx, { dense: true });
+    const file = join(fx.stateDir, 'plan-weights.json');
+    mkdirSync(fx.stateDir, { recursive: true });
+    writeFileSync(file, JSON.stringify({ unitsPerPercent: { value: 22, interval: [21.5, 22.5], status: 'measured', date: '2026-10-01' } }));
+    const none = runCal(fx, s);
+    assert.deepEqual(none.typedLimits, []);
+    assert.doesNotMatch(runScript('scripts/calibrate-weights.mjs', ['--projects', s.projects, '--samples', s.samples, '--boot', '200'], { timeout: 60000 }).stdout, /typed limit/);
+    const env = { CLAUDE_PLUGIN_OPTION_WEEKLY_LIMIT_UNITS: '2200' };
+    const args = ['--projects', s.projects, '--samples', s.samples, '--boot', '200'];
+    const j = JSON.parse(runScript('scripts/calibrate-weights.mjs', [...args, '--json'], { env, timeout: 60000 }).stdout);
+    assert.equal(j.typedLimits.length, 1);
+    assert.equal(j.typedLimits[0].typedLimit, 2200);
+    assert.equal(j.typedLimits[0].measuredLimit, Math.round(100 * j.apply.patch.unitsPerPercent.value * 1e6) / 1e6, 'compared with the new figure, not the one in force (22)');
+    const text = runScript('scripts/calibrate-weights.mjs', args, { env, timeout: 60000 }).stdout;
+    const hits = text.split('\n').filter((l) => /still wins/.test(l));
+    assert.equal(hits.length, 1);
+    assert.match(hits[0], /the typed limit \(2200 units\) still wins over the new measured figure \(\d+(\.\d+)? units, \d+(\.\d)? per 1%\)\. Remove the typed limit and the measured figure counts\./);
+  } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
+});

@@ -217,7 +217,8 @@ test('a state-dir override of the weights is merged one level deep', () => {
     assert.equal(w.models.opus.status, 'measured');
     assert.equal(w.models.haiku.weight, 0.5);
     // the calls estimate follows the new weight
-    near(perCallPct('opus', 'high').pct, 0.00181);
+    // the calls estimate follows the new weight (opus 1.5 = its basis) and the new limit: the table is a percent at 28.6 units per 1%, so at 30 a call is a smaller percent
+    near(perCallPct('opus', 'high').pct, 0.00181 * (28.6 / 30));
   } finally { _resetPlanWeightsForTests(); fx.cleanup(); }
 });
 

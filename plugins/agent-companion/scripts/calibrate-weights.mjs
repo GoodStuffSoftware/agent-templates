@@ -39,7 +39,7 @@ import { readFileSync, writeFileSync, readdirSync, renameSync, mkdirSync, statSy
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { claudeDir, stateRootPath, stateRoot, configFilePath, classifyModel } from '../hooks/lib/context.mjs';
-import { planWeights, unitsPerPercentFor } from '../hooks/lib/plan-allowance.mjs';
+import { planWeights, unitsPerPercentFor, weeklyLimitAt } from '../hooks/lib/plan-allowance.mjs';
 import { parseUsage, readSampleLines } from '../hooks/lib/plan-meter.mjs';
 import { currentAccount, accountHistory, accountAt, uncertainSpans, configuredAccounts } from '../hooks/lib/account.mjs';
 
@@ -672,6 +672,27 @@ function argOf(argv, name) {
 const lastingReport = (list, applied) => list.map((l) => ({ ...l, applied }));
 const lastingLine = (l) => `${l.account ? `Account ${l.account}` : 'Default figure'}: ${l.old} -> ${l.new} from ${l.windows} windows (${l.from.slice(0, 10)} to ${l.to.slice(0, 10)}), lasting change ${l.applied ? 'applied' : 'would be applied'}.`;
 
+// A figure this run writes (or would write) for an account whose weekly limit is typed does not count: the typed limit still wins
+// (weeklyLimitAt). One entry per account, compared with the NEW figure. Accounts with no typed limit give no entry.
+// `own`: the account the default figure follows (null: none known).
+export function typedLimitNotes(patch, own) {
+  const out = [];
+  const seen = new Set();
+  const add = (acct, figure, label) => {
+    const key = String(acct ?? '').toLowerCase();
+    if (seen.has(key) || !(figure > 0)) return;
+    seen.add(key);
+    let r;
+    try { r = weeklyLimitAt({ account: acct ?? null }); } catch { return; }
+    if (!r || r.source !== 'typed') return;
+    out.push({ account: label, typedLimit: r.limit, measuredLimit: Math.round(100 * figure * 1e6) / 1e6, measuredUnitsPerPercent: figure, via: r.via });
+  };
+  for (const [acct, e] of Object.entries(patch.unitsPerPercentByAccount || {})) add(acct, e.value, acct.slice(0, 8));
+  if (patch.unitsPerPercent) add(own, patch.unitsPerPercent.value, own ? String(own).slice(0, 8) : null);
+  return out;
+}
+const typedLine = (n) => `${n.account ? `Account ${n.account}` : 'The account in use'}: the typed limit (${n.typedLimit} units) still wins over the new measured figure (${n.measuredLimit} units, ${n.measuredUnitsPerPercent} per 1%). Remove the typed limit and the measured figure counts.`;
+
 // Per-account lines (account ids shortened to 8 characters).
 function printAccounts(accounts, accPlan, applying) {
   for (const [acct, a] of Object.entries(accounts)) {
@@ -723,11 +744,13 @@ export function main(argv = process.argv.slice(2)) {
     const wrote = argv.includes('--apply') && accPlan.patch.unitsPerPercentByAccount ? writeUserFile(accPlan.patch) : null;
     if (wrote) out.written = wrote;
     out.lasting = lastingReport(accPlan.lasting, argv.includes('--apply') && !!wrote);
+    out.typedLimits = typedLimitNotes(accPlan.patch, own);
     if (argv.includes('--json')) console.log(JSON.stringify(out, null, 2));
     else {
       console.log(`Not enough usable weekly readings to fit (${result.n} rows, need ${MIN_ROWS}; ${readings.length} readings found, ${scan.reqs.length} requests). ${wrote ? 'Wrote the per-account rates only.' : 'Nothing changed.'}`);
       printAccounts(accounts, accPlan, argv.includes('--apply'));
       for (const l of out.lasting) console.log(lastingLine(l));
+      for (const n of out.typedLimits) console.log(typedLine(n));
     }
     return wrote ? 0 : 1;
   }
@@ -737,6 +760,7 @@ export function main(argv = process.argv.slice(2)) {
   const patchAll = { ...plan.patch, ...accPlan.patch };
   if (argv.includes('--apply') && (patchAll.models || patchAll.unitsPerPercent || patchAll.unitsPerPercentByAccount)) out.written = writeUserFile(patchAll);
   out.lasting = lastingReport([...plan.lasting, ...accPlan.lasting], !!out.written);
+  out.typedLimits = typedLimitNotes(patchAll, own);
   if (argv.includes('--json')) { console.log(JSON.stringify(out, null, 2)); return 0; }
 
   const f = (v, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : '-');
@@ -760,6 +784,7 @@ export function main(argv = process.argv.slice(2)) {
   console.log(`Units per 1% of the weekly limit (Sonnet-priced): ${f(result.upp.value, 1)} ${ivs(result.upp.interval, 1)}; in force ${cu ? `${cu.value} ${ivs(cu.interval, 1)}` : '-'}; ${perAccount ? 'default left alone' : du && du.apply ? 'tighter' : 'not tighter'}.`);
   printAccounts(accounts, accPlan, argv.includes('--apply'));
   for (const l of out.lasting) console.log(lastingLine(l));
+  for (const n of out.typedLimits) console.log(typedLine(n));
   if (argv.includes('--apply')) console.log(out.written ? `Wrote the tighter figures to ${out.written}.` : 'Nothing is tighter than what is in force: no file written.');
   else if (patchAll.models || patchAll.unitsPerPercent || patchAll.unitsPerPercentByAccount) console.log('Run again with --apply to write the tighter figures to the per-user file.');
   return 0;
