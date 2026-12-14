@@ -231,7 +231,8 @@ export function stateIn(view, t) {
   return anyHidden ? 'unknown' : 'gone';
 }
 
-export function createEnder({ outsideView, kill = null, platform = process.platform, endBatch = endProcessesOnce, killAsync = psKillAsync, clock = Date.now, only = null, never = [], onlyDir = null, realpath = realpathSync.native, posix = {} } = {}) {
+export function createEnder({ outsideView, kill = null, platform = process.platform, endBatch = endProcessesOnce, killAsync = psKillAsync, clock = Date.now, only = null, never: neverIn = [], onlyDir = null, realpath = realpathSync.native, posix = {} } = {}) {
+  const neverOf = () => (typeof neverIn === 'function' ? neverIn() : neverIn); // a function is read at every use
   const doKill = kill ?? defaultKill(platform);
   const useBatch = !kill && platform === 'win32';
   // -> { results: one per target in order, reread } or { unknown: true } when the helper failed and the list could not be read again.
@@ -251,7 +252,7 @@ export function createEnder({ outsideView, kill = null, platform = process.platf
     const results = [];
     // The fresh reading is judged again, as before the first time: protected, never-list, one program, group, shared runtime.
     const shared = sharedGroupIn(fresh, prep.items, prep.group);
-    const again = vet(prep.items, fresh, prep.group, only, never, onlyDir, realpath);
+    const again = vet(prep.items, fresh, prep.group, only, neverOf(), onlyDir, realpath);
     const ok = new Set(again.targets.map((x) => x.pid));
     const why = new Map(again.leftAlone.map((x) => [x.pid, x.why]));
     for (const t of targets) {
@@ -278,7 +279,7 @@ export function createEnder({ outsideView, kill = null, platform = process.platf
       const group = typeof body.group === 'string' ? body.group.slice(0, 200) : null;
       // A runtime that many unrelated programs share: one process at a time, never the whole group.
       if (sharedGroupIn(view, parsed.items, group)) return { ok: false, code: 'shared-group', message: SHARED_SENTENCE };
-      return { ok: true, group, items: parsed.items, ...vet(parsed.items, view, group, only, never, onlyDir, realpath), asked: parsed.items.length };
+      return { ok: true, group, items: parsed.items, ...vet(parsed.items, view, group, only, neverOf(), onlyDir, realpath), asked: parsed.items.length };
     },
     async execute(prep) {
       const ended = []; const failed = []; const gone = [...prep.gone]; const leftAlone = [...prep.leftAlone];

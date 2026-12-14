@@ -183,7 +183,9 @@ export async function startWired({ env = process.env, startServer = null, startH
       rawNever = () => ctx.opt('reap_never', '');
     } catch { problemsOf = () => { throw new Error('the options reader is not available'); }; }
   }
-  const { never, ok: neverOk } = readNeverList({ reapSettings, reap, settingsProblems: problemsOf, rawNever });
+  // Read again at every End request (neverNow), not only here: a list that becomes unreadable while the page is open switches End off.
+  const neverNow = () => readNeverList({ reapSettings, reap, settingsProblems: problemsOf, rawNever });
+  const { never, ok: neverOk } = neverNow();
 
   let outside = null;
   try {
@@ -215,11 +217,16 @@ export async function startWired({ env = process.env, startServer = null, startH
       // End (stage 3): a fresh outside reading, with the queue's own processes included so they show as protected.
       const ender = (await importLib('end.mjs')).createEnder({
         outsideView: async () => outside.sample({ leasePids: serverMod.leasePidsOf(await readFresh()) }),
-        only: controls.end?.only ?? null, onlyDir: controls.end?.onlyDir ?? null, never, ...enderSeams,
+        only: controls.end?.only ?? null, onlyDir: controls.end?.onlyDir ?? null, never: () => neverNow().never, ...enderSeams,
       });
-      actions = mod.createActions({ dir, readStatus: readFresh, ender, endOff: controls.end?.enabled === false ? (controls.end.why || true) : '' });
+      actions = mod.createActions({ dir, readStatus: readFresh, ender, endOff: () => (controls.end?.enabled === false ? (controls.end.why || true) : (neverNow().ok ? '' : NEVER_OFF_SENTENCE)) });
     }
   } catch (e) { controls = { enabled: false, why: `The controls are not available (${e.message}).` }; }
+  // The page's End switch follows the list too: asked at every reading, so it goes off as soon as the list cannot be read.
+  if (controls.enabled && controls.end?.enabled !== false) {
+    const base = controls;
+    controls = { enabled: base.enabled, why: base.why, get end() { return neverNow().ok ? base.end : { enabled: false, why: NEVER_OFF_SENTENCE, only: null }; } };
+  }
 
   const ms = (name) => { const n = Number(env[name]); return Number.isFinite(n) && n > 0 ? n : undefined; };
   return serverMod.startQueueServer({

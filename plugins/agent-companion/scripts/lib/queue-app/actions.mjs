@@ -364,7 +364,10 @@ export function createActions({ dir, readStatus, now = Date.now, log = null, ops
   // End programs outside the queue (end.mjs): a fresh reading, the same one row in the log, then the processes. Nothing is
   // ended when the row cannot be written.
   async function doEnd(b) {
-    if (endOff) return { ok: false, code: 'end-off', message: typeof endOff === 'string' ? endOff : END_OFF_SENTENCE };
+    // endOff may be a function, asked at every request, so a reason that appears while the page is open is honoured.
+    let off = '';
+    try { off = typeof endOff === 'function' ? endOff() : endOff; } catch { off = 'Ending programs is off, because it could not be checked just now.'; }
+    if (off) return { ok: false, code: 'end-off', message: typeof off === 'string' ? off : END_OFF_SENTENCE };
     if (!ender) return { ok: false, code: 'not-possible', message: 'Ending programs is not available here.' };
     const prep = await ender.prepare(b);
     if (!prep.ok) return prep;

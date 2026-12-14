@@ -702,7 +702,7 @@ async function endStateWith(extra) {
   const ledger = tmp('qa-neverbad-');
   const env = { CI_BUDGET_DIR: ledger, CI_LOCAL_LOCK_DIR: join(ledger, 'legacy-none') };
   const killed = [];
-  const srv = await startWired({ env, startHelper: () => null, settingsProblems: () => [], enderSeams: { kill: (t) => { killed.push(t.pid); return { ok: true }; } }, ...extra });
+  const srv = await startWired({ env, startHelper: () => null, settingsProblems: () => [], enderSeams: { kill: (t) => { killed.push(t.pid); return { ok: true }; } }, outsideSeams: { snapshot: async () => [], primeMs: 5, exitHook: false, minSpanMs: 0 }, ...extra });
   try {
     const q = JSON.parse((await get(srv.port, srv.key, '/api/queue')).body);
     const r = await postJson(srv, { action: 'end', items: [{ pid: 2147480000, start: 1 }] });
@@ -770,4 +770,36 @@ test('startWired from an agent session with QUEUE_APP_END_ONLY: only that progra
     assert.deepEqual(killed, [920001]);
     assert.equal(r.json.ended, 1);
   } finally { await srv.close(); rmSync(ledger, { recursive: true, force: true }); rmSync(elsewhere, { recursive: true, force: true }); }
+});
+
+// ---- the never-end list is checked again at every End request
+
+test('a never-end list that becomes unreadable while the page is open: the next End is refused and the page says why', async () => {
+  const ledger = tmp('qa-neverlate-');
+  const T = 1_700_000_000_000;
+  const rows = () => [{ pid: 930001, ppid: 1, name: 'zz-late.exe', exe: '', cmd: 'zz-late.exe', creationTime: T, memMb: 10, cpuMs: 0 }];
+  let problems = [];
+  const killed = [];
+  const env = { CI_BUDGET_DIR: ledger, CI_LOCAL_LOCK_DIR: join(ledger, 'legacy-none') };
+  const srv = await startWired({
+    env, startHelper: () => null, settingsProblems: () => problems,
+    outsideSeams: { snapshot: async () => rows(), primeMs: 5, exitHook: false, minSpanMs: 0 },
+    enderSeams: { kill: (t) => { killed.push(t.pid); return { ok: true }; } },
+  });
+  try {
+    const before = JSON.parse((await get(srv.port, srv.key, '/api/queue')).body);
+    assert.equal(before.controls.endEnabled, true);
+    problems = [{ key: null, kind: 'unreadable', message: 'x' }]; // the rules file turns unreadable after the start
+    const after = JSON.parse((await get(srv.port, srv.key, '/api/queue')).body);
+    assert.equal(after.controls.endEnabled, false);
+    assert.equal(after.controls.endWhy, NEVER_OFF);
+    const r = await postJson(srv, { action: 'end', items: [{ pid: 930001, start: T }] });
+    assert.equal(r.json.code, 'end-off');
+    assert.equal(r.json.message, NEVER_OFF);
+    assert.deepEqual(killed, []);
+    problems = []; // readable again: End works again
+    const ok = await postJson(srv, { action: 'end', items: [{ pid: 930001, start: T }] });
+    assert.notEqual(ok.json.code, 'end-off');
+    assert.deepEqual(killed, [930001]);
+  } finally { await srv.close(); rmSync(ledger, { recursive: true, force: true }); }
 });
