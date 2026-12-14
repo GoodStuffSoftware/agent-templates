@@ -388,3 +388,51 @@ test('a throw in the run gives back the rate limit the job had (rateGate.release
   assert.deepEqual(rateCalls[0], ['weight', 1], 'the limit was in place');
   assert.deepEqual(rateCalls.at(-1), ['off', 0], 'and is given back when the run throws');
 });
+
+test('the cancel record names only the spared programs still running when it is written, and never the console helper (fake table, no real processes)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rq-fresh-spared-'));
+  try {
+    const T = 1_700_000_000_000;
+    const R = (pid, ppid, name, ct) => ({ pid, ppid, name, exe: '', cmd: name, creationTime: ct });
+    let rows = [R(300, 1, 'cmd.exe', T + 10), R(400, 300, 'postgres.exe', T + 20), R(401, 300, 'mysqld.exe', T + 21), R(500, 400, 'conhost.exe', T + 22)];
+    let reads = 0;
+    const helper = {
+      pid: 110, snap: async () => [], ports: async () => [], close() {},
+      jobCreate: async () => ({ ok: true, q: { cpuMs: 0, total: 1, active: 1, pids: [300, 400, 401, 500] } }),
+      jobQuery: async () => ({ ok: true, cpuMs: 0, total: 1, active: 1, pids: rows.map((r) => r.pid) }),
+      jobRate: async () => ({ ok: true }),
+    };
+    const id = 'fresh1';
+    writeFileSync(join(dir, `lease-${id}.json`), JSON.stringify({ startedAt: Date.now() - 60_000, label: 'unit run' }));
+    const lease = { id, dir, file: join(dir, `lease-${id}.json`), trackable: false, bound: false, off: false, cleared: false, released: false, track() {}, release() { this.released = true; }, checkCleared: () => false, recordActivity() {} };
+    const timers = [];
+    let spawned; const spawnedP = new Promise((r) => { spawned = r; });
+    const child = new EventEmitter(); child.pid = 5; child.kill = () => {};
+    const io = {
+      env: { RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, err: () => {}, platform: 'win32', rules: { cpu: {}, rules: [{ id: 'idle', sampleMs: 60_000 }] },
+      startHelper: () => helper, probeMs: 60_000,
+      acquire: async () => lease,
+      spawn: () => { spawned(); return child; },
+      ledger: { reap: { policy: 'off' } },
+      controlSnapshot: async () => { reads += 1; return rows.map((r) => ({ ...r })); },
+      endProcesses: async (list) => list.map((e) => { rows = rows.filter((r) => r.pid !== e.pid); return { pid: e.pid, result: 'ended' }; }),
+      controlExit: () => {}, controlLog: () => {},
+      controlTimers: { setTimer: (fn) => { const t = { fn }; timers.push(t); return t; }, clearTimer: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); } },
+    };
+    const run = runUnderQueue({ request: { box: 1, resources: {}, ramMb: 0, limits: {}, monitored: true, reapTree: true, probe: {} }, label: 't', cmd: ['x'] }, io);
+    await spawnedP;
+    writeFileSync(cancelFile(dir, id), JSON.stringify({ at: Date.now(), by: 'operator' }));
+    timers.shift().fn();
+    await waitFor(() => readJson(ctlFile(dir, id))?.spared?.length === 3 && !rows.some((r) => r.pid === 300), 'the pass that spares three programs and ends the shell', 5000);
+    assert.deepEqual(readJson(ctlFile(dir, id)).spared.map((s) => s.pid).sort(), [400, 401, 500], 'the last pass spared all three');
+    rows = rows.filter((r) => r.pid !== 400); // the database ends by itself right after the last pass
+    const readsBefore = reads;
+    child.emit('exit', 0);
+    await run;
+    assert.equal(reads - readsBefore >= 1, true, 'a fresh reading of the table was taken before the record');
+    const rec = readFileSync(join(dir, 'cancels.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(rec.length, 1);
+    assert.deepEqual(rec[0].spared, ['mysqld.exe'], 'the ended program and the console helper are not named');
+    assert.equal(lease.released, true, 'the lease is still released');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

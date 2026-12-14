@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import {
-  planCancel, chunkEntries, createRunControl, CANCEL_WAIT_MAX_MS, cancelFile, slowFile, ctlFile, cancelMessage, whySentence, WHY, CANCEL_EXIT,
+  planCancel, chunkEntries, createRunControl, CANCEL_WAIT_MAX_MS, cancelFile, slowFile, ctlFile, cancelMessage, whySentence, WHY, CANCEL_EXIT, isNameableSpared,
 } from '../scripts/lib/run-control.mjs';
 import { processSnapshot } from '../scripts/lib/reaper.mjs';
 
@@ -66,7 +66,7 @@ test('planCancel: a member that is not in the table is gone; one without a start
   const rows = [row(300, WRAPPER, 'cmd.exe', T0 + 10), { pid: 301, ppid: 300, name: 'node.exe', exe: '', cmd: 'node', creationTime: null }];
   const p = planCancel({ rows, memberPids: [300, 301, 999], wrapperPid: WRAPPER, helperPid: HELPER });
   assert.deepEqual(p.targets.map((t) => t.pid), [300]);
-  assert.deepEqual(p.spared, [{ pid: 301, name: 'node.exe', why: 'start-unknown' }]);
+  assert.deepEqual(p.spared, [{ pid: 301, name: 'node.exe', why: 'start-unknown', start: null }]);
   // pid 7 is a claude that started AFTER the node row: it cannot be that row's parent, so no "below"
   const odd = [row(7, 0, 'claude.exe', T0 + 99), row(8, 7, 'node.exe', T0 + 5)];
   assert.deepEqual(planCancel({ rows: odd, memberPids: [8], wrapperPid: WRAPPER, helperPid: HELPER }).targets.map((t) => t.pid), [8]);
@@ -186,7 +186,7 @@ test('cancel: a spared member stays and is named in .ctl; settled does not wait 
     await h.fire();
     await h.fire().catch(() => {});
     const c = ctl(h.dir, 'a1');
-    assert.deepEqual(c.spared, [{ pid: 400, name: 'postgres.exe', why: 'database' }]);
+    assert.deepEqual(c.spared, [{ pid: 400, name: 'postgres.exe', why: 'database', start: T0 + 20 }]);
     assert.ok(h.world.rows.some((r) => r.pid === 400));
     assert.deepEqual(h.world.calls.flat(), [300]);
     h.rc.settled().then(() => { settled = true; });
@@ -615,4 +615,47 @@ test('cancel: while a slow pass runs there is always exactly one timer and it ke
     await first; await flush();
     assert.ok(h.timers.length <= 1);
   } finally { h.done(); }
+});
+
+// ---------------------------------------------------------------- the spared programs, read again right before the record
+
+test('sparedStillRunning: one fresh reading keeps only spared programs with the same pid and start time', async () => {
+  const rows = [...machine(), row(400, 300, 'postgres.exe', T0 + 20), row(401, 300, 'redis-server.exe', T0 + 21), row(402, 300, 'mysqld.exe', T0 + 22)];
+  const h = harness({ rows, members: [300, 400, 401, 402] });
+  try {
+    h.rc.start(); h.ask();
+    await h.fire(); await h.fire().catch(() => {});
+    assert.deepEqual(ctl(h.dir, 'a1').spared.map((x) => x.pid), [400, 401, 402]);
+    h.world.rows = h.world.rows.filter((r) => r.pid !== 400); // ended by itself after the last pass
+    h.world.rows = h.world.rows.map((r) => (r.pid === 401 ? { ...r, creationTime: T0 + 999 } : r)); // the pid was reused
+    const before = h.world.reads;
+    const still = await h.rc.sparedStillRunning();
+    assert.deepEqual(still.map((x) => x.pid), [402]);
+    assert.equal(h.world.reads, before + 1, 'exactly one reading, no cache, no retry');
+  } finally { h.done(); }
+});
+
+test('sparedStillRunning: a failed or missing reading gives null and never throws; nothing spared reads nothing', async () => {
+  const h = harness({ rows: [...machine(), row(400, 300, 'postgres.exe', T0 + 20)], members: [300, 400] });
+  try {
+    h.rc.start(); h.ask();
+    await h.fire(); await h.fire().catch(() => {});
+    h.world.rows = null; // the fake table now fails
+    h.world.gate = Promise.reject(new Error('table broke')); h.world.gate.catch(() => {});
+    assert.equal(await h.rc.sparedStillRunning(), null);
+    h.world.gate = null; h.world.rows = h.world.rows ?? [];
+  } finally { h.done(); }
+  const h2 = harness({ noTable: true, rows: [...machine(), row(400, 300, 'postgres.exe', T0 + 20)], members: [300, 400] });
+  try {
+    h2.rc.start();
+    const before = h2.world.reads;
+    assert.deepEqual(await h2.rc.sparedStillRunning(), [], 'before any cancel nothing is spared');
+    assert.equal(h2.world.reads, before, 'and no reading is taken');
+  } finally { h2.done(); }
+});
+
+test('isNameableSpared: the Windows console helper is never named; other names are', () => {
+  for (const n of ['conhost.exe', 'ConHost.EXE', ' conhost ']) assert.equal(isNameableSpared(n), false, n);
+  for (const n of ['postgres.exe', 'node.exe', 'conhost-helper.exe']) assert.equal(isNameableSpared(n), true, n);
+  assert.equal(isNameableSpared(''), false); assert.equal(isNameableSpared(7), false);
 });

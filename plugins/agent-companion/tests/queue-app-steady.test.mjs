@@ -749,7 +749,7 @@ test('the question of a running job opens with focus on "Keep it running", survi
   const row = t.doc.getElementById('running').children[0];
   await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
   assert.equal(row.querySelector('.ctl-ask').hidden, false);
-  assert.equal(row.querySelector('.ask-text').textContent, 'Cancel job r1? Everything it started ends now and its work so far is lost.');
+  assert.equal(row.querySelector('.ask-text').textContent, 'Cancel job r1? Everything it started ends now, except programs other jobs may use. Its work so far is lost.');
   assert.equal(t.doc.activeElement.textContent, 'Keep it running');
   assert.deepEqual(Array.from(row.querySelectorAll('.ask-btns button')).map((b) => b.textContent), ['Cancel the job', 'Keep it running']);
   t.state.view = runReading(4000);

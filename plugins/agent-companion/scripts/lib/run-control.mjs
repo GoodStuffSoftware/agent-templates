@@ -60,6 +60,10 @@ export function cancelMessage(at) {
 /** Shown on a spared member: `${name} keeps running; other jobs may use it.` */
 export const sparedSentence = (name) => `${name} keeps running; other jobs may use it.`;
 
+/** Windows' own console helper means nothing to a person: it is never named among the spared programs (record and page). */
+const UNNAMED_SPARED = new Set(['conhost', 'conhost.exe']);
+export const isNameableSpared = (name) => typeof name === 'string' && name.trim() !== '' && !UNNAMED_SPARED.has(name.trim().toLowerCase());
+
 function timeOf(at) {
   if (typeof at === 'number' && Number.isFinite(at)) return at;
   if (typeof at === 'string') { const t = Date.parse(at); return Number.isNaN(t) ? null : t; }
@@ -111,7 +115,7 @@ export function planCancel({ rows, memberPids, wrapperPid, helperPid, never = []
       }
     }
     if (!reason && !Number.isFinite(r.creationTime)) reason = 'start-unknown';
-    if (reason) spared.push({ pid, name: String(r.name ?? ''), why: reason });
+    if (reason) spared.push({ pid, name: String(r.name ?? ''), why: reason, start: Number.isFinite(r.creationTime) ? r.creationTime : null });
     else targets.push({ pid, start: r.creationTime, name: String(r.name ?? '') });
   }
   targets.sort((a, b) => a.start - b.start || a.pid - b.pid);
@@ -298,7 +302,7 @@ export function createRunControl({
     const kept = m.checkJob ? m.pids : m.pids.filter((p) => { const r = rows.find((x) => x.pid === p); return r != null && m.starts.get(p) != null && timeOf(r.creationTime) === timeOf(m.starts.get(p)); });
     const memberPids = m.checkJob ? m.pids : withDescendants(rows, kept);
     const plan = planCancel({ rows, memberPids, wrapperPid, helperPid: helper?.pid, never });
-    spared = plan.spared.map(({ pid, name, why }) => ({ pid, name, why }));
+    spared = plan.spared.map(({ pid, name, why, start }) => ({ pid, name, why, start }));
     if (plan.targets.length === 0) { left = []; return 0; }
     everTargeted = true;
     const list = plan.targets.map((t) => ({ pid: t.pid, start: t.start, ...(m.checkJob ? { job: job.name } : {}) }));
@@ -414,6 +418,19 @@ export function createRunControl({
       const p = new Promise((r) => { waiters.push(r); });
       arm(); // the passes go on even if the last one ran before anyone asked
       return p;
+    },
+    /**
+     * One fresh reading of the process table, right before the cancel record is written: the spared programs of the last pass that
+     * still run (same pid AND same start time). Null when the reading fails (the caller keeps the last pass). One reading, no retry, never throws.
+     */
+    async sparedStillRunning() {
+      if (spared.length === 0) return [];
+      try {
+        const rows = await snapshot();
+        if (!Array.isArray(rows)) return null;
+        const byPid = new Map(rows.map((r) => [r?.pid, r]));
+        return spared.filter((s) => { const r = byPid.get(s.pid); return r != null && timeOf(r.creationTime) === timeOf(s.start); }).map((s) => ({ ...s }));
+      } catch { return null; }
     },
     /** The child (the shell) has exited. Without a cancel the check stops; with one the passes go on. */
     childGone() { childDone = true; if (!cancelled && timer != null) { clearTimer(timer); timer = null; } },

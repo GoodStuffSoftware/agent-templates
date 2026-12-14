@@ -452,6 +452,21 @@ test('a refused cancel shows the sentence of its real reason; an unknown or miss
   assert.deepEqual(runOne(ctl({ state: 'refused', refusal: 'no-such-code' })).notes, ['Its processes could not be read. Nothing was ended.']);
 });
 
+test('a cancel refused with nothing-to-end shows only the reason, not also the spared programs', () => {
+  const c = runOne(ctl({ state: 'refused', refusal: 'nothing-to-end', spared: [{ pid: 9, name: 'postgres.exe' }, { pid: 10, name: 'redis.exe' }] }));
+  assert.equal(c.notes.length, 1);
+  assert.match(c.notes[0], /Nothing was ended/);
+  assert.doesNotMatch(c.notes[0], /keep running/);
+});
+
+test('the console helper is never named among the programs kept running; alone it gives no note', () => {
+  assert.deepEqual(runOne(ctl({ state: 'running', spared: [{ pid: 9, name: 'conhost.exe' }, { pid: 10, name: 'Gradle' }] })).notes, ['Gradle keeps running; other jobs may use it.']);
+  assert.deepEqual(runOne(ctl({ state: 'running', spared: [{ pid: 9, name: 'conhost.exe' }, { pid: 10, name: 'ConHost.exe' }] })).notes, []);
+  const [rec] = cancelsOf([{ ...REC, spared: ['conhost.exe', 'postgres.exe'], left: ['conhost.exe'] }]);
+  assert.deepEqual(rec.spared, ['postgres.exe']);
+  assert.deepEqual(rec.left, ['conhost.exe'], 'the programs that could not be ended stay as they are');
+});
+
 // ---------------------------------------------------------------- review fixes: path labels, slot words, absurd stop time
 
 test('a Windows path in a label stays readable; real control characters and colour codes still go', async () => {

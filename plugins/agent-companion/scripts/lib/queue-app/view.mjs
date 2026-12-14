@@ -15,7 +15,7 @@
 // box.lost = slots taken away by work outside the queue (the queue's own rule, countedExternal in ci-budget.mjs: only the busy
 // cores above what the budget leaves to outside work count); box.free = the slots the queue would hand out now.
 
-import { whySentence, sparedSentence } from '../run-control.mjs';
+import { whySentence, sparedSentence, isNameableSpared } from '../run-control.mjs';
 
 const BOX = 'box';
 
@@ -278,8 +278,9 @@ export function runControlOf(holder) {
     if (can.slow !== true) noSlow = whyWords(why.slow);
   }
   const notes = [];
-  const spared = c === null ? [] : [...new Set(arr(c.spared).map((p) => cleanLabel(obj(p).name)).filter(Boolean))];
-  if (spared.length === 1) notes.push(sparedSentence(spared[0]));
+  const spared = c === null ? [] : [...new Set(arr(c.spared).map((p) => cleanLabel(obj(p).name)).filter(isNameableSpared))];
+  const nothingToEnd = c !== null && c.state === 'refused' && c.refusal === 'nothing-to-end'; // its reason sentence already says what runs on
+  if (nothingToEnd) { /* only the reason, below */ } else if (spared.length === 1) notes.push(sparedSentence(spared[0]));
   else if (spared.length > 1) notes.push(`${spared.slice(0, -1).join(', ')} and ${spared[spared.length - 1]} keep running; other jobs may use them.`);
   if (cancelling) {
     const left = [...new Set(arr(c.left).map((p) => cleanLabel(obj(p).name)).filter(Boolean))];
@@ -297,9 +298,9 @@ export function runControlOf(holder) {
 }
 
 const MAX_CANCEL_NAMES = 5;
-function cancelNames(list, more) {
+function cancelNames(list, more, keep = Boolean) {
   if (!Array.isArray(list)) return null;
-  const names = [...new Set(list.filter((n) => typeof n === 'string').map(cleanLabel).filter(Boolean))];
+  const names = [...new Set(list.filter((n) => typeof n === 'string').map(cleanLabel).filter(keep))];
   const extra = Number.isInteger(more) && more > 0 ? more : 0;
   return { names: names.slice(0, MAX_CANCEL_NAMES), more: extra + Math.max(0, names.length - MAX_CANCEL_NAMES) };
 }
@@ -319,7 +320,7 @@ export function cancelsOf(status) {
     const queuedAt = kind === 'wait' ? num(c.queuedAt) : null;
     const at = num(c.at);
     if (at === null || (kind === 'run' ? startedAt === null : queuedAt === null)) continue;
-    const spared = cancelNames(c.spared, c.sparedMore);
+    const spared = cancelNames(c.spared, c.sparedMore, isNameableSpared);
     const left = cancelNames(c.left, c.leftMore);
     if (spared === null || left === null) continue;
     out.push({ id, kind, startedAt, queuedAt, label: cleanLabel(c.label), at, how: c.how, spared: spared.names, sparedMore: spared.more, left: left.names, leftMore: left.more, leftCount: Number.isInteger(c.leftCount) && c.leftCount > 0 ? c.leftCount : null });

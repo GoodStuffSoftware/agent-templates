@@ -238,9 +238,20 @@ test('status: a holder with a .ctl gets control; one without gets none; a broken
     });
     w.write(`lease-${b.id}.ctl`, '[1,');
     assert.deepEqual(w.holder(a.id, { sweep: false }).control, {
-      state: 'cancelling', can: { cancel: true, slow: false }, why: { cancel: null, slow: 'Not on this PC.' }, slow: true, slowCores: 2.46, left: [{ pid: 4242, name: 'node.exe' }], spared: [{ pid: 77, name: 'x'.repeat(80) }],
+      state: 'cancelling', can: { cancel: true, slow: false }, why: { cancel: null, slow: 'Not on this PC.' }, slow: true, slowCores: 2.46, left: [{ pid: 4242, name: 'node.exe' }], spared: [{ pid: 77, name: 'x'.repeat(80) }], refusal: null,
     });
     assert.equal('control' in w.holder(b.id, { sweep: false }), false);
+  } finally { w.done(); }
+});
+
+test('status: the refusal code in .ctl reaches the holder control, so the page can say why', () => {
+  const w = world();
+  try {
+    const a = w.lease(903);
+    w.ctl(a.id, { state: 'refused', refusal: 'nothing-to-end', spared: [{ pid: 77, name: 'postgres.exe' }] });
+    const c = w.holder(a.id, { sweep: false }).control;
+    assert.equal(c.state, 'refused');
+    assert.equal(c.refusal, 'nothing-to-end');
   } finally { w.done(); }
 });
 
