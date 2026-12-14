@@ -34,6 +34,7 @@ import { symbolsState } from './lib/code-index/symbols-state.mjs';
 import { runGrepCommand, dbIndex, runOriginal } from './lib/code-index/grep-compat.mjs';
 import { normPath, hashId, readHead, discoverRepos, listViews, git } from './lib/code-index/repos.mjs';
 import { checkoutRootOf, viewNeed } from './lib/code-index/new-views.mjs';
+import { textFallback, incompleteState, canFallBack, pathInside, fallbackReply, fallbackJson } from './lib/code-index/text-fallback.mjs';
 import { resolvePathTarget, otherCheckoutNote } from './lib/code-index/path-target.mjs';
 import { debounce, isThrowawayCopy } from '../hooks/lib/code-index-hook.mjs';
 import { parseAnchors, readMemoryAnchors, suggestDerivedAnchors, storeFrontmatterAnchors, hash8 } from './lib/code-index/anchors.mjs';
@@ -181,14 +182,16 @@ export function kickNewView(ro, cwd, { paused = true, now = Date.now(), start = 
 }
 
 /** How long the first query in a new worktree waits for the folder's own view before it answers from the main copy (labelled), milliseconds. */
-export const NEWVIEW_WAIT_MS = 6000;
+export const NEWVIEW_WAIT_MS = 4000; // a search has the text fallback for the rest (see lib/code-index/text-fallback.mjs), so a longer wait buys little
+/** `outline` has no text fallback, so it keeps the longer wait. */
+export const OUTLINE_WAIT_MS = 6000;
 const NEWVIEW_POLL_MS = 100;
 /** The wait limit: env CODE_INDEX_NEWVIEW_WAIT_MS (whole milliseconds, 0 = never wait, at most 60000) or the default. */
-export function newViewWaitMs(env = process.env) {
+export function newViewWaitMs(env = process.env, dflt = NEWVIEW_WAIT_MS) {
   const raw = env.CODE_INDEX_NEWVIEW_WAIT_MS;
-  if (raw === undefined || String(raw).trim() === '') return NEWVIEW_WAIT_MS;
+  if (raw === undefined || String(raw).trim() === '') return dflt;
   const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? Math.min(Math.floor(n), 60_000) : NEWVIEW_WAIT_MS;
+  return Number.isFinite(n) && n >= 0 ? Math.min(Math.floor(n), 60_000) : dflt;
 }
 
 /**
@@ -302,8 +305,25 @@ export async function freshen(cwd, { force = false, cap = INLINE_CAP, start } = 
 }
 
 // ---------- query commands ----------
-async function cmdSearch({ flags, pos }) {
+/**
+ * Git Bash turns a first word that starts with `/` into a path under its install folder before this program sees it (`/api/users` arrives as
+ * `C:/Program Files/Git/api/users`). Undo that for the first word, so the search is for what was typed. Only in an MSYS shell (MSYSTEM set) and
+ * only when the word begins with the install folder (EXEPATH, which Git Bash sets).
+ */
+export function unrewriteMsysQuery(pos, env = process.env) {
+  const first = String(pos[0] ?? '');
+  if (!env.MSYSTEM || !first) return pos;
+  const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const base = norm(env.EXEPATH);
+  if (!base) return pos;
+  const w = norm(first);
+  if (w.length <= base.length || w.slice(0, base.length).toLowerCase() !== base.toLowerCase() || w[base.length] !== '/') return pos;
+  return [w.slice(base.length), ...pos.slice(1)];
+}
+
+async function cmdSearch({ flags, pos: posIn }) {
   const t0 = Date.now();
+  const pos = unrewriteMsysQuery(posIn);
   // For --kind transcript, --cwd is a filter on the session's working directory, not the place the search runs from.
   const trKind = flags.kind === 'transcript';
   let cwd = (!trKind && flags.cwd) || process.cwd();
@@ -314,7 +334,14 @@ async function cmdSearch({ flags, pos }) {
     row('query', { agent: agentOf(flags['agent-id']), kind: 'transcript', scope: 'all', hits: 0, ambiguous: false, empty: true, outcome: 'off', has_more: false, out_chars: line.length, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
     return 0;
   }
-  if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('index: none\nerror: code index not built (run: code-index.mjs build); use grep instead\nhas_more: no'); return 0; }
+  if (!sqliteAvailable() || !existsSync(codeDbPath())) {
+    // No index at all: search the folder's own files; if that cannot be done (not a checkout, git missing or failing) the old message stays.
+    const root = checkoutRootOf(cwd); const rel = pathInside(root, flags.path);
+    const tf = root && rel !== null && canFallBack({ kind: flags.kind, scope: flags.scope, cursor: flags.cursor, query: pos.join(' ') }) ? textFallback(pos.join(' '), root, { path: rel }) : null;
+    out(tf?.ok ? (flags.json ? JSON.stringify({ ok: true, index: 'none', textSearch: fallbackJson('no-index', tf) }) : fallbackReply('no-index', tf, { langIgnored: !!flags.lang }))
+      : 'index: none\nerror: code index not built (run: code-index.mjs build); use grep instead\nhas_more: no');
+    return 0;
+  }
   // `--path` naming a folder or file of another checkout searches that checkout (as `--cwd` would), limited to the path; an explicit --cwd wins.
   let pathArg = flags.path; let otherNote = ''; let scopeArg = flags.scope; let rewritten = false;
   if (!trKind && !flags.cwd && flags.path) {
@@ -338,9 +365,27 @@ async function cmdSearch({ flags, pos }) {
     const result = search(db, pos.join(' '), { kind: flags.kind, scope: scopeArg || (trFiltered ? 'all' : undefined), cwd, session: trKind ? flags.session : undefined, since: trKind ? flags.since : undefined, cwdPrefix: trKind ? flags.cwd : undefined, lang: flags.lang, path: pathArg, fallbackPath: otherNote || rewritten ? flags.path : undefined, limit: flags.limit, cursor: flags.cursor, nameFallback: true, currentHead: (v) => readHead(v.path) });
     if (fr.partial && result.header) result.header = result.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
     if (otherNote && result.header) result.header += otherNote;
-    const text = flags.json ? JSON.stringify(result) : formatSearch(result, { budgetTokens: budget }).text;
+    let text = '';
+    const q = pos.join(' ').trim();
+    // The index cannot answer for this folder (no copy of its own, one still being built, or a partial one that found nothing): search its files
+    // instead and say so in one line. The other copy's hits are not shown then, they are another checkout's lines.
+    const state = !trKind && result.ok !== false ? incompleteState(fr, result) : '';
+    const root = checkoutRootOf(cwd); const rel = pathInside(root, pathArg);
+    let tf = state && root && rel !== null && canFallBack({ kind: result.kind, scope: scopeArg, cursor: flags.cursor, query: q }) ? textFallback(q, root, { path: rel }) : null;
+    // A qualified name that found only the hits of its last part: if the text search finds nothing either, that reply stands as it is.
+    if (tf?.ok && result.lastPart && !tf.hits.length) tf = null;
+    if (tf?.ok) {
+      // hits stay empty: another checkout's hits next to textSearch would mislead a caller that reads only hits; empty says whether the text search found something.
+      if (flags.json) { Object.assign(result, { hits: [], total: 0, has_more: false, cursor: null, empty: !tf.hits.length, textSearch: fallbackJson(state, tf) }); text = JSON.stringify(result); }
+      else text = fallbackReply(state, tf, { langIgnored: !!flags.lang });
+    } else if (!q && !trKind && pathArg && result.error === 'empty query') {
+      // No name, but one file: its outline (the same answer as `outline <file>`; a folder or an unindexed file keeps the "empty query" error).
+      const o = outline(db, pathArg, { cwd, currentHead: (v) => readHead(v.path) });
+      if (o.ok !== false) { if (fr.partial && o.header) o.header = o.header.replace(/ (fresh|stale\(.*\))$/, ' partial'); text = flags.json ? JSON.stringify(o) : formatOutline(o); }
+    }
+    if (!text) text = flags.json ? JSON.stringify(result) : formatSearch(result, { budgetTokens: budget }).text;
     out(text);
-    row('query', { ...provenance({ agent: flags['agent-id'], cwd, fr, kick0, answer: result }), kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, ...(result.nameFallback ? { name_fallback: result.nameFallback.found ? 'answered' : 'empty', names: result.nameFallback.names.length } : {}), out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    row('query', { ...provenance({ agent: flags['agent-id'], cwd, fr, kick0, answer: tf?.ok ? null : result }), kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, ...(result.nameFallback ? { name_fallback: result.nameFallback.found ? 'answered' : 'empty', names: result.nameFallback.names.length } : {}), out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
   } finally { closeDb(db); }
   return 0;
 }
@@ -363,7 +408,7 @@ async function cmdOutline({ flags, pos }) {
   }
   let fr = await freshen(cwd);
   const kick0 = fr.kick;
-  if (fr.borrowed) fr = await awaitOwnView(fr, cwd);
+  if (fr.borrowed) fr = await awaitOwnView(fr, cwd, { limitMs: newViewWaitMs(process.env, OUTLINE_WAIT_MS) });
   const db = openSearchDb({ transcripts: false });
   try {
     const o = outline(db, file, { cwd, symbol: flags.symbol, currentHead: (v) => readHead(v.path) });
