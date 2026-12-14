@@ -216,7 +216,7 @@ aider repo map <https://aider.chat/docs/repomap.html>.
 **Decision.**
 
 - A new worktree of an indexed repository gets its own view by itself, from one single-folder background job, asked for at the first edit, the first `search` or `outline`, or a session start in the folder, at most once per 3 minutes per folder.
-- The first `search` or `outline` waits up to 6 seconds (`CODE_INDEX_NEWVIEW_WAIT_MS`, 0 = off, at most 60000). Grep rewrites and hooks never wait.
+- The first `search` waits up to 4 seconds and `outline` up to 6 (`CODE_INDEX_NEWVIEW_WAIT_MS`, 0 = off, at most 60000). Grep rewrites and hooks never wait.
 - An answer given before the view exists says in its first line that it comes from the main checkout's copy.
 - The job makes the view first in the `building` state, which searches and sweeps ignore, so a half-filled folder never answers as complete. It stores new content in short steps of 20 files together with its file rows in that view, so no hold of the index lock lasts much longer than a second whatever the number of new files, and no gc deletes content a job has stored. A job that stops (8 minutes, or the lock busy for 30 seconds) is carried on by the next ask, and one that was killed leaves a log line.
 - CLI query rows record the worker, the folder hash, the origin of the answer and the wait, so the share of misleading main-copy answers can be counted. The agent id reaches the CLI through the Bash hook (`--agent-id`), because a command's environment carries no agent id.

@@ -5,6 +5,9 @@ import { grammarStatus, noNet, readParseFailures } from './grammars.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { refillCounts, refillUnreadable } from './indexer.mjs';
+
+/** Above this many waiting rows nobody checks which are unreadable (one lstat each, on every search): the fill is clearly still running. */
+export const UNREADABLE_CHECK_MAX = 1000;
 import { codeIndexDir } from './db.mjs';
 
 const when = (ms, now = Date.now()) => {
@@ -20,7 +23,7 @@ const when = (ms, now = Date.now()) => {
  *        'filling' (parser installed, old files still being given symbols), 'on'.
  * text is the one status line; hint is the one-line note for an empty def, refs or outline answer ('' when symbols are fine).
  */
-export function symbolsState(db, { dir, cfg, now = Date.now(), repoIds = null } = {}) {
+export function symbolsState(db, { dir, cfg, now = Date.now(), repoIds = null, unreadableMax = UNREADABLE_CHECK_MAX } = {}) {
   const g = grammarStatus({ cfg, dir });
   // Only rows a live folder holds count. repoIds (a search passes the repositories it searched) narrows that to their folders.
   const raw = refillCounts(db, g.languages, { repoIds, reread: false });
@@ -28,7 +31,8 @@ export function symbolsState(db, { dir, cfg, now = Date.now(), repoIds = null } 
   // (the note comes from index-worker.mjs fillState). That note is a total over all repositories, so for one repository's count the same rows are found
   // again with the refill's own selection (indexer.mjs refillUnreadable, one lstat per row); it does not read the note, so an old note is harmless.
   let orphaned = 0;
-  if (repoIds && raw.pending > 0) { try { orphaned = Math.max(0, Math.min(raw.pending, refillUnreadable(db, Object.keys(raw.byLanguage), { repoIds }))); } catch { /* count them all */ } }
+  // Above unreadableMax waiting rows that check is skipped (the count stays as it is): an 18,000-row first fill would cost seconds per search.
+  if (repoIds && raw.pending > 0 && raw.pending <= unreadableMax) { try { orphaned = Math.max(0, Math.min(raw.pending, refillUnreadable(db, Object.keys(raw.byLanguage), { repoIds }))); } catch { /* count them all */ } }
   else if (!repoIds && raw.pending > 0) { try { orphaned = Math.max(0, Math.min(raw.pending, Number(JSON.parse(readFileSync(join(codeIndexDir(), 'fill-state.json'), 'utf8')).orphans) || 0)); } catch { /* no note */ } }
   const c = { ...raw, pending: raw.pending - orphaned };
   const withSymbols = Number(db.prepare("SELECT COUNT(*) AS n FROM content WHERE parse = 'ok'").get().n);

@@ -15,6 +15,7 @@ import { reindexView } from '../scripts/lib/code-index/indexer.mjs';
 import { claimPending, pendingPath, pendingScope } from '../scripts/lib/code-index/index-worker.mjs';
 import { MAIN_COPY_NOTE } from '../scripts/lib/code-index/new-views.mjs';
 import { unrewriteMsysQuery } from '../scripts/code-index.mjs';
+import { NEXT_STEP } from '../scripts/lib/code-index/search.mjs';
 import { textFallback, incompleteState, canFallBack, pathInside, STATE_WHY, FALLBACK_MS } from '../scripts/lib/code-index/text-fallback.mjs';
 
 const skip = sqliteAvailable() ? false : 'node:sqlite with FTS5 not available';
@@ -322,4 +323,68 @@ test('a query that Git Bash rewrote to the Git install folder is searched as typ
   assert.deepEqual(unrewriteMsysQuery(['C:/Program Files/Git'], env), ['C:/Program Files/Git'], 'the folder itself is not a rewritten word');
   assert.deepEqual(unrewriteMsysQuery(['fetchUser'], env), ['fetchUser']);
   assert.deepEqual(unrewriteMsysQuery([], env), []);
+});
+
+// ---- a qualified name in a partial index, a sentence without a name, and --json when the text search answered ----
+const withPartial = async (fn) => {
+  { const db = openCodeDb({ path: dbPath }); try { db.prepare('UPDATE view SET swept_at = NULL').run(); } finally { closeDb(db); } } // a sweep is due, so the busy lock makes the answer partial
+  const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { windowsHide: true, stdio: 'ignore' });
+  const lockFile = join(ci, 'lock.json');
+  rmSync(lockFile, { force: true });
+  writeFileSync(lockFile, JSON.stringify({ pid: holder.pid, at: Date.now() }));
+  try { await fn(); } finally { rmSync(lockFile, { force: true }); holder.kill(); }
+};
+
+test('incompleteState: a last-part answer counts as empty for a partial index, and only there', () => {
+  const fr = { borrowed: false, view: { path: 'x' }, partial: true };
+  assert.equal(incompleteState(fr, { empty: false, lastPart: 'b' }), 'not-up-to-date');
+  assert.equal(incompleteState(fr, { empty: false }), '');
+  assert.equal(incompleteState({ ...fr, partial: false }, { empty: false, lastPart: 'b' }), '', 'up to date: the last-part answer stands');
+});
+
+test('partial index: a qualified name found only by its last part is looked up as text; found there, the text answer wins', { skip }, async () => {
+  await indexMain();
+  put(main, 'src/late.js', 'export const x = Gadget.keeper(1);\n'); // not indexed: the index is partial
+  await withPartial(async () => {
+    const r = await cli(['search', 'Gadget.keeper'], main, WAIT);
+    assert.equal(first(r), 'index: the index of this folder is not up to date; this is a text search of its files instead', r.stdout);
+    assert.match(r.stdout, /^text src\/late\.js:1 /m);
+    const j = JSON.parse((await cli(['search', 'Gadget.keeper', '--json'], main, WAIT)).stdout);
+    assert.equal(j.textSearch.state, 'not-up-to-date');
+    assert.equal(j.textSearch.hits[0].path, 'src/late.js');
+  });
+  rmSync(join(main, 'src/late.js'));
+});
+
+test('partial index: a qualified name the text search does not find either keeps the last-part reply as it is', { skip }, async () => {
+  await indexMain();
+  await withPartial(async () => {
+    const r = await cli(['search', 'Missing.keeper'], main, WAIT);
+    assert.ok(!r.stdout.includes('text search of its files'), r.stdout);
+    assert.ok(!r.stdout.includes('not in this folder'), r.stdout);
+    assert.match(r.stdout, /searched its last part, keeper/, r.stdout);
+    assert.match(first(r), / partial$/, 'the index was partial: ' + r.stdout);
+    const j = JSON.parse((await cli(['search', 'Missing.keeper', '--json'], main, WAIT)).stdout);
+    assert.equal(j.textSearch, undefined);
+    assert.equal(j.lastPart, 'keeper');
+  });
+});
+
+test('a sentence without any name: one line says no text matches it and the next step, not "not in this folder\'s files: <sentence>"', () => {
+  const r = textFallback('zzz qqq xyzzy plugh', tfRepo);
+  assert.equal(r.ok, true);
+  assert.equal(r.sentence, true);
+  assert.ok(r.lines.includes(`no text matches the sentence; next: ${NEXT_STEP}`), r.lines.join('\n'));
+  assert.ok(!r.lines.join('\n').includes('not in this folder'));
+  const one = textFallback('NoSuchThing', tfRepo);
+  assert.ok(one.lines.includes('not in this folder\'s files: NoSuchThing'), 'one name: as before');
+});
+
+test('--json with a text search answer: hits empty, total 0, empty tells whether the text search found something', { skip }, async () => {
+  const found = JSON.parse((await cli(['search', 'soloFunction', '--json'], lone, WAIT)).stdout);
+  assert.ok(found.textSearch.hits.length > 0);
+  assert.deepEqual(found.hits, []); assert.equal(found.total, 0); assert.equal(found.empty, false); assert.equal(found.has_more, false);
+  const none = JSON.parse((await cli(['search', 'noSuchNameAnywhere', '--json'], lone, WAIT)).stdout);
+  assert.deepEqual(none.hits, []); assert.equal(none.total, 0); assert.equal(none.empty, true);
+  assert.deepEqual(none.textSearch.notFound, ['noSuchNameAnywhere']);
 });

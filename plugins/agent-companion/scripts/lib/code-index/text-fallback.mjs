@@ -5,6 +5,7 @@
 // Read-only (nothing is written to the index). Never throws: git missing, failing or out of time gives { ok: false } and the caller keeps its old message.
 import { spawnSync } from 'node:child_process';
 import { recogniseNames } from './names.mjs';
+import { NEXT_STEP } from './search.mjs';
 
 export const FALLBACK_MS = 3000; // the whole text search: the file list and every grep together
 const NAMES = 6; // names searched from one query
@@ -26,7 +27,8 @@ export const STATE_WHY = {
 /**
  * Which state of the index cannot answer for this folder ('' when it can). fr: freshen()'s answer (after the wait), result: search()'s.
  * building: the folder has no copy of its own yet and a job for it is on the way (the answer would come from another checkout's copy);
- * not-indexed: no copy and none coming; not-up-to-date: the copy is partial and found nothing (with hits it is still trusted).
+ * not-indexed: no copy and none coming; not-up-to-date: the copy is partial and found nothing (with hits it is still trusted). A qualified name that
+ * found only the hits of its last part (result.lastPart) counts as found nothing here: the name may stand in a file not indexed yet.
  */
 export function incompleteState(fr, result) {
   if (fr.borrowed) {
@@ -34,8 +36,8 @@ export function incompleteState(fr, result) {
     const onTheWay = !!k && (k.started === true || k.reason === 'pending' || k.reason === 'paused');
     return onTheWay && !String(fr.wait?.why || '').startsWith('no-view-expected') ? 'building' : 'not-indexed';
   }
-  if (!fr.view) return fr.partial ? (result.empty ? 'not-up-to-date' : '') : 'not-indexed'; // partial and no view: the refresh itself failed, not "not indexed"
-  return fr.partial && result.empty ? 'not-up-to-date' : '';
+  if (!fr.view) return fr.partial ? (result.empty || result.lastPart ? 'not-up-to-date' : '') : 'not-indexed'; // partial and no view: the refresh itself failed, not "not indexed"
+  return fr.partial && (result.empty || result.lastPart) ? 'not-up-to-date' : ''; // a last-part answer (search.mjs lastPartOf) is a guess, not a hit
 }
 
 /** True when this kind of search can fall back to text: a name search over this folder, not a transcript, memory or file listing, not a later page. */
@@ -74,10 +76,11 @@ function declaration(name) {
 }
 
 /** The names to look for in `query`: one word is itself; several words give the names in them (names.mjs), or the whole phrase when none shows. */
-function namesIn(query) {
+function namesIn(query, out = {}) {
   const q = String(query).trim();
   const words = q.split(/\s+/).filter(Boolean);
   const found = words.length > 1 ? recogniseNames(q).names.map((n) => n.text) : words;
+  if (words.length > 1 && !found.length) out.sentence = true;
   return [...new Set(found.length ? found : [q])].slice(0, NAMES);
 }
 
@@ -104,7 +107,8 @@ function filesNamed(files, name) {
 export function textFallback(query, root, { path = '', limitMs = FALLBACK_MS, git = ['git'] } = {}) {
   const t0 = Date.now();
   const left = () => limitMs - (Date.now() - t0);
-  const names = namesIn(query);
+  const shape = {};
+  const names = namesIn(query, shape);
   const failed = (why) => ({ ok: false, why, names, ms: Date.now() - t0 });
   const run = (args, maxBuffer) => spawnSync(git[0], [...git.slice(1), '-C', root, '-c', 'core.quotepath=false', ...args], {
     encoding: 'utf8', windowsHide: true, timeout: Math.max(1, left()), maxBuffer, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
@@ -142,9 +146,10 @@ export function textFallback(query, root, { path = '', limitMs = FALLBACK_MS, gi
   const out = hits.slice(0, LINES);
   const reply = out.map((h) => (h.type === 'file' ? `file ${h.path}` : `text ${h.path}:${h.line} ${h.text}`));
   for (const m of more) reply.push(`  (${m.count}${m.more ? '+' : ''} more line${m.count === 1 && !m.more ? '' : 's'} of ${m.name}: git grep -n -F -e ${shellQuote(m.name)})`);
-  if (notFound.length) reply.push(`not in this folder's files: ${notFound.join(', ')}`);
+  if (shape.sentence && notFound.length) reply.push(`no text matches the sentence; next: ${NEXT_STEP}`);
+  else if (notFound.length) reply.push(`not in this folder's files: ${notFound.join(', ')}`);
   if (cut) reply.push(`text search stopped at its limit (${limitMs} ms or ${MAX_GREP >> 20} MB), so the answer above may be incomplete`);
-  return { ok: true, names, notFound, hits: out, more, cut, ms: Date.now() - t0, lines: reply };
+  return { ok: true, names, sentence: !!shape.sentence, notFound, hits: out, more, cut, ms: Date.now() - t0, lines: reply };
 }
 
 /** The reply text for a state and a successful text search: one `index:` line saying why, the lines, and the usual ending. */

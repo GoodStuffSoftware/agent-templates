@@ -371,9 +371,12 @@ async function cmdSearch({ flags, pos: posIn }) {
     // instead and say so in one line. The other copy's hits are not shown then, they are another checkout's lines.
     const state = !trKind && result.ok !== false ? incompleteState(fr, result) : '';
     const root = checkoutRootOf(cwd); const rel = pathInside(root, pathArg);
-    const tf = state && root && rel !== null && canFallBack({ kind: result.kind, scope: scopeArg, cursor: flags.cursor, query: q }) ? textFallback(q, root, { path: rel }) : null;
+    let tf = state && root && rel !== null && canFallBack({ kind: result.kind, scope: scopeArg, cursor: flags.cursor, query: q }) ? textFallback(q, root, { path: rel }) : null;
+    // A qualified name that found only the hits of its last part: if the text search finds nothing either, that reply stands as it is.
+    if (tf?.ok && result.lastPart && !tf.hits.length) tf = null;
     if (tf?.ok) {
-      if (flags.json) { result.textSearch = fallbackJson(state, tf); text = JSON.stringify(result); }
+      // hits stay empty: another checkout's hits next to textSearch would mislead a caller that reads only hits; empty says whether the text search found something.
+      if (flags.json) { Object.assign(result, { hits: [], total: 0, has_more: false, cursor: null, empty: !tf.hits.length, textSearch: fallbackJson(state, tf) }); text = JSON.stringify(result); }
       else text = fallbackReply(state, tf, { langIgnored: !!flags.lang });
     } else if (!q && !trKind && pathArg && result.error === 'empty query') {
       // No name, but one file: its outline (the same answer as `outline <file>`; a folder or an unindexed file keeps the "empty query" error).

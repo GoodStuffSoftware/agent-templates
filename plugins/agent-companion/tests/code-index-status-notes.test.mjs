@@ -16,7 +16,7 @@ import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, setMeta
 import { ensureGrammarsBackoff, tarballUrl } from '../scripts/lib/code-index/grammars.mjs';
 import { drive, runJob, main as workerMain } from '../scripts/lib/code-index/index-worker.mjs';
 import { reindexView } from '../scripts/lib/code-index/indexer.mjs';
-import { symbolsState } from '../scripts/lib/code-index/symbols-state.mjs';
+import { symbolsState, UNREADABLE_CHECK_MAX } from '../scripts/lib/code-index/symbols-state.mjs';
 
 const skip = sqliteAvailable() ? false : 'node:sqlite with FTS5 not available';
 const HERE = fileURLToPath(new URL('.', import.meta.url));
@@ -253,6 +253,20 @@ test('search note: a fill-state.json from an older version (no orphans, or a dif
         assert.equal(toGo(noteOf(S, c, [S.ids.a])), '1', JSON.stringify(note));
         assert.equal(toGo(noteOf(S, c, [S.ids.b])), '1', JSON.stringify(note));
       }
+    } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+  });
+});
+
+test('search note: above the waiting-row limit the unreadable rows are not checked (no lstat per row); at or below it they are', { skip }, async () => {
+  await withState(async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ci-notes-l-'));
+    try {
+      const c = cfg(); const S = await twoRepos(root, c);
+      rmSync(join(S.a, 'a1.go')); rmSync(join(S.a, 'a2.go')); // both of repoA's waiting rows are leftovers
+      const withLimit = (unreadableMax) => { const db = openCodeDb({ path: S.dbPath }); try { return symbolsState(db, { dir: S.dir, cfg: c, repoIds: [S.ids.a], unreadableMax }); } finally { closeDb(db); } };
+      assert.doesNotMatch(withLimit(2).text, /to go/, 'at the limit: checked, nothing to go');
+      assert.equal(toGo(withLimit(1)), '2', 'above the limit: not checked, the count stays as it is');
+      assert.equal(UNREADABLE_CHECK_MAX, 1000);
     } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
   });
 });

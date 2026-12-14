@@ -47,7 +47,7 @@ const WEAK_SNIPPET_CHARS = 60; // snippet length of such a candidate
 const EXACT_FILES = 3; // files called like a one-word query that go first
 const CREATORS_CHECKED = 40; // text hits read to find the line that declares a one-word query
 const CREATORS_SHOWN = 2; // declaring files that go first
-const NEXT_STEP = 'search for one name (function, class, file or exact string)';
+export const NEXT_STEP = 'search for one name (function, class, file or exact string)';
 
 // ---------- open ----------
 
@@ -880,7 +880,7 @@ export function search(db, query, opts = {}) {
     const part = lastPartOf(q);
     if (opts.nameFallback && !all.length && part.length > 2 && (kind === 'any' || kind === 'def' || kind === 'refs')) {
       const again = search(db, part, { ...opts, cursor: undefined });
-      if (again.hits?.length) return { ...again, note: [again.note, `nothing for ${q}; searched its last part, ${part}`].filter(Boolean).join('; ') };
+      if (again.hits?.length) return { ...again, lastPart: part, note: [again.note, `nothing for ${q}; searched its last part, ${part}`].filter(Boolean).join('; ') };
     }
     // One name asked for with --kind refs and no reference indexed (a property key, a name only used through another object, a language
     // without reference data): the text search of the same name answers it, in one extra query. Only an empty reply changes.
