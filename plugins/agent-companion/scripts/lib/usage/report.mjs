@@ -244,7 +244,7 @@ export function renderReport(res) {
   L.push(`| main threads | ${fmt(t.main, 1)} | ${fmt(t.limitUnits > 0 ? (t.main / t.limitUnits) * 100 : null, 2)} | M |`);
   L.push(`| workers | ${fmt(t.subagent, 1)} | ${fmt(t.limitUnits > 0 ? (t.subagent / t.limitUnits) * 100 : null, 2)} | M |`);
   L.push('');
-  L.push(`Weekly limit ${fmt(t.limitUnits, 0)} units. ${t.sessions} sessions, ${t.spawns} worker spawns. Share of the day's units priced at estimated (E) weights: ${fmt(t.shareEstimated, 1)}%.`);
+  L.push(`Weekly limit ${fmt(t.limitUnits, 0)} units${t.perAccountLimits ? ' (the day measured against each account\'s own limit, as one figure)' : ''}. ${t.sessions} sessions, ${t.spawns} worker spawns. Share of the day's units priced at estimated (E) weights: ${fmt(t.shareEstimated, 1)}%.`);
   if (Array.isArray(res.weeks) && res.weeks.length) {
     for (const a of res.weeks) L.push(`Week to date, account ${a.label}: ${fmt(a.pctSoFar, 1)}% of ${fmt(a.limitUnits, 0)} units at ${fmt(a.elapsedPct, 1)}% of its week elapsed; pace at reset ${fmt(a.paceAtResetPct, 1)}%${a.partial ? ' (week started before the scan; partial)' : ''}.${a.limitNote ? ` ${a.limitNote[0].toUpperCase()}${a.limitNote.slice(1)}.` : ''}`);
     if (res.unattributed) L.push(`Not in any account's week: ${fmt(res.unattributed.units, 1)} units (${fmt(res.unattributed.pct, 1)}% of the single-account limit) fall in hours no account switch history covers, or on an account the option does not list.`);

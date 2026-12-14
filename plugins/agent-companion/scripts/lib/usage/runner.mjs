@@ -521,7 +521,10 @@ function whyOf(entry) {
 }
 
 function computeDay(ctx, day, parts, prior, force) {
-  const { cfg, store, loadDay, sources, boundary, limit } = ctx;
+  const { cfg, store, loadDay, sources, boundary } = ctx;
+  // With claude_accounts set the checkup records the one limit the day's units were divided by (dayLimitUnits); days without it use the single limit.
+  const hist = historyRecord(ctx.root, day);
+  const limit = hist && hist.dayLimitUnits > 0 ? hist.dayLimitUnits : ctx.limit;
   const f = store.read(day).facts;
   const resolved = cfg.resolved;
 
@@ -548,13 +551,13 @@ function computeDay(ctx, day, parts, prior, force) {
   const totals = {
     units: r4(total), main: r4(main), subagent: r4(sub), limitUnits: limit,
     pctOfWeeklyLimit: limit > 0 ? r4((total / limit) * 100) : null,
+    ...(limit !== ctx.limit ? { perAccountLimits: true } : {}),
     sessions: new Set((f.rows || []).map((r) => r.sid)).size,
     spawns: (f.spawns || []).length,
     shareEstimated: total > 0 ? r4((estimated / total) * 100) : 0,
   };
 
   // the checkup's own week figures for the day
-  const hist = historyRecord(ctx.root, day);
   const week = hist && hist.week && Number.isFinite(hist.week.pctSoFar)
     ? { pctSoFar: hist.week.pctSoFar, elapsedPct: hist.week.elapsedPct, paceAtResetPct: hist.week.paceAtResetPct, partial: !!hist.week.partial } : null;
   // per-account weeks (option claude_accounts): present only when the checkup record has them
@@ -694,6 +697,9 @@ export function efficiencyPending(res) {
  * spawnRows, handoffRows, settings, pluginVersion). Everything is read lazily and once per run. Of the settings only one value is read:
  * autoCompactWindow (through configuredWindow); nothing else of them.
  */
+// The usage report's per-account rate: the one weekly-limit answer for that account at time t (hooks/lib/plan-allowance.mjs weeklyLimitAt).
+export const accountRateFor = (acct, t) => weeklyLimitAt({ account: acct, t });
+
 function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null }) {
   const e = opts.efficiency || {};
   const lazy = (fn) => { let v; let done = false; return () => { if (!done) { try { v = fn(); } catch { v = null; } done = true; } return v; }; };
@@ -714,7 +720,7 @@ function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null }) {
       git: e.git, repoCache, stop, reuse,
       transcriptsRoot: e.transcriptsRoot || opts.transcriptsRoot || defaultTranscriptsRoot(),
       accountHistory: e.accountHistory !== undefined ? e.accountHistory : history(),
-      rateFor: e.rateFor || ((acct, t) => weeklyLimitAt({ account: acct, t })),
+      rateFor: e.rateFor || accountRateFor,
       handoffRows: e.handoffRows !== undefined ? e.handoffRows : handoffRows(),
       spawnRows: e.spawnRows || rows() || new Map(),
       settings: e.settings || (() => ({ window: configuredWindow().tokens })),
@@ -869,7 +875,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
     const hist = historyRecord(root, day);
     const parts = {
       runner: RUNNER_VERSION, limitUnits: limit, config: cparts, windows: wparts, facts, attrs,
-      history: hist ? h12({ w: hist.week, p: hist.pct && hist.pct.total, l: hist.limit, ...(hist.weeks ? { a: hist.weeks } : {}), ...(hist.unattributed ? { u: hist.unattributed } : {}) }) : null,
+      history: hist ? h12({ ...(hist.dayLimitUnits > 0 ? { d: hist.dayLimitUnits } : {}), w: hist.week, p: hist.pct && hist.pct.total, l: hist.limit, ...(hist.weeks ? { a: hist.weeks } : {}), ...(hist.unattributed ? { u: hist.unattributed } : {}) }) : null,
     };
     // the plan-meter sample the day's meter figure reads (only when there is one, so a day without samples keeps its digest)
     const ms = meterSamplesOf(day);

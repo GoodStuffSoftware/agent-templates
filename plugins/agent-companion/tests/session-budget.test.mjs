@@ -169,15 +169,15 @@ test('accounts: a session across a switch is split by account; each part is read
     const r = scan();
     assert.equal(r.total, plain.total, 'the total does not change');
     assert.deepEqual(Object.fromEntries(Object.entries(r.byAcct).map(([k, v]) => [k, Math.round(v)])), { 'acct-fake-aaa': 50, 'acct-fake-bbb': 60, '': 10 });
-    const text = budgetNoticeText(r.total, undefined, r.byAcct, NOWT);
+    const text = budgetNoticeText(r.total, r.byAcct, NOWT);
     assert.match(text, /about 120 plan units across accounts \(account first 50 units, ~5% of its ~1,000-unit week; account second 60 units, ~3% of its ~2,000-unit week; 10 units not attributed to a listed account\)/);
 
     // one listed account only (the unlisted part is not there): the usual sentence, with that account's week and label
     writeFileSync(lead, at('a1', '2026-10-10T09:00:00Z', 5000000));
     const one = scan();
-    assert.match(budgetNoticeText(one.total, undefined, one.byAcct, NOWT), /about 50 plan units \(~5% of a ~1,000-unit week, account first\)/);
+    assert.match(budgetNoticeText(one.total, one.byAcct, NOWT), /about 50 plan units \(~5% of a ~1,000-unit week, account first\)/);
     // a byAcct holding no listed account: the usual sentence for the account signed in now
-    assert.equal(budgetNoticeText(50, undefined, { '': 50 }, NOWT), budgetNoticeText(50));
+    assert.equal(budgetNoticeText(50, { '': 50 }, NOWT), budgetNoticeText(50));
   } finally {
     if (saved === undefined) delete process.env.CLAUDE_PLUGIN_OPTION_CLAUDE_ACCOUNTS; else process.env.CLAUDE_PLUGIN_OPTION_CLAUDE_ACCOUNTS = saved;
     fx.cleanup();

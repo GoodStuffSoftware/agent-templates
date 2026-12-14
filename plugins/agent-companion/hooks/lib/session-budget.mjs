@@ -61,8 +61,8 @@ const STATE_TTL_MS = 7 * 86400000;
 // themselves are the same for every account; only the size of the week differs. An account the plugin cannot tell uses the default.
 // With the option claude_accounts set and the signed-in account listed there, the week is THAT account's limit now (its limit
 // changes by date applied); otherwise exactly the single-account figure.
-// 0.36.21: the answer is plan-allowance.mjs weeklyLimitAt (typed limit, then the option, then the fitted figure); `rate` is kept for callers.
-export function weeklyPlanUnits(rate = undefined, now = Date.now()) {
+// 0.36.21: the answer is plan-allowance.mjs weeklyLimitAt (typed limit, then the option, then the fitted figure).
+export function weeklyPlanUnits(now = Date.now()) {
   return weeklyLimitAt({ t: now }).limit;
 }
 
@@ -290,7 +290,7 @@ function basisOf(r) {
 // account's part is measured against that account's own limit at `now`. One listed account only: the usual sentence with that account's
 // week and label. Several, or a part no listed account owns: one clause per account. Null, or no listed account in it: the usual
 // sentence for the account signed in now.
-export function budgetNoticeText(total, rate = currentRate(), byAcct = null, now = Date.now()) {
+export function budgetNoticeText(total, byAcct = null, now = Date.now()) {
   const n = Math.round(total);
   const listed = byAcct ? configuredAccounts() : [];
   const parts = listed.filter((a) => byAcct[a.id] > 0);
@@ -354,7 +354,7 @@ export function checkSessionBudget(p, { threshold, now = Date.now(), deadlineMs 
           units: Math.round(r.total * 100) / 100,
           level,
           threshold,
-          week_pct: Math.round((r.total / weeklyPlanUnits(rate)) * 1000) / 10,
+          week_pct: Math.round((r.total / weeklyPlanUnits(now)) * 1000) / 10,
           units_per_pct: rate.value,
           rate_basis: rate.basis,
           transcripts: r.files,
@@ -363,7 +363,7 @@ export function checkSessionBudget(p, { threshold, now = Date.now(), deadlineMs 
           unpriced_turns: r.unpriced,
           ...(r.byAcct ? { by_account: Object.entries(r.byAcct).map(([id, u]) => ({ id: id || null, units: Math.round(u * 100) / 100 })) } : {}),
         });
-        notify(p.session_id, budgetNoticeText(r.total, rate, r.byAcct || null, now));
+        notify(p.session_id, budgetNoticeText(r.total, r.byAcct || null, now));
       }
     }
     if (state.dirty || state.fresh || fired || state.level !== prior) saveState(p.session_id, state);
