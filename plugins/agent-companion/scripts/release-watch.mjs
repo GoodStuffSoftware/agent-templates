@@ -209,9 +209,11 @@ export function findOutages({ telTimes = [], calls = [], startFails = [], from, 
 // session start) and the denial/review logs keep arriving while tool hooks are dead, so they hid the 12-04 outage.
 export const UNREADABLE_NAMED = 5; // how many unreadable worker transcripts are named in a result (all are counted)
 export const OUTAGE_TELEMETRY_FILES = new Set(['bash-exit.jsonl', 'spawns.jsonl', 'subagent-starts.jsonl']);
-export function telemetryTimes(telDir, from) {
+// A read error (not a missing file) is added to `unread`: an unreadable log must not look like an outage, nor hide one.
+const gone = (e) => !!e && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
+export function telemetryTimes(telDir, from, unread = null) {
   const out = [];
-  let names = []; try { names = readdirSync(telDir).filter((n) => OUTAGE_TELEMETRY_FILES.has(n)); } catch { return out; }
+  let names = []; try { names = readdirSync(telDir).filter((n) => OUTAGE_TELEMETRY_FILES.has(n)); } catch (e) { if (unread && !gone(e)) unread.push({ file: telDir, why: e && e.code || 'error' }); return out; }
   for (const n of names) {
     const fp = join(telDir, n); let fd = null;
     try {
@@ -233,7 +235,7 @@ export function telemetryTimes(telDir, from) {
         }
         if (oldest <= from || len >= st.size || chunk >= 1 << 30) { let pre = 0; for (const v of t) { if (v >= from) out.push(v); else if (v > pre) pre = v; } if (pre) out.push(pre); break; }
       }
-    } catch { /* unreadable file: no rows from it */ } finally { if (fd != null) try { closeSync(fd); } catch { /* closed */ } }
+    } catch (e) { if (unread && !gone(e)) unread.push({ file: fp, why: e && e.code || 'error' }); /* no rows from it */ } finally { if (fd != null) try { closeSync(fd); } catch { /* closed */ } }
   }
   return out;
 }
@@ -559,7 +561,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   // Hook outages in the check window (0.31.84): workers that ran while the hooks were down are left out of the worker metrics below; usage keeps them.
   let WR = WRall; let outages = null;
   if (gapMin > 0) {
-    const iv = findOutages({ telTimes: telemetryTimes(telDir, W0), calls, startFails, from: W0, to: nowMs, gapMinutes: gapMin });
+    const iv = findOutages({ telTimes: telemetryTimes(telDir, W0, unreadLogs), calls, startFails, from: W0, to: nowMs, gapMinutes: gapMin });
     // A worker is left out of an outage only when it made a tool call (or had a hook fail to start) inside the interval; a worker merely alive across it ran no hook-dependent work there.
     const over = (x, v) => x.acts.some((t) => t >= v.from && t <= v.to);
     if (iv.length) {
@@ -1039,9 +1041,13 @@ export function evaluate(m, opts = {}) {
     const bp = wc.unitsPerWorker.p90; const lim90 = smallBase ? UNITS_P90_CEILING : bp ? TH.unitsFactor * bp : null;
     add('units-p90', { value: ws.unitsPerWorker.p90, limit: lim90 == null ? null : +lim90.toFixed(2), base: bp, n: lc ? wn : bothN, minN: FL.workers, events: wn, minEv: TH.unitsMinEv, over: lim90 != null && ws.unitsPerWorker.p90 > lim90, unit: 'units', note: fixedNote, detail: `p90 per worker${smallBase ? `; ${fixedNote}` : ''}` });
   }
+  // A log the metrics rest on could not be read (m.unreadLogs): an empty log must not give a clean ok, and a baseline that is missing must not give a regression.
+  // The check cannot be judged: every flag falls back to 'inconclusive' and the verdict is 'inconclusive'. What was read stays in the rows.
+  const unreadLogs = !!(m.unreadLogs && m.unreadLogs.n);
+  if (unreadLogs) for (const x of metrics) if (x.status === 'flag') x.status = 'inconclusive';
   const flags = metrics.filter((x) => x.status === 'flag').map((x) => ({ name: x.name, value: x.value, level: x.level, limit: x.limit, detail: x.detail, n: x.n, events: x.events, base: x.base, ...(x.p != null ? { p: x.p } : {}) }));
   const conclusive = sp.since >= FL.spawns && wn >= FL.workers && bs.n >= FL.bash;
-  return { verdict: flags.length ? 'flag' : conclusive ? 'clean' : 'inconclusive', metrics, flags };
+  return { verdict: flags.length ? 'flag' : conclusive && !unreadLogs ? 'clean' : 'inconclusive', metrics, flags };
 }
 
 // ---------- run state v2 ----------
@@ -1090,6 +1096,7 @@ function checkRow({ at, rs, newest, lead, last, due, late, verdict, flags, evald
   if (byVersion) row.byVersion = byVersion;
   if (metrics && metrics.outages) row.outages = { intervals: metrics.outages.intervals, excluded: metrics.outages.excluded };
   if (metrics && metrics.unreadableWorkers) row.unreadableWorkers = metrics.unreadableWorkers;
+  if (metrics && metrics.unreadLogs) row.unreadLogs = metrics.unreadLogs;
   if (metrics && metrics.spawnRowGap) row.spawnRowGap = metrics.spawnRowGap;
   if (evald) row.metrics = evald.metrics.map(mrow);
   if (metrics && metrics.spawns) {
@@ -1472,6 +1479,7 @@ export const unreadableText = (u) => `${u.n} worker transcript${u.n === 1 ? '' :
 export const outageText = (o) => `hooks down ${o.intervals.map((v) => `${hhmm(Date.parse(v.from))}–${hhmm(Date.parse(v.to))}`).join(' and ')}, ${o.excluded} worker${o.excluded === 1 ? '' : 's'} excluded`;
 // "no spawn row for 9 of 12 workers (window), 0 of 20 (baseline): left out": the spawn-row exclusion as its own fact, next to the outage text.
 export const spawnGapText = (g) => `no spawn row for ${g.since.missing} of ${g.since.of} workers (window), ${g.base.missing} of ${g.base.of} (baseline): left out of the worker metrics`;
+export const unreadLogsText = (u) => `${u.n} log${u.n === 1 ? '' : 's'} could not be read, so this check cannot be judged${u.files && u.files.length ? `: ${u.files.join(', ')}${u.n > u.files.length ? ` and ${u.n - u.files.length} more` : ''}` : ''}`;
 const checkRows = (anchor) => S.readRows().filter((r) => r.event === 'check' && (anchor == null || Date.parse(r.chain || r.T) === anchor));
 const verdictWord = (r) => String(r.verdict || (r.flags && r.flags.length ? 'flag' : 'clean')).toUpperCase();
 
@@ -1515,6 +1523,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
       lines.push(`  ${r.label || `+${CHECK_HOURS[r.check - 1] ?? '?'}h`}  ${hhmm(Date.parse(r.at))}  ${verdictWord(r).padEnd(12)} spawns ${s.spawns ?? '-'}  workers ${s.workers ?? '-'}  bash ${s.bash ?? '-'}${us}${r.late ? '  (late)' : ''}${Array.isArray(r.flags) && r.flags.some((x) => x && x.confirmed === false) ? `  unconfirmed: ${r.flags.filter((x) => x && x.confirmed === false).map((x) => x.name).join(', ')}` : ''}`);
       if (r.outages && Array.isArray(r.outages.intervals)) lines.push(`       ${outageText(r.outages)}`);
       if (r.unreadableWorkers && r.unreadableWorkers.n) lines.push(`       ${unreadableText(r.unreadableWorkers)}`);
+      if (r.unreadLogs && r.unreadLogs.n) lines.push(`       ${unreadLogsText(r.unreadLogs)}`);
       if (r.spawnRowGap && r.spawnRowGap.since && r.spawnRowGap.base) lines.push(`       ${spawnGapText(r.spawnRowGap)}`);
       // A v1 check row carries `metrics` as the old analysis object, not the v2 metric rows: it has no rows to print.
       for (const x of (Array.isArray(r.metrics) ? r.metrics : []).filter((y) => all || y.status !== 'ok' || y.events > 0 || y.note)) lines.push(metricLine(x));
