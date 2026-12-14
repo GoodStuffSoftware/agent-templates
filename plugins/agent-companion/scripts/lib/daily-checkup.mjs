@@ -60,8 +60,8 @@ import {
   discoverTranscripts, transcriptsRoot, usageOf, contextTokensOf, isCompactBoundary, flattenContent,
 } from './transcripts.mjs';
 import { planPriceSpecFor, planBaselineModel } from './pricing.mjs';
-import { weeklyLimitUnits, modelWeight } from '../../hooks/lib/plan-allowance.mjs';
-import { configuredAccounts, accountHistory, accountAt, accountLimitAt, weekStartAt } from '../../hooks/lib/account.mjs';
+import { weeklyLimitUnits, weeklyLimitAt, limitDisagreement, modelWeight } from '../../hooks/lib/plan-allowance.mjs';
+import { configuredAccounts, accountHistory, accountAt, weekStartAt } from '../../hooks/lib/account.mjs';
 import {
   newFacts, addRequest, addPrompt, pruneFacts, operatorPromptText, toolKindsOf, buildFactsFile, SETTLE_MS,
 } from './usage/facts.mjs';
@@ -763,26 +763,40 @@ export function accountSplit(state, endMs, accounts, history, limit, dayFromMs =
   const units = accounts.map(() => 0);
   const dayUnits = accounts.map(() => 0);
   let unatt = 0;
-  for (let h = Math.floor(earliest / HOUR_MS); h * HOUR_MS < endMs; h += 1) {
+  let dayUnatt = 0;
+  // The loop starts at the earliest week start, or at the start of the day when that is earlier (a week reset inside the day).
+  for (let h = Math.floor((dayFromMs !== null ? Math.min(earliest, dayFromMs) : earliest) / HOUR_MS); h * HOUR_MS < endMs; h += 1) {
     for (const [acct, u] of hourSlices(state, h, history)) {
       const i = acct ? accounts.findIndex((a) => a.id === acct) : -1;
-      if (i < 0 || !ids.has(acct)) { unatt += u; continue; }
+      const inDay = dayFromMs !== null && h * HOUR_MS >= dayFromMs;
+      if (i < 0 || !ids.has(acct)) { if (h * HOUR_MS >= Math.floor(earliest / HOUR_MS) * HOUR_MS) unatt += u; if (inDay) dayUnatt += u; continue; }
       if (h * HOUR_MS >= starts[i]) units[i] += u;
-      if (dayFromMs !== null && h * HOUR_MS >= dayFromMs) dayUnits[i] += u;
+      if (inDay) dayUnits[i] += u;
     }
   }
+  // The day's share of the weekly limit with each account's units over its own limit at the end of the day, plus the units no listed
+  // account owns over the single-account limit: `dayShare` (a fraction of one week) and `dayTotal` (units). Equal limits: left to the caller.
+  const lims = accounts.map((a) => weeklyLimitAt({ account: a.id, t: endMs - 1, accounts }));
+  const dayShare = dayFromMs !== null ? dayUnits.reduce((s, u, i) => s + u / lims[i].limit, 0) + dayUnatt / limit : 0;
+  const dayTotal = dayFromMs !== null ? dayUnits.reduce((s, u) => s + u, 0) + dayUnatt : 0;
+  const equal = lims.every((l) => l.limit === limit);
   const weeks = accounts.map((a, i) => {
     const wStart = starts[i];
-    const lim = accountLimitAt(a, endMs - 1, limit);
+    // The account's own limit at the end of the day (plan-allowance.mjs weeklyLimitAt: typed, then the option, then its fitted figure).
+    const wl = lims[i];
+    const lim = wl.limit;
     const elapsed = (endMs - wStart) / WEEK_MS;
     const pctSoFar = r2((units[i] / lim) * 100);
     return {
       id: a.id, label: a.label, start: iso(wStart), units: r1(units[i]), limitUnits: lim, pctSoFar,
+      ...(wl.differs ? { fittedLimitUnits: wl.fittedLimit, limitNote: limitDisagreement(wl) } : {}),
       elapsedPct: r1(elapsed * 100), paceAtResetPct: r1(elapsed > 0 ? pctSoFar / elapsed : 0), partial: wStart < state.scanFromMs,
       ...(dayFromMs !== null ? { dayUnits: r1(dayUnits[i]) } : {}),
     };
   });
-  return { weeks, unattributed: unatt > 0.05 ? { units: r1(unatt), pct: r2((unatt / limit) * 100), from: iso(earliest) } : null };
+  // dayLimit: the single limit the day's units are divided by so that the day's percent equals dayShare (null: all limits equal, or no day asked for).
+  const dayLimit = !equal && dayShare > 0 && dayTotal > 0 ? dayTotal / dayShare : null;
+  return { weeks, dayLimit, unattributed: unatt > 0.05 ? { units: r1(unatt), pct: r2((unatt / limit) * 100), from: iso(earliest) } : null };
 }
 
 export function accountWeeks(state, endMs, accounts, history, limit) {
@@ -792,7 +806,6 @@ export function accountWeeks(state, endMs, accounts, history, limit) {
 export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), target = DEFAULT_PACE_PCT, computedAt = nowMs(), accounts = null, history = null } = {}) {
   const endMs = startMs + DAY_MS;
   const day = sumHours(state, startMs, endMs);
-  const pct = (u) => r2((u / limit) * 100);
   const total = day.m + day.s;
   const wStart = weekStartMs(endMs - 1);
   const week = sumHours(state, wStart, endMs);
@@ -801,6 +814,11 @@ export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), tar
   const acc = state.days[dayKeyOf(startMs)] || { spawns: 0, compactions: 0, limitHits: 0, firstLimitMs: 0, type: {}, role: {}, rung: {}, uType: {}, uRole: {}, uRung: {} };
   const rollout = readRollout();
   const accts = accounts && accounts.length ? accountSplit(state, endMs, accounts, history || [], limit, startMs) : null;
+  // With claude_accounts set and unequal limits, the day's units are measured against each account's own limit (one ratio for the day, so the
+  // main/subagent parts add up); the week lines below keep the single limit. Equal limits or no list: exactly the single limit.
+  const dayLim = accts && accts.dayLimit ? accts.dayLimit : limit;
+  const pct = (u) => r2((u / dayLim) * 100);
+  const wpct = (u) => r2((u / limit) * 100);
   return {
     v: SCHEMA,
     day: dayKeyOf(startMs),
@@ -809,6 +827,7 @@ export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), tar
     computedAt: iso(computedAt),
     dataThrough: state.dataThroughMs ? iso(state.dataThroughMs) : null,
     limitUnits: limit,
+    ...(dayLim !== limit ? { dayLimitUnits: dayLim } : {}),
     targetPct: target,
     units: { main: r1(day.m), subagent: r1(day.s), total: r1(total) },
     pct: { main: pct(day.m), subagent: pct(day.s), total: pct(total) },
@@ -816,9 +835,9 @@ export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), tar
     week: {
       start: iso(wStart),
       units: r1(weekUnits),
-      pctSoFar: pct(weekUnits),
+      pctSoFar: wpct(weekUnits),
       elapsedPct: r1(elapsed * 100),
-      paceAtResetPct: r1(elapsed > 0 ? pct(weekUnits) / elapsed : 0),
+      paceAtResetPct: r1(elapsed > 0 ? wpct(weekUnits) / elapsed : 0),
       partial: wStart < state.scanFromMs,
     },
     ...(accts ? { weeks: accts.weeks, ...(accts.unattributed ? { unattributed: accts.unattributed } : {}) } : {}),
@@ -864,7 +883,9 @@ export function checkupOptions() {
   const target = Number(opt('daily_pace_target_pct', DEFAULT_PACE_PCT));
   const accounts = configuredAccounts();
   return {
-    limit: weeklyLimitUnits(), // the option weekly_limit_units (above 0) or 100 x units per 1% from plan-weights
+    // One account (no claude_accounts): its limit by weeklyLimitAt (the option weekly_limit_units, else its fitted figure, else 100 x the shipped
+    // units per 1%). With the list set, the day total is across accounts and stays the option or the shipped figure; each account's week has its own.
+    limit: accounts.length ? weeklyLimitUnits() : weeklyLimitAt({ accounts }).limit,
     target: target > 0 ? target : DEFAULT_PACE_PCT,
     ...(accounts.length ? { accounts, history: accountHistory() } : {}), // option claude_accounts; unset = the single week above
   };
@@ -1097,6 +1118,7 @@ export function formatLine(rec, historyPath) {
   const wk = Array.isArray(rec.weeks) && rec.weeks.length
     ? rec.weeks.map((w) => `${w.label} week so far ${fmtPct(w.pctSoFar)}, pace at reset ${fmtPct(w.paceAtResetPct)}`).join('; ')
       + (rec.unattributed ? `; ${r1(rec.unattributed.units)} units (${fmtPct(rec.unattributed.pct)}) in hours no switch history covers, in no account's week` : '')
+      + rec.weeks.filter((w) => w.limitNote).map((w) => `; ${w.label}: ${w.limitNote}`).join('')
     : `week so far ${fmtPct(rec.week.pctSoFar)}, pace at reset ${fmtPct(rec.week.paceAtResetPct)}`;
   return `[agent-companion] Daily checkup ${rec.day} (08:00Z to 08:00Z): ${fmtPct(rec.pct.total)} of the weekly limit `
     + `against the ${fmtPct(rec.targetPct)} target (${delta}); ${wk}${sw}${lim}. `
