@@ -66,7 +66,7 @@ function workAfterOr(s) {
     if (c === '(') { endCmd(); depth++; i++; continue; }
     if (c === ')') { endCmd(); if (--depth < 0) return work; i++; continue; }
     if (c === '|') { if (s[i + 1] === '|') { endCmd(); i += 2; continue; } return true; } // a pipe after the echo is more work
-    if (c === '&' && s[i + 1] === '&') { endCmd(); i += 2; continue; }
+    if (c === '&' && s[i + 1] === '&') { endCmd(); if (depth === 0 && braces === 0) return work; i += 2; continue; } // && at the list's own level ends the skipped part
     if (c === '&' && s[i + 1] !== '>') { endCmd(); return work; } // backgrounds the list: what follows runs regardless
     if (c === '>' || c === '<' || c === '&') {
       if (words.length && /^[0-9]+$/.test(words[words.length - 1]) && s[i - 1] !== ' ') words.pop(); // 2>... : the fd

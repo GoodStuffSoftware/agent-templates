@@ -19,8 +19,10 @@ const note = (call, tail = '') => {
 };
 
 const WORK = [
+  `${H} || node a && echo b`,
+  `${H} || { echo x && node run.js; }`,
+  `${H} || (echo x && node run.js)`,
   `${H} || node -e "console.log(1)"`,
-  `${H} || echo x && node run.js`,
   `${H} || (echo x; node run.js)`,
   `${H} || { echo x; node run.js; }`,
   `${H} || echo x | tee out.txt`,
@@ -29,13 +31,14 @@ const WORK = [
   `${H} || printf 'a' 2> err.log`,
   `${H} 2>/dev/null || node -e 'a || b'`,
   `${H} || echo $(node -v)`,
-  `${H} || true && make`,
   `${H} || exit 1`,
   `${H} || FOO=1 node run.js`,
   `${H} || echo "a" || node run.js`,
   `${H} || echo x${NL}`.replace(/\n$/, '') + ' || git status',
 ];
 const QUIET = [
+  `${H} || echo x && node run.js`,
+  `${H} || true && make`,
   `${H}`,
   `${H} || echo nopy`,
   `${H} || true`,
