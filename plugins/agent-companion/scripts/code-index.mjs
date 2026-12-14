@@ -315,7 +315,7 @@ async function cmdSearch({ flags, pos }) {
   }
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('index: none\nerror: code index not built (run: code-index.mjs build); use grep instead\nhas_more: no'); return 0; }
   // `--path` naming a folder or file of another checkout searches that checkout (as `--cwd` would), limited to the path; an explicit --cwd wins.
-  let pathArg = flags.path; let otherNote = ''; let scopeArg = flags.scope;
+  let pathArg = flags.path; let otherNote = ''; let scopeArg = flags.scope; let rewritten = false;
   if (!trKind && !flags.cwd && flags.path) {
     const tgt = resolvePathTarget(flags.path, cwd);
     if (tgt.kind === 'error') {
@@ -324,6 +324,7 @@ async function cmdSearch({ flags, pos }) {
       return 0;
     }
     if (tgt.kind === 'other') { cwd = tgt.root; pathArg = tgt.path; otherNote = otherCheckoutNote(tgt.root); scopeArg = 'here'; } // that checkout only, whatever --scope says
+    else if (tgt.path !== undefined) { pathArg = tgt.path; rewritten = true; } // this checkout, spelled as a shell would (`.`, `..`, `~/x`, `/c/x`)
   }
   let fr = await freshen(cwd);
   const kick0 = fr.kick;
@@ -333,7 +334,7 @@ async function cmdSearch({ flags, pos }) {
   try {
     const budget = Number(flags.budget) > 0 ? Number(flags.budget) : Number(opt('code_index_budget_tokens', 1500)) || 1500;
     const trFiltered = trKind && !!(flags.session || flags.since || flags.cwd);
-    const result = search(db, pos.join(' '), { kind: flags.kind, scope: scopeArg || (trFiltered ? 'all' : undefined), cwd, session: trKind ? flags.session : undefined, since: trKind ? flags.since : undefined, cwdPrefix: trKind ? flags.cwd : undefined, lang: flags.lang, path: pathArg, fallbackPath: otherNote ? flags.path : undefined, limit: flags.limit, cursor: flags.cursor, currentHead: (v) => readHead(v.path) });
+    const result = search(db, pos.join(' '), { kind: flags.kind, scope: scopeArg || (trFiltered ? 'all' : undefined), cwd, session: trKind ? flags.session : undefined, since: trKind ? flags.since : undefined, cwdPrefix: trKind ? flags.cwd : undefined, lang: flags.lang, path: pathArg, fallbackPath: otherNote || rewritten ? flags.path : undefined, limit: flags.limit, cursor: flags.cursor, currentHead: (v) => readHead(v.path) });
     if (fr.partial && result.header) result.header = result.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
     if (otherNote && result.header) result.header += otherNote;
     const text = flags.json ? JSON.stringify(result) : formatSearch(result, { budgetTokens: budget }).text;
@@ -357,6 +358,7 @@ async function cmdOutline({ flags, pos }) {
       return 0;
     }
     if (tgt.kind === 'other') { cwd = tgt.root; file = tgt.path; otherNote = otherCheckoutNote(tgt.root, 'file'); }
+    else if (tgt.path !== undefined) file = tgt.path;
   }
   let fr = await freshen(cwd);
   const kick0 = fr.kick;

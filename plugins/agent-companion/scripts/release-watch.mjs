@@ -16,7 +16,7 @@
 import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { claudeDir, stateRootPath, opt, hookTimingFiles } from '../hooks/lib/context.mjs';
+import { claudeDir, stateRootPath, opt, hookTimingFiles, pluginVersion } from '../hooks/lib/context.mjs';
 import * as S from '../hooks/lib/release-watch-state.mjs';
 import { isDesignedDeny, isStructuredRefusal, hookFailureKind, normalizeSignature } from '../hooks/lib/designed-denies.mjs';
 import { unitsPerPercent } from '../hooks/lib/plan-allowance.mjs';
@@ -61,7 +61,18 @@ const jsonl = (file) => {
 };
 // Logs that show a lead working on its own thread (0.36.20): [file, text a row of the wanted kind contains]. Both reach back months; read by line so the large one is not parsed whole.
 const ACTIVITY_LOGS = [['git-brief', '"event":"inject-session"'], ['bash-exit', '"caller_is_subagent":false']];
-const leadRows = (file, needle) => {
+// leadReads.n counts the file reads, so a test can see that one analysis reads each log once. `cache` (a Map, one per analyze() call) shares the parsed rows of a log
+// between the chain and each release of the same analysis; the rows are only read, never changed.
+export const leadReads = { n: 0 };
+const leadRows = (file, needle, cache) => {
+  const key = file + '\0' + needle;
+  if (cache && cache.has(key)) return cache.get(key);
+  const out = leadRowsRead(file, needle);
+  if (cache) cache.set(key, out);
+  return out;
+};
+const leadRowsRead = (file, needle) => {
+  leadReads.n++;
   let lines; try { lines = readFileSync(file, 'utf8').split('\n'); } catch { return { first: 0, rows: [] }; }
   let first = 0; const rows = [];
   for (const l of lines) {
@@ -356,6 +367,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   const inHold = (t) => holdIv.some(([a, b]) => t >= a && t <= b);
   // Rows the install's live check writes (session_id "live-check") are synthetic: they never count in any telemetry metric.
   const rows = {};
+  const leadCache = new Map();
   const rd = (f) => (rows[f] ??= jsonl(join(telDir, f + '.jsonl')).filter((r) => !SYNTHETIC_SESSIONS.has(r && r.session_id)));
   const ts = (r) => (typeof r.at === 'number' ? r.at : Date.parse(r.at || r.ts || 0));
   // The release a since-side row belongs to: a spawn row says so itself (guard_version) when that is a chain version, else the newest release installed by then.
@@ -655,7 +667,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       }
       const spawnDenialHours = { since: act.since.size, base: act.base.size };
       for (const [name, needle] of ACTIVITY_LOGS) {
-        const lr = leadRows(join(telDir, name + '.jsonl'), needle);
+        const lr = leadRows(join(telDir, name + '.jsonl'), needle, leadCache);
         if (!(lr.first > 0 && lr.first <= B0 + HOUR)) { dl.skipped.push(name); continue; }
         dl.sources.push(name);
         for (const r of lr.rows) { const w = win(r, vf); if (w) act[w].add(cellOf(r)); }
@@ -1031,6 +1043,23 @@ const newestOf = (rs) => rs.releases.reduce((a, b) => (b.T > a.T ? b : a));
 // The window a check measures starts at the last CONCLUSIVE check of any release of the chain (an inconclusive window rolls forward into the next one).
 const chainWinFrom = (rs) => Math.max(0, ...rs.releases.map((r) => r.lastConclusiveAt || 0)) || rs.baseAnchor;
 const iso = (t) => new Date(t).toISOString();
+// The one time rule for a due check: it waits until release_watch_min_window_minutes (default 60) have passed since the later of the last conclusive check and the newest install.
+// chainChecks skips on it and status reports it. null when the chain is not being watched.
+export function checkWait(rs, at) {
+  if (!rs || rs.status !== 'watching' || !Array.isArray(rs.releases) || !rs.releases.length) return null;
+  const minutes = nOpt('release_watch_min_window_minutes', 60);
+  const until = Math.max(chainWinFrom(rs), newestOf(rs).T) + minutes * 60e3;
+  return { waiting: at < until, until, minutes };
+}
+// The release's first undone check, when it is due and held back by checkWait: { check, dueSince, until, minutes }, else null.
+export function waitingCheck(rs, r, at) {
+  if (!r || r.status !== 'watching') return null;
+  const i = r.due.findIndex((d, k) => !r.done.includes(k));
+  if (i < 0 || r.due[i] > at) return null;
+  const w = checkWait(rs, at);
+  return w && w.waiting ? { check: i + 1, dueSince: iso(r.due[i]), until: iso(w.until), minutes: w.minutes } : null;
+}
+export const waitText = (w) => `check ${w.check} due since ${hhmm(Date.parse(w.dueSince))}, waiting until ${hhmm(Date.parse(w.until))} (less than ${w.minutes} minutes since the last check or the newest install)`;
 const D7 = 7 * 24 * HOUR;
 const hoursOf = (r, i) => Math.round((r.due[i] - r.T) / HOUR);
 const mrow = (x) => ({ name: x.name, value: x.value, limit: x.limit, base: x.base, n: x.n, events: x.events, status: x.status, unit: x.unit, hold: x.hold, ...(x.p != null ? { p: x.p } : {}), ...(x.notSignificant ? { notSignificant: true } : {}), ...(x.newUntil ? { newUntil: x.newUntil } : {}), ...(x.note ? { note: x.note } : {}), ...(x.status === 'flag' && x.detail ? { detail: x.detail } : {}) });
@@ -1127,10 +1156,10 @@ function sinceInstallFlags({ newest, at, analyzeFn, winFrom }) {
   try { return evaluate(analyzeFn({ T: newest.T, nowMs: at, baseFrom: newest.T - D7, baseTo: newest.T, winFrom: newest.T })).flags.map((x) => x.name); } catch { return null; }
 }
 
-function chainChecks({ rs, P, at, analyzeFn, res }) {
-  if (rs.status !== 'watching') return;
+function chainChecks({ rs, P, at, analyzeFn, res, info }) {
+  if (rs.status !== 'watching') { if (info) info.why = 'not watching'; return; }
   const due = rs.releases.filter((r) => r.status === 'watching').map((r) => ({ r, idx: dueIndexes(r, at) })).filter((x) => x.idx.length);
-  if (!due.length) return;
+  if (!due.length) { if (info) info.why = 'no check due'; return; }
   const lead = due.reduce((a, b) => (b.r.T > a.r.T ? b : a)).r;
   const last = Math.max(...due.find((d) => d.r === lead).idx);
   const newest = newestOf(rs);
@@ -1138,7 +1167,8 @@ function chainChecks({ rs, P, at, analyzeFn, res }) {
   // 0.31.76 cadence: one check per slot. The window a check measures starts at the later of the last conclusive check and the newest install
   // (the baseline now ends there); a check that would measure less than release_watch_min_window_minutes (default 60) waits for a later tick,
   // and then covers every due slot of every release in the chain at once, so releases installed minutes apart share one check.
-  if (at - Math.max(winFrom, newest.T) < nOpt('release_watch_min_window_minutes', 60) * 60e3) return;
+  const wait = checkWait(rs, at);
+  if (wait && wait.waiting) { if (info) info.waitUntil = wait.until; return; }
   const split = rs.releases.length >= 2;
   let metrics = null; let evald = { verdict: 'inconclusive', metrics: [], flags: [] };
   const verOf = {}; const flaggedBy = {}; let byVersion = null;
@@ -1335,7 +1365,48 @@ export function migrateFlag({ at = S.now(), projectsDir, run = analyze } = {}) {
   } catch { return null; }
 }
 
-export function tick({ at = S.now(), installed, holdMinutes, run: analyzeFn = analyze, standingRun = analyze } = {}) {
+// ---------- tick record ----------
+// One small file (S.paths().tick): written when a tick starts, completed when it ends. A tick that never ended (killed, or still running after 30 minutes) is kept in the next record
+// and logged once in the checks file. Nothing here throws, and a record that cannot be written never stops the tick.
+export const TICK_STALE_MS = 30 * 60e3;
+const pidAlive = (pid) => { if (!(pid > 0)) return false; try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); } };
+function beginTick(at) {
+  const rec = { startedAt: iso(at), pid: process.pid, version: pluginVersion() };
+  try {
+    const P = S.paths();
+    const prev = S.readJson(P.tick);
+    if (prev && prev.startedAt && !prev.endedAt) {
+      const started = Date.parse(prev.startedAt);
+      if (!(prev.pid === process.pid) && (!pidAlive(prev.pid) || at - started > TICK_STALE_MS)) {
+        rec.unfinished = { startedAt: prev.startedAt, pid: prev.pid ?? null, version: prev.version ?? null, neverFinished: true };
+        S.appendRow({ at: iso(at), event: 'tick-unfinished', startedAt: prev.startedAt, pid: prev.pid ?? null, version: prev.version ?? null });
+      }
+    }
+    if (!rec.unfinished && prev && prev.unfinished) rec.unfinished = prev.unfinished; // the fact stays in the record until a newer one replaces it
+    S.writeJson(P.tick, rec);
+  } catch { /* a record never breaks the tick */ }
+  return rec;
+}
+function endTick(rec, at, t0, info) {
+  try {
+    const ms = Math.max(0, Date.now() - t0);
+    const done = info.checks && info.checks.length;
+    const did = info.error ? `error: ${info.error}` : done ? 'checked' : info.waitUntil ? `waiting until ${iso(info.waitUntil)}` : (info.why || 'no check due');
+    S.writeJson(S.paths().tick, { ...rec, endedAt: iso(at + ms), ms, analyses: info.analyses, checks: done ? info.checks : [], did });
+  } catch { /* a record never breaks the tick */ }
+}
+export function tick(opts = {}) {
+  const at = opts.at ?? S.now();
+  const info = { analyses: 0, checks: [], why: null, waitUntil: null, error: null };
+  const count = (f) => (...a) => { info.analyses++; return f(...a); };
+  const t0 = Date.now();
+  const rec = beginTick(at);
+  const res = tickBody({ ...opts, at, run: count(opts.run ?? analyze), standingRun: count(opts.standingRun ?? analyze) }, info);
+  info.checks = res.ran ? res.checks : [];
+  endTick(rec, at, t0, info);
+  return res;
+}
+function tickBody({ at, installed, holdMinutes, run: analyzeFn, standingRun }, info) {
   const res = { ran: false, checks: [], flagged: [], held: false, installed: false, verdict: null };
   try {
     const P = S.paths();
@@ -1352,7 +1423,7 @@ export function tick({ at = S.now(), installed, holdMinutes, run: analyzeFn = an
     } catch { /* reporting only */ }
     if (!installed) installed = S.readJson(join(claudeDir(), 'plugins', 'installed_plugins.json'));
     const inst = newestInstall(installed);
-    if (!inst) return res;
+    if (!inst) { info.why = 'not watching'; return res; }
     res.installed = true;
     const raw = S.readJson(P.run);
     let rs = migrateRun(raw);
@@ -1363,10 +1434,10 @@ export function tick({ at = S.now(), installed, holdMinutes, run: analyzeFn = an
       else rs = { v: 2, baseAnchor: inst.T, status: 'watching', extendedTo: null, everFlagged: false, standing: (rs && rs.standing) || { lastAt: null }, releases: [rel] };
       S.writeJson(P.run, rs);
     } else if (!raw || raw.v !== 2) S.writeJson(P.run, rs);
-    chainChecks({ rs, P, at, analyzeFn, res });
+    chainChecks({ rs, P, at, analyzeFn, res, info });
     const hm = holdMinutes ?? opt('release_watch_hold_minutes', 30);
     res.held = !!S.maybeHold({ holdMinutes: hm, at });
-  } catch { /* never throws */ }
+  } catch (e) { info.error = String((e && e.message) || e).slice(0, 200); /* never throws */ }
   return res;
 }
 
@@ -1384,6 +1455,14 @@ export const spawnGapText = (g) => `no spawn row for ${g.since.missing} of ${g.s
 const checkRows = (anchor) => S.readRows().filter((r) => r.event === 'check' && (anchor == null || Date.parse(r.chain || r.T) === anchor));
 const verdictWord = (r) => String(r.verdict || (r.flags && r.flags.length ? 'flag' : 'clean')).toUpperCase();
 
+const waitingList = (rs, at) => (rs ? rs.releases.map((r) => ({ version: r.version ?? null, ...waitingCheck(rs, r, at) })).filter((x) => x.check) : []);
+// One line from the tick record: the last tick, how long it took, what it did; and the unfinished one, if there is one.
+export function tickLine(t) {
+  if (!t || !t.startedAt) return null;
+  const dur = t.endedAt ? `${t.ms >= 10000 ? Math.round(t.ms / 1000) + ' s' : t.ms + ' ms'}, ${t.analyses} analys${t.analyses === 1 ? 'is' : 'es'}, ${t.did}` : 'not finished yet';
+  const un = t.unfinished ? `; an earlier tick started ${t.unfinished.startedAt.slice(0, 16)}Z never finished` : '';
+  return `last tick ${t.startedAt.slice(0, 16)}Z: ${dur}${un}`;
+}
 export function status(at = S.now(), { all = false, json = false, installed = null } = {}) {
   const rs = migrateRun(S.readJson(S.paths().run));
   // Read-only: an install the 10-minute job has not armed yet (tick is the only thing that arms).
@@ -1392,7 +1471,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
   if (inst && !(rs && rs.releases.some((r) => r.T === inst.T))) pending = { version: inst.version, T: iso(inst.T), armBy: iso(Math.floor(Math.max(at, inst.T) / 600e3) * 600e3 + 600e3) }; const flag = S.readFlag(); const hold = S.readHold();
   const rows = rs ? checkRows(rs.baseAnchor) : [];
   const standing = S.readJson(S.paths().standing);
-  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, dismissal: flag && flag.dismissal ? flag.dismissal : null, episodes: S.episodes(), episodesWithoutVerdict: S.episodes().filter((e) => !e.verdict).length, hold: hold && !hold.clearedAt && S.isOwnHold(hold) ? hold : null, ignoredHold: hold && !hold.clearedAt && !S.isOwnHold(hold) ? hold : null, standing: standing || null, pending }, null, 1);
+  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, dismissal: flag && flag.dismissal ? flag.dismissal : null, episodes: S.episodes(), episodesWithoutVerdict: S.episodes().filter((e) => !e.verdict).length, hold: hold && !hold.clearedAt && S.isOwnHold(hold) ? hold : null, ignoredHold: hold && !hold.clearedAt && !S.isOwnHold(hold) ? hold : null, standing: standing || null, pending, waiting: waitingList(rs, at), lastTick: S.readJson(S.paths().tick) }, null, 1);
   const lines = [];
   if (pending) lines.push(`release ${pending.version || '?'} installed ${pending.T}: not armed yet; the 10-minute job arms it by ${hhmm(Date.parse(pending.armBy))}`);
   if (!rs) lines.push('no watch armed (no tick has seen an install yet)');
@@ -1407,7 +1486,8 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
             : 'closed, insufficient data (the activity floors were not reached in time)')
           : r.status === 'waiting-chain' ? 'checks done, waiting for the newer release of its chain to finish'
             : nextI < 0 ? 'watching (all checks done, no clean verdict yet)' : `watching (check ${nextI + 1} of ${r.due.length} next at ${iso(r.due[nextI]).slice(0, 16)}Z)`;
-      lines.push(`release ${r.version || '?'} installed ${iso(r.T)}: ${state}`);
+      const w = waitingCheck(rs, r, at);
+      lines.push(`release ${r.version || '?'} installed ${iso(r.T)}: ${state}${w ? ', ' + waitText(w) : ''}`);
     }
     for (const r of rows) {
       const s = r.sample || {}; const u = r.usage;
@@ -1443,6 +1523,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
   }
   lines.push(hold && !hold.clearedAt ? (S.isOwnHold(hold) ? `HOLD since ${hold.since}: ${hold.reason}` : `ignored hold file not written by the release-watch check${hold.reason ? ': ' + hold.reason : ''}`) : 'hold: none');
   if (hold && !hold.clearedAt && S.isOwnHold(hold) && flag && flag.clearedBy === 'v2-migration') lines.push('the hold stays for the operator: its flag was closed as superseded by v2 evidence rules, and a hold is never lifted by the migration (run: release-watch.mjs clear)');
+  const tl = tickLine(S.readJson(S.paths().tick)); if (tl) lines.push(tl);
   if (standing && standing.verdict) lines.push(`standing: ${standing.at || ''} ${standing.verdict} ${(standing.findings || []).map((x) => (typeof x === 'string' ? x : x.detail || x.name)).join('; ')}`.trim());
   return lines.join('\n');
 }
@@ -1469,7 +1550,7 @@ export function statusData(at = S.now(), { version = null, detailPath = null } =
       version: r.version ?? null,
       installedAt: iso(r.T),
       state: stateWord(r),
-      check: { n: nextI < 0 ? null : nextI + 1, of: r.due.length, nextAt: nextI < 0 ? null : iso(r.due[nextI]) },
+      check: { n: nextI < 0 ? null : nextI + 1, of: r.due.length, nextAt: nextI < 0 ? null : iso(r.due[nextI]), ...(() => { const w = waitingCheck(rs, r, at); return w ? { waiting: { dueSince: w.dueSince, until: w.until, minutes: w.minutes } } : {}; })() },
       hold: mine && holding,
       flags: mine ? own.map((x) => ({ id: `${r.version ?? '?'}:${x.name}`, kind: x.name, detail: flagDetail(x), since: x.raisedAt ?? flag.openedAt, acknowledged: !!flag.ackedAt })) : [],
     };
@@ -1490,7 +1571,7 @@ export function flagsOnlyText(data) {
 export function summaryText(data) {
   const lines = data.versions.map((v) => {
     const c = v.check;
-    const chk = c.n ? `check ${c.n} of ${c.of} next ${c.nextAt.slice(0, 16)}Z` : `${c.of} checks done`;
+    const chk = c.n ? `check ${c.n} of ${c.of} next ${c.nextAt.slice(0, 16)}Z${c.waiting ? ', ' + waitText({ check: c.n, ...c.waiting }) : ''}` : `${c.of} checks done`;
     return `release ${v.version ?? '?'} installed ${v.installedAt.slice(0, 16)}Z: ${v.state}, ${chk}, ${v.flags.length ? `${v.flags.length} open flag${v.flags.length === 1 ? '' : 's'}` : 'no open flags'}${v.hold ? ', HOLD' : ''}`;
   });
   if (!lines.length) lines.push('no watch armed for this selection');
@@ -1522,7 +1603,7 @@ export function main(A = process.argv.slice(2)) {
       const detail = writeStatusDetail(at);
       const data = statusData(at, { version: argOf(A, '--version') || null, detailPath: detail });
       if (A.includes('--json')) console.log(JSON.stringify(data, null, 1));
-      else console.log((A.includes('--flags-only') ? flagsOnlyText(data) : summaryText(data)) + (detail ? '\ndetail: ' + detail : ''));
+      else console.log((A.includes('--flags-only') ? flagsOnlyText(data) : summaryText(data) + (tickLine(S.readJson(S.paths().tick)) ? '\n' + tickLine(S.readJson(S.paths().tick)) : '')) + (detail ? '\ndetail: ' + detail : ''));
       return 0;
     }
     if (cmd === 'held') {

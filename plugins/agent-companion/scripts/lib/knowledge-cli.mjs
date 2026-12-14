@@ -190,7 +190,7 @@ const upsert = {
     if (flags['deny-first'] === true) incoming.deny_first = true;
     if (incoming.source?.by === 'agent') { // an agent's report is a lesson, never a record: it goes to the lesson log and knowledge.json is not touched
       const src = incoming.source;
-      appendLessons([{ at: new Date().toISOString(), session: String(src.session ?? ''), agent_id: String(src.agent_id ?? ''), agent_type: String(src.agent_type ?? ''), role: String(src.role ?? ''), project: String(src.project ?? ''), text: incoming.text }]);
+      appendLessons([{ at: new Date().toISOString(), session: String(src.session ?? ''), agent_id: String(src.agent_id ?? ''), agent_type: String(src.agent_type ?? ''), ...(src.role ? { role: String(src.role) } : {}), project: String(src.project ?? ''), text: incoming.text }]);
       out('logged as a lesson (knowledge-lessons.jsonl); knowledge.json is unchanged. Only the operator turns a lesson into a record.');
       return 0;
     }

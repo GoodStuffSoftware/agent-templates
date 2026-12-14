@@ -728,7 +728,9 @@ export function removeRuleEntry(id) {
 // (old file, a session that never fired) reads as 0. No sessionId at all
 // (CLI usage with no live session) resolves to NOT satisfied — a drift rule
 // must never claim to be active when there is no session to have drifted.
-export function gateSatisfied(gate, sessionId, assumeChild = false, text = '', cwd = '', assumeRunner = false) {
+// `budget` ({ until, clock }, optional) is the shared time budget of a session-start matching: the child_session gate
+// stops its folder search at `until` and sets `budget.spent` ({ ms, files }) when that cut it short.
+export function gateSatisfied(gate, sessionId, assumeChild = false, text = '', cwd = '', assumeRunner = false, budget = undefined) {
   if (!gate) return true;
 
   if (gate === 'brevity') {
@@ -750,7 +752,7 @@ export function gateSatisfied(gate, sessionId, assumeChild = false, text = '', c
       if (modeFrom(opt('coordinator_message_gate', DEFAULT_MODE)) === 'off') return false;
       if (assumeChild) return true; // the budget check asks for the worst case: a lead that is a child session
       if (!sessionId) return false;
-      return !!parentOf(sessionId);
+      return !!parentOf(sessionId, budget ? { budget } : {});
     } catch {
       return false;
     }
@@ -974,9 +976,32 @@ export function markEventTurnTold(rules, sessionId, delivered) {
   }
 }
 
-export function matchRules({ scope, text, sessionId, subagent = false, assumeChild = false, cwd = '', assumeRunner = false } = {}) {
+// Gates that read files outside the plugin's own state (the desktop app's session records, the repo's git config). At a
+// session start they share one time budget, so a slow one silences only the rules behind it, never the rest.
+const SLOW_GATES = new Set(['child_session', 'cloud-test-runners']);
+export const SLOW_GATE_BUDGET_MS = 3000; // well under the handler's own 10 s limit
+
+// `slow` (optional array) collects one { gate, ms, files } per slow gate whose budget ran out (the caller logs it).
+// `gate` and `clock` are for tests.
+export function matchRules({ scope, text, sessionId, subagent = false, assumeChild = false, cwd = '', assumeRunner = false, slow, gate = gateSatisfied, clock = Date.now } = {}) {
   if (scope === 'event-turn' && (subagent || !isEventTurn(text))) return [];
   const { rules } = readRules();
+  const t0 = clock();
+  const until = t0 + SLOW_GATE_BUDGET_MS;
+  const noteSlow = (g, ms, files) => { if (slow && !slow.some((s) => s.gate === g)) slow.push({ gate: g, ms: Math.round(ms), files }); };
+  const gateOpen = (r) => {
+    const args = [r.gate, sessionId, assumeChild, r.gate === 'cloud-test-runners' ? subject : '', cwd, assumeRunner];
+    try {
+      if (scope !== 'session-start' || !SLOW_GATES.has(r.gate)) return gate(...args);
+      if (clock() >= until) { noteSlow(r.gate, clock() - t0, 0); return false; }
+      const budget = { until, clock };
+      const ok = gate(...args, budget);
+      if (budget.spent) noteSlow(r.gate, budget.spent.ms, budget.spent.files);
+      return ok;
+    } catch {
+      return false; // a gate that throws silences its own rules only
+    }
+  };
   const replaced = legacySuppressed(); // standing rules an active knowledge record names in `legacy` (active mode only)
   const subject = scope === 'user-prompt' ? userOwnText(text) : String(text ?? '');
   return rules.map(effectiveRule).filter((r) => {
@@ -988,7 +1013,7 @@ export function matchRules({ scope, text, sessionId, subagent = false, assumeChi
     // subagent's session start. Unmarked rules, the operator's own included,
     // reach everyone.
     if (subagent && r.audience === 'lead') return false;
-    if (!gateSatisfied(r.gate, sessionId, assumeChild, r.gate === 'cloud-test-runners' ? subject : '', cwd, assumeRunner)) return false;
+    if (!gateOpen(r)) return false;
     if (scope === 'always' || scope === 'session-start' || scope === 'event-turn') return true;
     if (typeof r.when !== 'string' || !r.when) return false;
     return regexTest(r.when, subject, `rule ${r.id} ${r.whenFrom === 'after' ? 'after.when' : 'when'}`);

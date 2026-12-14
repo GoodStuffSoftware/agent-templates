@@ -8,6 +8,7 @@ import { configDir, appendLog, opt } from './context.mjs';
 import { knowledgeMode, deliversAny } from './knowledge-hook-mode.mjs';
 import { appendLessons } from './knowledge-lesson-log.mjs';
 import { projectName } from './project-name.mjs';
+import { briefRole } from './brief-role.mjs';
 
 export const REMEMBER_MAX = 200;
 export const FRUSTRATION_MAX = 350;
@@ -194,16 +195,17 @@ export function extractLessons(text) {
 }
 
 // SubagentStop: a worker's LESSON: lines go to the lesson log (knowledge-lessons.jsonl), one row each. A lesson is never a record:
-// this writes nothing to knowledge.json. Returns the rows written.
-export function harvestLessons(p, { now = new Date() } = {}) {
+// this writes nothing to knowledge.json. `role` is in the row only when the worker's brief names one. Returns the rows written.
+export async function harvestLessons(p, { now = new Date() } = {}) {
   try {
     const lessons = extractLessons(p?.last_assistant_message);
     if (!lessons.length) return [];
     const at = now.toISOString();
     const cwd = typeof p?.cwd === 'string' ? p.cwd : '';
+    const role = await briefRole(p);
     const rows = lessons.map((text) => ({
       at, session: String(p.session_id ?? ''), agent_id: String(p.agent_id ?? ''), agent_type: String(p.agent_type ?? ''),
-      role: lessonRole(p), project: projectName(cwd), text,
+      ...(role ? { role } : {}), project: projectName(cwd), text,
     }));
     appendLessons(rows);
     return rows;
@@ -211,10 +213,4 @@ export function harvestLessons(p, { now = new Date() } = {}) {
     captureError('lesson', e, p);
     return [];
   }
-}
-
-// The role the worker was briefed with: the ROLE: line of its brief when the payload carries one, else empty.
-function lessonRole(p) {
-  const m = /^[ \t]*ROLE:[ \t]*([A-Za-z-]+)/m.exec(String(p?.prompt ?? p?.brief ?? ''));
-  return m ? m[1].toLowerCase() : '';
 }

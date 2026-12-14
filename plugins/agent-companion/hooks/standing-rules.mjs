@@ -66,7 +66,10 @@ try {
     const isSub = sessionIsSubagent(p);
     // The notice goes to the main session only, never to a worker.
     const notice = isSub ? '' : await invalidNotice();
-    const matched = matchRules({ scope: 'session-start', sessionId, subagent: isSub, cwd: p.cwd });
+    const slow = [];
+    const matched = matchRules({ scope: 'session-start', sessionId, subagent: isSub, cwd: p.cwd, slow });
+    // A gate that ran out of its time budget silenced only the rules behind it; one row says which gate, how long, how many files.
+    for (const s of slow) appendLog('standing-rules.jsonl', { at: new Date().toISOString(), session_id: String(sessionId ?? ''), event: 'session-start-gate-slow', gate: s.gate, ms: s.ms, files: s.files });
     const r = renderSessionStart(matched);
     if (!r.text && !notice) passthrough();
     if (!r.text) emit('SessionStart', notice, notice.length + 10);

@@ -9,7 +9,8 @@
 //                             Any other hold file is ignored everywhere; the tick (or the operator's clear) copies it to a dated .ignored file and removes it.
 //   release-hold-sessions.json  sessions shown the hold notice or refused by it: { holdSince, sessions[], clearedAt, noticed{} }
 //   release-owner.json          the session that last ran `claude plugin install|update agent-companion`: { session, at, transcriptPath }
-//   release-watch-checks.jsonl  one row per check and per clear
+//   release-watch-checks.jsonl  one row per check and per clear (and one row for a tick that never finished)
+//   release-watch-tick.json     the last tick: start, pid, version, end, milliseconds, analyses, what it did; one small file, rewritten each tick
 // AGENT_COMPANION_FAKE_NOW moves the clock for tests. Nothing here throws.
 
 import { readFileSync, writeFileSync, appendFileSync, existsSync, unlinkSync, renameSync, mkdirSync, openSync, fstatSync, readSync, closeSync, readdirSync, statSync } from 'node:fs';
@@ -53,6 +54,7 @@ export const paths = () => {
     owner: join(d, 'release-owner.json'),
     scopeNotice: join(d, 'release-hold-scope-notice.json'),
     notices: join(d, 'release-watch-notices.json'),
+    tick: join(d, 'release-watch-tick.json'),
   };
 };
 
