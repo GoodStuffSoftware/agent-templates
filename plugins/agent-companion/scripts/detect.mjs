@@ -11,6 +11,7 @@
 // Emits JSON to stdout: { changed: bool, signals: [...], baseline: {...} }
 
 import { execSyncHidden } from './lib/proc.mjs';
+import { readLines } from './lib/read-lines.mjs';
 import { readFileSync, existsSync, writeFileSync, appendFileSync, readdirSync, statSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { userInfo } from 'node:os';
@@ -748,16 +749,16 @@ try {
 // A fresh install with no rules file, and the cloud (no local config), render the shipped rules, which fit.
 // Rules the fire log shows as dropped over the last 7 days, in any place (session start, prompts, event turns, spawn
 // briefs): which rule, how often, where, and whether it is the operator's own or built in. The log is large (tens of
-// thousands of rows), so a line is parsed only when it carries `"dropped":true`; over 64 MB it is skipped; a missing
+// thousands of rows), so a line is parsed only when it carries `"dropped":true`; the file is read line by line whatever its size; a missing
 // log gives nothing. Rows from before 0.36.21 have no `operator` flag: the rule is looked up in the current rules.
 function droppedRuleFires(nowT) {
   const file = join(telemetryDir, 'standing-rules-fires.jsonl');
   try {
-    if (!existsSync(file) || statSync(file).size > 64 * 1024 * 1024) return [];
+    if (!existsSync(file)) return [];
     const since = nowT - 7 * 86400000;
     let own = null;
     const by = new Map();
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
+    for (const line of readLines(file)) {
       if (!line.includes('"dropped":true')) continue;
       let r;
       try { r = JSON.parse(line); } catch { continue; }

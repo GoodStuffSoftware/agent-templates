@@ -34,3 +34,33 @@ test('loadEventSources reads spawns.jsonl over 32 MiB in full', () => {
     assert.deepEqual(s.configRows(), []); // no file: none
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// decision-register.readSpawnRows read only the last 32 MB; daily-checkup.spawnRowIndex returned nothing over 64 MB.
+test('readSpawnRows (decision register) keeps the first row of a file over 32 MiB', async () => {
+  const { readSpawnRows } = await import('../scripts/lib/decision-register.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'ult-'));
+  try {
+    const file = join(dir, 'spawns.jsonl');
+    writeFileSync(file, `${rows(150)}{"torn":`); // about 38 MB
+    const r = readSpawnRows(file, { foldVerdicts: false });
+    assert.equal(r.length, 150);
+    assert.equal(r[0].i, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('spawnRowIndex (daily checkup) reads a spawns.jsonl over 64 MB', async () => {
+  const { spawnRowIndex } = await import('../scripts/lib/daily-checkup.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'ult-'));
+  const prev = process.env.AGENT_COMPANION_STATE_DIR;
+  try {
+    const mk = (i) => JSON.stringify({ tool_use_id: `toolu_${i}`, fit: 'ok', declared_type: 'research', pad });
+    mkdirSync(join(dir, "telemetry")); writeFileSync(join(dir, "telemetry", "spawns.jsonl"), Array.from({ length: 280 }, (_, i) => mk(i)).join('\n') + '\n'); // about 72 MB
+    process.env.AGENT_COMPANION_STATE_DIR = dir;
+    const idx = spawnRowIndex();
+    assert.equal(idx.fit.toolu_0, 'ok');
+    assert.equal(idx.type.toolu_279, 'research');
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_COMPANION_STATE_DIR; else process.env.AGENT_COMPANION_STATE_DIR = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
