@@ -25,7 +25,7 @@ import { briefAllowancePct } from './brief-directives.mjs';
 import { readBrief } from './step-budget.mjs';
 import { usageOf, safe } from './runaway.mjs';
 import { claimOnce } from './subagent-context.mjs';
-import { currentAccount } from './account.mjs';
+import { currentAccount, configuredAccounts, accountLimitAt } from './account.mjs';
 import { dropIfExpired, freshExists, readFreshText, sweepDir } from './state-ttl.mjs';
 import { latestSample } from './plan-meter.mjs';
 
@@ -87,24 +87,86 @@ export function unitsPerPercentFor({ account = null, plan = null } = {}) {
   return { value: unitsPerPercent(), basis: 'default', key: null, status: d?.status, date: d?.date, interval: d?.interval, source: d?.source };
 }
 
-// The rate for the account in use now: its entry, else the entry of its plan (the plan named by its newest meter sample), else the default.
-// With no per-account or per-plan entry configured this does no I/O and is exactly unitsPerPercent(): a single-account user is unchanged.
-// A current account the plugin cannot tell uses the default, never another account's figure.
+// A typed weekly limit that differs from the account's measured (fitted) figure by more than this share is reported (0.36.21).
+export const LIMIT_DISAGREE_SHARE = 0.10;
+
+const anyKey = (m) => plain(m) && Object.keys(m).length > 0;
+
+// THE answer to "what is this account's weekly limit at time t" (0.36.21). Every reader that turns units into a percent of a week for
+// one account (the budget line, the daily checkup's account weeks, the usage report, the `BUDGET: N%` allowances) calls this and keeps
+// no order of its own. Order:
+//   1. a limit the user typed for the account: claude_accounts[].limitChanges in force at t, else its weeklyLimitUnits  (source 'typed', via 'account')
+//   2. the option weekly_limit_units, when above 0                                                                       (source 'typed', via 'option')
+//   3. the account's fitted figure (unitsPerPercentByAccount)                                                           (source 'account')
+//   4. its plan's figure (unitsPerPercentByPlan)                                                                         (source 'plan')
+//   5. the shipped default                                                                                              (source 'default')
+// `account`: an id, null (no account: only the option and the default/plan figures apply), or left out (the account in use now; read only
+// when a claude_accounts list or a per-account/per-plan figure exists, so a single-account user does no extra I/O). `t`: ms, default now.
+// Returns { limit, unitsPerPercent, value (= unitsPerPercent), source, basis (= source), via, key, status, date, interval, fitSource (the fit source text),
+//           fitted: the fitted units per 1% (also when a typed limit wins), fittedBasis, fittedLimit, differs }.
+// `differs` is true when a typed limit is more than LIMIT_DISAGREE_SHARE from a figure MEASURED for this account (never against the default or a plan).
+export function weeklyLimitAt({ account, plan, t = Date.now(), accounts } = {}) {
+  const w = planWeights();
+  const list = accounts !== undefined ? accounts : configuredAccounts();
+  const needFit = anyKey(w.unitsPerPercentByAccount) || anyKey(w.unitsPerPercentByPlan);
+  let acct = account;
+  let known = account !== undefined;
+  const who = () => { if (!known) { acct = currentAccount(); known = true; } return acct; };
+  let typed = 0;
+  let via = null;
+  if (list.length) {
+    const id = typeof who() === 'string' ? who().toLowerCase() : null;
+    const a = id ? list.find((x) => x.id === id) : null;
+    const v = a ? accountLimitAt(a, t, 0) : 0;
+    if (v > 0) { typed = v; via = 'account'; }
+  }
+  if (!typed) {
+    const o = opt('weekly_limit_units', 0);
+    if (o > 0) { typed = o; via = 'option'; }
+  }
+  const acctForFit = needFit ? who() : null;
+  const planForFit = plan !== undefined ? plan : (anyKey(w.unitsPerPercentByPlan) ? latestSample(acctForFit)?.plan ?? null : null);
+  const fit = unitsPerPercentFor({ account: acctForFit, plan: planForFit });
+  const { value: fv, basis: fb, ...rest } = fit;
+  const base = { key: rest.key, status: rest.status, date: rest.date, interval: rest.interval, fitSource: rest.source };
+  if (!typed) {
+    const limit = Math.round(100 * fv * 1e6) / 1e6;
+    return { limit, unitsPerPercent: fv, value: fv, source: fb, basis: fb, via: null, ...base, fitted: fv, fittedBasis: fb, fittedLimit: limit, differs: false };
+  }
+  const per = typed / 100;
+  const differs = fb === 'account' && fv > 0 && Math.abs(per - fv) / fv > LIMIT_DISAGREE_SHARE;
+  return {
+    limit: typed, unitsPerPercent: per, value: per, source: 'typed', basis: 'typed', via, key: via === 'account' ? who() : null, status: 'typed', date: undefined, interval: undefined, fitSource: undefined,
+    fitted: fv, fittedBasis: fb, fittedLimit: Math.round(100 * fv * 1e6) / 1e6, differs,
+  };
+}
+
+// The same answer for the account in use now, at now. Kept under its old name: callers read `.value` (units per 1%) and `.basis`.
+// With no typed limit this is the fitted figure as before: the account's entry, else its plan's (the plan named by its newest meter
+// sample), else the default. A current account the plugin cannot tell uses the default, never another account's figure.
 export function currentRate() {
   try {
-    const w = planWeights();
-    const any = (m) => plain(m) && Object.keys(m).length > 0;
-    if (!any(w.unitsPerPercentByAccount) && !any(w.unitsPerPercentByPlan)) return unitsPerPercentFor();
-    const account = currentAccount();
-    return unitsPerPercentFor({ account, plan: any(w.unitsPerPercentByPlan) ? latestSample(account)?.plan ?? null : null });
+    return weeklyLimitAt();
   } catch {
     return unitsPerPercentFor();
   }
 }
 
+// Three plain words for a typed limit that disagrees with the measured figure; '' when it does not (or there is none to compare with).
+// short: the clause the budget line carries on every notice. Otherwise one sentence for the checkup and the usage report.
+export function limitDisagreement(r, { short = false } = {}) {
+  if (!r || !r.differs) return '';
+  const fmtN = (n) => Math.round(n).toLocaleString('en-US');
+  return short
+    ? `fitted ${fmtN(r.fittedLimit)}`
+    : `typed limit ${fmtN(r.limit)} differs from the measured ${fmtN(r.fittedLimit)} (1% = ${r.unitsPerPercent} vs ${r.fitted} units)`;
+}
+
 // One line saying which rate was used and where it came from: "28.6 units = 1% (shipped default, measured 2026-11-03)",
-// "14.3 units = 1% (account <first 8 characters of its id>, measured 2026-11-20)", "14.3 units = 1% (plan Max, configured)".
+// "14.3 units = 1% (account <first 8 characters of its id>, measured 2026-11-20)", "14.3 units = 1% (plan Max, configured)",
+// "20 units = 1% (typed limit)".
 export function rateLabel(r = currentRate()) {
+  if (r.basis === 'typed') return `${r.value} units = 1% (typed limit)`;
   const what = r.basis === 'account' ? `account ${String(r.key).slice(0, 8)}` : r.basis === 'plan' ? `plan ${r.key}` : 'shipped default';
   const how = [r.status, r.date].filter(Boolean).join(' ');
   return `${r.value} units = 1% (${what}${how ? `, ${how}` : ''})`;

@@ -195,6 +195,7 @@ export function efficiencyLines(eff) {
     L.push('| account | units | % of its week | rate (units = 1%) |');
     L.push('|---|---|---|---|');
     for (const r of ac.rows) L.push(`| ${cell(r.account)} | ${fmt(r.units, 1)} | ${pctText(r.pctOfWeek, 2)} | ${num(r.unitsPerPercent) ? `${fmt(r.unitsPerPercent, 1)} (${cell(r.rateBasis || 'unknown')})` : r.account === 'unattributed' ? 'n/a (switch time unknown)' : 'n/a (account not known)'} |`);
+    for (const r of ac.rows) if (r.limitNote) L.push('', `Account ${cell(r.account)}: ${r.limitNote}.`);
   }
   L.push('');
 
@@ -245,7 +246,7 @@ export function renderReport(res) {
   L.push('');
   L.push(`Weekly limit ${fmt(t.limitUnits, 0)} units. ${t.sessions} sessions, ${t.spawns} worker spawns. Share of the day's units priced at estimated (E) weights: ${fmt(t.shareEstimated, 1)}%.`);
   if (Array.isArray(res.weeks) && res.weeks.length) {
-    for (const a of res.weeks) L.push(`Week to date, account ${a.label}: ${fmt(a.pctSoFar, 1)}% of ${fmt(a.limitUnits, 0)} units at ${fmt(a.elapsedPct, 1)}% of its week elapsed; pace at reset ${fmt(a.paceAtResetPct, 1)}%${a.partial ? ' (week started before the scan; partial)' : ''}.`);
+    for (const a of res.weeks) L.push(`Week to date, account ${a.label}: ${fmt(a.pctSoFar, 1)}% of ${fmt(a.limitUnits, 0)} units at ${fmt(a.elapsedPct, 1)}% of its week elapsed; pace at reset ${fmt(a.paceAtResetPct, 1)}%${a.partial ? ' (week started before the scan; partial)' : ''}.${a.limitNote ? ` ${a.limitNote[0].toUpperCase()}${a.limitNote.slice(1)}.` : ''}`);
     if (res.unattributed) L.push(`Not in any account's week: ${fmt(res.unattributed.units, 1)} units (${fmt(res.unattributed.pct, 1)}% of the single-account limit) fall in hours no account switch history covers, or on an account the option does not list.`);
   } else if (res.week) L.push(`Week to date ${fmt(res.week.pctSoFar, 1)}% at ${fmt(res.week.elapsedPct, 1)}% of the week elapsed; pace at reset ${fmt(res.week.paceAtResetPct, 1)}%${res.week.partial ? ' (week started before the scan; partial)' : ''}.`);
   else L.push('Week to date: not available (no checkup history record for the day).');

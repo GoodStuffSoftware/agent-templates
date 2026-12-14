@@ -22,6 +22,7 @@ import { unitsFromTokens } from './facts.mjs';
 import { r4 } from './report.mjs';
 import { inferRole } from '../../../hooks/lib/brief-directives.mjs';
 import { accountAt, uncertainSpans } from '../../../hooks/lib/account.mjs';
+import { limitDisagreement } from '../../../hooks/lib/plan-allowance.mjs';
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const nonEmpty = (x) => (typeof x === 'string' && x.trim() !== '' ? x.trim() : null);
@@ -367,14 +368,17 @@ export function accountsOf({ rows, used, history, rateFor }) {
   }
   const noAcct = (k) => k === null || k === UNATTRIBUTED;
   const list = [...by.entries()].sort((a, b) => (noAcct(a[0]) !== noAcct(b[0]) ? (noAcct(a[0]) ? 1 : -1) : b[1] - a[1]));
+  // The account's limit at the end of its latest hour here (a typed limit change in force then counts).
+  const endT = Math.max(...(rows || []).map((r) => Date.parse(r.hour) + 3600000).filter(Number.isFinite), 0) || Date.now();
   return {
     single: false,
     rows: list.map(([acct, units]) => {
-      const rate = acct && acct !== UNATTRIBUTED ? rateFor(acct) : null;
+      const rate = acct && acct !== UNATTRIBUTED ? rateFor(acct, endT) : null;
       const per = rate && rate.value > 0 ? rate.value : null;
       return {
         account: acct === UNATTRIBUTED ? 'unattributed' : acct ? String(acct).slice(0, 8) : 'unknown', units: r4(units),
         unitsPerPercent: per, rateBasis: rate ? rate.basis : null, pctOfWeek: per ? r4(units / per) : null,
+        ...(rate && rate.differs ? { limitNote: limitDisagreement(rate) } : {}),
       };
     }),
   };

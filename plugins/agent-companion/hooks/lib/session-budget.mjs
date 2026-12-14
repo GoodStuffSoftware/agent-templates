@@ -46,8 +46,8 @@ import { join, dirname, basename, relative } from 'node:path';
 import { stateDir, appendLog, classifyModel } from './context.mjs';
 import { priceUsage } from '../../scripts/lib/pricing.mjs';
 import { usageOf, queueNotice, safe } from './runaway.mjs';
-import { requestUnits, modelWeight, weeklyLimitUnits, currentRate, rateLabel } from './plan-allowance.mjs';
-import { currentConfiguredAccount, accountLimitAt, configuredAccounts, accountHistory, accountAt } from './account.mjs';
+import { requestUnits, modelWeight, weeklyLimitAt, limitDisagreement, currentRate, rateLabel } from './plan-allowance.mjs';
+import { currentConfiguredAccount, configuredAccounts, accountHistory, accountAt } from './account.mjs';
 
 export const SESSION_BUDGET_DEFAULT_UNITS = 350;
 const CHUNK_BYTES = 4 * 1024 * 1024; // the deadline is checked between chunks, so one big file overruns it by one 4 MB read at most
@@ -61,10 +61,9 @@ const STATE_TTL_MS = 7 * 86400000;
 // themselves are the same for every account; only the size of the week differs. An account the plugin cannot tell uses the default.
 // With the option claude_accounts set and the signed-in account listed there, the week is THAT account's limit now (its limit
 // changes by date applied); otherwise exactly the single-account figure.
-export function weeklyPlanUnits(rate = currentRate(), now = Date.now()) {
-  const a = currentConfiguredAccount();
-  const base = weeklyLimitUnits(rate.value);
-  return a ? accountLimitAt(a, now, base) : base;
+// 0.36.21: the answer is plan-allowance.mjs weeklyLimitAt (typed limit, then the option, then the fitted figure); `rate` is kept for callers.
+export function weeklyPlanUnits(rate = undefined, now = Date.now()) {
+  return weeklyLimitAt({ t: now }).limit;
 }
 
 // Plan units for one usage record (lib/runaway.mjs usageOf shape).
@@ -280,6 +279,13 @@ export function scanSession({ sessionId, transcriptPath, deadline, state }) {
   return { total, files: paths.length, complete, estTurns, unpriced, ...(byAcct ? { byAcct } : {}) };
 }
 
+// What follows the week size in the budget line: the fitted rate when that is where the week came from, or, for a typed limit that
+// is more than 10% from the account's measured figure, "fitted N" (short: this line costs context on every notice). Else nothing.
+function basisOf(r) {
+  if (r.basis === 'typed') { const d = limitDisagreement(r, { short: true }); return d ? `, ${d}` : ''; }
+  return r.basis === 'default' ? '' : `, at ${rateLabel(r)}`;
+}
+
 // `byAcct` ({ <account id>: units, '': units no listed account owns }, scanSession's result with the option claude_accounts set): each
 // account's part is measured against that account's own limit at `now`. One listed account only: the usual sentence with that account's
 // week and label. Several, or a part no listed account owns: one clause per account. Null, or no listed account in it: the usual
@@ -289,10 +295,9 @@ export function budgetNoticeText(total, rate = currentRate(), byAcct = null, now
   const listed = byAcct ? configuredAccounts() : [];
   const parts = listed.filter((a) => byAcct[a.id] > 0);
   if (parts.length) {
-    const base = weeklyLimitUnits(rate.value);
     const clause = (a) => {
-      const lim = accountLimitAt(a, now, base);
-      return { lim, pct: Math.round((byAcct[a.id] / lim) * 100) };
+      const r = weeklyLimitAt({ account: a.id, t: now, accounts: listed });
+      return { lim: r.limit, r, pct: Math.round((byAcct[a.id] / r.limit) * 100) };
     };
     const unowned = byAcct[''] > 0.5 ? Math.round(byAcct['']) : 0;
     const tail = ' A hand-off to a fresh session does not save usage; let auto-compaction handle context. '
@@ -300,22 +305,21 @@ export function budgetNoticeText(total, rate = currentRate(), byAcct = null, now
       + 'Hand over only when a fresh session is required (a plugin version change) or the job ends.';
     if (parts.length === 1 && !unowned) {
       const a = parts[0];
-      const { lim, pct } = clause(a);
-      // The measured rate is named only when it is the figure the week came from: the signed-in account's, with no limit of its own.
-      const cur = currentConfiguredAccount();
-      const own = !!a.weeklyLimitUnits || a.limitChanges.some((c) => c.fromMs <= now);
-      const basis = (rate.basis === 'default' || own || !cur || cur.id !== a.id ? '' : `, at ${rateLabel(rate)}`) + `, account ${a.label}`;
-      return `[agent-companion] This session, including its subagents, has used about ${n} plan units (~${pct}% of a ~${lim.toLocaleString('en-US')}-unit week${basis}).${tail}`;
+      const { lim, r, pct } = clause(a);
+      // The measured rate is named only when it is the figure the week came from (not typed, not the default); a typed limit that
+      // disagrees with the measured one says so in two words.
+      return `[agent-companion] This session, including its subagents, has used about ${n} plan units (~${pct}% of a ~${lim.toLocaleString('en-US')}-unit week${basisOf(r)}, account ${a.label}).${tail}`;
     }
-    const each = parts.map((a) => { const { lim, pct } = clause(a); return `account ${a.label} ${Math.round(byAcct[a.id])} units, ~${pct}% of its ~${lim.toLocaleString('en-US')}-unit week`; });
+    const each = parts.map((a) => { const { lim, r, pct } = clause(a); return `account ${a.label} ${Math.round(byAcct[a.id])} units, ~${pct}% of its ~${lim.toLocaleString('en-US')}-unit week${basisOf(r)}`; });
     if (unowned) each.push(`${unowned} units not attributed to a listed account`);
     return `[agent-companion] This session, including its subagents, has used about ${n} plan units across accounts (${each.join('; ')}).${tail}`;
   }
-  const week = weeklyPlanUnits(rate);
+  const cur = weeklyLimitAt({ t: now });
+  const week = cur.limit;
   const pct = Math.round((total / week) * 100);
   // The rate is named only when it is not the shipped default (the default week is what the text always said).
   const acct = currentConfiguredAccount();
-  const basis = (rate.basis === 'default' ? '' : `, at ${rateLabel(rate)}`) + (acct ? `, account ${acct.label}` : '');
+  const basis = basisOf(cur) + (acct ? `, account ${acct.label}` : '');
   return `[agent-companion] This session, including its subagents, has used about ${n} plan units (~${pct}% of a ~${week.toLocaleString('en-US')}-unit week${basis}). `
     + 'A hand-off to a fresh session does not save usage; let auto-compaction handle context. '
     + 'What cuts spend is fewer and smaller spawns: pick the lowest rung that fits, brief tightly, cap fan-out, and do not re-spawn for work a live worker can continue. '

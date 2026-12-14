@@ -49,7 +49,7 @@ import { readTelemetry, telemetryRecords, versionFirstSeen, readRows, telemetryD
 import { makeRoutineSource } from './routines.mjs';
 import { sessionRecordRoot } from '../routine-model-drift.mjs';
 import { homeRoot, claudeDir } from '../../../hooks/lib/context.mjs';
-import { weeklyLimitUnits, unitsPerPercentFor } from '../../../hooks/lib/plan-allowance.mjs';
+import { weeklyLimitUnits, weeklyLimitAt } from '../../../hooks/lib/plan-allowance.mjs';
 import { accountHistory } from '../../../hooks/lib/account.mjs';
 import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
@@ -559,7 +559,7 @@ function computeDay(ctx, day, parts, prior, force) {
     ? { pctSoFar: hist.week.pctSoFar, elapsedPct: hist.week.elapsedPct, paceAtResetPct: hist.week.paceAtResetPct, partial: !!hist.week.partial } : null;
   // per-account weeks (option claude_accounts): present only when the checkup record has them
   const weeks = hist && Array.isArray(hist.weeks) && hist.weeks.length
-    ? hist.weeks.map((w) => ({ id: w.id, label: w.label, pctSoFar: w.pctSoFar, elapsedPct: w.elapsedPct, paceAtResetPct: w.paceAtResetPct, limitUnits: w.limitUnits, partial: !!w.partial })) : null;
+    ? hist.weeks.map((w) => ({ id: w.id, label: w.label, pctSoFar: w.pctSoFar, elapsedPct: w.elapsedPct, paceAtResetPct: w.paceAtResetPct, limitUnits: w.limitUnits, partial: !!w.partial, ...(w.limitNote ? { limitNote: w.limitNote } : {}) })) : null;
   const unattributed = weeks && hist.unattributed && Number.isFinite(hist.unattributed.units) ? { units: hist.unattributed.units, pct: hist.unattributed.pct } : null;
 
   // the day against the mean of the previous 7 settled days (totals only; scenarios do the rest)
@@ -714,7 +714,7 @@ function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null }) {
       git: e.git, repoCache, stop, reuse,
       transcriptsRoot: e.transcriptsRoot || opts.transcriptsRoot || defaultTranscriptsRoot(),
       accountHistory: e.accountHistory !== undefined ? e.accountHistory : history(),
-      rateFor: e.rateFor || ((acct) => unitsPerPercentFor({ account: acct })),
+      rateFor: e.rateFor || ((acct, t) => weeklyLimitAt({ account: acct, t })),
       handoffRows: e.handoffRows !== undefined ? e.handoffRows : handoffRows(),
       spawnRows: e.spawnRows || rows() || new Map(),
       settings: e.settings || (() => ({ window: configuredWindow().tokens })),

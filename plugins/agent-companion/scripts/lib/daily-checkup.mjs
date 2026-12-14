@@ -60,8 +60,8 @@ import {
   discoverTranscripts, transcriptsRoot, usageOf, contextTokensOf, isCompactBoundary, flattenContent,
 } from './transcripts.mjs';
 import { planPriceSpecFor, planBaselineModel } from './pricing.mjs';
-import { weeklyLimitUnits, modelWeight } from '../../hooks/lib/plan-allowance.mjs';
-import { configuredAccounts, accountHistory, accountAt, accountLimitAt, weekStartAt } from '../../hooks/lib/account.mjs';
+import { weeklyLimitUnits, weeklyLimitAt, limitDisagreement, modelWeight } from '../../hooks/lib/plan-allowance.mjs';
+import { configuredAccounts, accountHistory, accountAt, weekStartAt } from '../../hooks/lib/account.mjs';
 import {
   newFacts, addRequest, addPrompt, pruneFacts, operatorPromptText, toolKindsOf, buildFactsFile, SETTLE_MS,
 } from './usage/facts.mjs';
@@ -773,11 +773,14 @@ export function accountSplit(state, endMs, accounts, history, limit, dayFromMs =
   }
   const weeks = accounts.map((a, i) => {
     const wStart = starts[i];
-    const lim = accountLimitAt(a, endMs - 1, limit);
+    // The account's own limit at the end of the day (plan-allowance.mjs weeklyLimitAt: typed, then the option, then its fitted figure).
+    const wl = weeklyLimitAt({ account: a.id, t: endMs - 1, accounts });
+    const lim = wl.limit;
     const elapsed = (endMs - wStart) / WEEK_MS;
     const pctSoFar = r2((units[i] / lim) * 100);
     return {
       id: a.id, label: a.label, start: iso(wStart), units: r1(units[i]), limitUnits: lim, pctSoFar,
+      ...(wl.differs ? { fittedLimitUnits: wl.fittedLimit, limitNote: limitDisagreement(wl) } : {}),
       elapsedPct: r1(elapsed * 100), paceAtResetPct: r1(elapsed > 0 ? pctSoFar / elapsed : 0), partial: wStart < state.scanFromMs,
       ...(dayFromMs !== null ? { dayUnits: r1(dayUnits[i]) } : {}),
     };
@@ -864,7 +867,9 @@ export function checkupOptions() {
   const target = Number(opt('daily_pace_target_pct', DEFAULT_PACE_PCT));
   const accounts = configuredAccounts();
   return {
-    limit: weeklyLimitUnits(), // the option weekly_limit_units (above 0) or 100 x units per 1% from plan-weights
+    // One account (no claude_accounts): its limit by weeklyLimitAt (the option weekly_limit_units, else its fitted figure, else 100 x the shipped
+    // units per 1%). With the list set, the day total is across accounts and stays the option or the shipped figure; each account's week has its own.
+    limit: accounts.length ? weeklyLimitUnits() : weeklyLimitAt({ accounts }).limit,
     target: target > 0 ? target : DEFAULT_PACE_PCT,
     ...(accounts.length ? { accounts, history: accountHistory() } : {}), // option claude_accounts; unset = the single week above
   };
@@ -1097,6 +1102,7 @@ export function formatLine(rec, historyPath) {
   const wk = Array.isArray(rec.weeks) && rec.weeks.length
     ? rec.weeks.map((w) => `${w.label} week so far ${fmtPct(w.pctSoFar)}, pace at reset ${fmtPct(w.paceAtResetPct)}`).join('; ')
       + (rec.unattributed ? `; ${r1(rec.unattributed.units)} units (${fmtPct(rec.unattributed.pct)}) in hours no switch history covers, in no account's week` : '')
+      + rec.weeks.filter((w) => w.limitNote).map((w) => `; ${w.label}: ${w.limitNote}`).join('')
     : `week so far ${fmtPct(rec.week.pctSoFar)}, pace at reset ${fmtPct(rec.week.paceAtResetPct)}`;
   return `[agent-companion] Daily checkup ${rec.day} (08:00Z to 08:00Z): ${fmtPct(rec.pct.total)} of the weekly limit `
     + `against the ${fmtPct(rec.targetPct)} target (${delta}); ${wk}${sw}${lim}. `
