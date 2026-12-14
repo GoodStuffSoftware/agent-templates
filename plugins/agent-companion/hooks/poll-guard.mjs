@@ -165,7 +165,13 @@ try {
     if (toolName === 'Bash') {
       try {
         const mode = String(opt('python_stdin_guard', 'deny')).toLowerCase();
-        const py = pythonStdinGuard(p, { mode });
+        // An empty heredoc on `-` is corrected by bash-tail.mjs, not refused: the guard stands down for exactly the commands that
+        // bash-tail rewrites (the same predicate, lib/python-stdin.mjs). When the settings-rule check cannot load, nothing stands down.
+        let hit = () => true;
+        const cmdText = String(((p.tool_input || {}).command) ?? '');
+        if (mode === 'deny' && /<</.test(cmdText) && /py/i.test(cmdText)) { try { hit = (await import('./lib/worker-wait-rewrite.mjs')).permissionHit; } catch { /* keeps the refusal */ } }
+        const capNum = Number(opt('max_wrapped_command_chars', 26000));
+        const py = pythonStdinGuard(p, { mode, hit, cap: Number.isFinite(capNum) && capNum > 0 ? capNum : 0 });
         if (py && py.mode === 'deny') deny(py.message);
         if (py) pyNote = [pyNote, py.message].filter(Boolean).join('\n\n');
       } catch { /* fail open */ }
