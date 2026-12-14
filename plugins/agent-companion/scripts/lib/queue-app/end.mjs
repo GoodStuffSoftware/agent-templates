@@ -313,7 +313,8 @@ export function createEnder({ outsideView, kill = null, platform = process.platf
       const memMb = Math.round(ended.reduce((a, t) => a + t.memMb, 0));
       const names = (l) => [...new Set(l.map((x) => x.name))].slice(0, 5).join(', ');
       const parts = reread ? ['The fast way stopped partway, so the list was read again.'] : [];
-      if (!reread || ended.length) parts.push(`Ended ${plural(ended.length, 'process', 'processes')}.`);
+      if (ended.length) parts.push(`Ended ${plural(ended.length, 'process', 'processes')}.`);
+      else if (!reread) parts.push('Nothing was ended.');
       if (gone.length) parts.push(`${plural(gone.length, 'was', 'were')} gone already.`);
       if (leftAlone.length) parts.push(`${plural(leftAlone.length, 'was', 'were')} left alone: ${[...new Set(leftAlone.map((l) => l.name))].slice(0, 5).join(', ')}.`);
       if (failed.length) parts.push(`Could not end: ${names(failed)}.`);
