@@ -171,14 +171,14 @@ test('search row in a new worktree: main copy after the wait ran out, the wait i
     const q = slow.rows.find((r) => r.action === 'query');
     assert.equal(q.agent, 'wk-2');
     assert.equal(q.folder, hashId(normPath(wt)), 'the worktree, not the main checkout');
-    assert.equal(q.from, 'main-copy');
+    assert.equal(q.from, 'none', 'the answer was a text search of the folder, not the index');
     assert.equal(q.kick, 'pending');
     assert.ok(q.wait_ms >= 1100 && q.wait_ms < 6000, `waited about the limit (${q.wait_ms} ms)`);
     assert.equal(q.wait_why, 'limit');
     resetStamps();
     const off = await added(() => cliAsync(['search', 'keeper', '--kind', 'text'], wt, { CODE_INDEX_NEWVIEW_WAIT_MS: '0' }));
     const o = off.rows.find((r) => r.action === 'query');
-    assert.equal(o.from, 'main-copy');
+    assert.equal(o.from, 'none');
     assert.equal(o.wait_ms, 0);
     assert.equal(o.wait_why, undefined);
     resetStamps();
