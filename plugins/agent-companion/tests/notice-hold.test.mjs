@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import './isolate.mjs';
 import { judgeNotice, workerTranscriptPath, defaultReadTail } from '../hooks/lib/notice-hold.mjs';
 
 const NOTE = 'This agent stopped with background work of its own still running. It may resume on its own when that work completes or reports, and the same task-id notifies again if it does; the result below may be interim.';
