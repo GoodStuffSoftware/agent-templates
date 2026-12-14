@@ -30,10 +30,11 @@
 
 import { createHash } from 'node:crypto';
 import {
-  readFileSync, writeFileSync, mkdirSync, renameSync, readdirSync, unlinkSync, appendFileSync, statSync,
+  readFileSync, writeFileSync, mkdirSync, renameSync, readdirSync, unlinkSync, appendFileSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { readLinesCounted, unreadNote } from '../read-lines.mjs';
 import { loadConfig, normalizeRung } from './config.mjs';
 import { loadEventSources, diffConfigDigests, resolveWindow, CONFIG_JOURNAL_FILE } from './events.mjs';
 import {
@@ -54,9 +55,10 @@ import { accountHistory } from '../../../hooks/lib/account.mjs';
 import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
-import { computeEfficiency } from './efficiency.mjs';
+import { computeEfficiency, transcriptLocator, leadCompactionsOf } from './efficiency.mjs';
+import { markOf, withInputs, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
 import {
-  renderReport, summaryLines, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
+  renderReport, summaryLines, incompleteLine, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
 } from './report.mjs';
 
 export const RUNNER_VERSION = 4; // 4: efficiency sections (landings, lead compactions, Opus share, accounts, setting markers); 3: worker/routine metrics (batch 6b): richer spawn records, slash rung labels, telemetry and routine records; 2: day records, byModel, spawn start and re-spawn keys
@@ -68,6 +70,9 @@ export const DEFER_LOOKBACK_DAYS = 8; // older missing days are not listed one b
 export const BASELINE_DAYS = 28; // the farthest baseline a built-in comparison reads (same-weekday-4)
 export const WINDOW_DEP_DAYS = 60; // window spans are followed this far back when hashing a day's inputs
 export const MAX_REVISIONS_KEPT = 20;
+// Incomplete stored days a run recomputes beyond its ordinary days (any age, newest first). One recompute of a day took 12.9 s on the real data (mean of 10 single-day
+// runs, 20.5 s each against 7.6 s for a run with nothing to compute; peak 432 MB); 8 days add about 100 s, under the two minutes a run may grow by.
+export const MAX_INCOMPLETE_RETRIES = 8;
 export const DEFAULT_KEEP_DAYS = 180;
 export const STATUS_DAYS_KEPT = 60;
 
@@ -179,17 +184,16 @@ const normPath = (p) => {
   return process.platform === 'win32' ? s.toLowerCase() : s;
 };
 
-/** The plan meter's seven-day samples (state/plan-meter-samples.jsonl), oldest first: { tMs, pct, resetsAtMs }. A missing file: none. */
-export function readMeterSamples(root) {
+/**
+ * The plan meter's seven-day samples (state/plan-meter-samples.jsonl), oldest first: { tMs, pct, resetsAtMs }. A missing file: none.
+ * Read in full line by line, whatever its size. A file that cannot be read to its end adds { file, why } to `unread` (when given) and
+ * the samples read before the error stand.
+ */
+export function readMeterSamples(root, unread = null) {
   if (!root) return [];
   const file = usagePaths(root).meter;
-  let text;
-  try {
-    if (statSync(file).size > 32 * 1024 * 1024) return [];
-    text = readFileSync(file, 'utf8');
-  } catch { return []; }
   const out = [];
-  for (const line of text.split('\n')) {
+  for (const line of readLinesCounted(file, { unread })) {
     if (!line.includes('seven_day')) continue;
     try {
       const j = JSON.parse(line);
@@ -252,7 +256,7 @@ function detailOf(s, spec) {
  */
 export function makeHooks({
   store, environment = {}, routineFolders = [], root = null, boundary = DEFAULT_BOUNDARY_UTC_HOUR,
-  nowT = Date.now(), sessionsRoot = null, claudeDirPath = null,
+  nowT = Date.now(), sessionsRoot = null, claudeDirPath = null, unread = null,
 }) {
   const minPerHour = environment.classes && environment.classes.storm && Number.isFinite(environment.classes.storm.minSpawnsPerHour)
     ? environment.classes.storm.minSpawnsPerHour : 20;
@@ -300,12 +304,12 @@ export function makeHooks({
   const histMemo = new Map();
   const histOf = (day) => {
     if (!root) return null;
-    if (!histMemo.has(day)) histMemo.set(day, historyRecord(root, day));
+    if (!histMemo.has(day)) histMemo.set(day, historyRecord(root, day, unread));
     return histMemo.get(day);
   };
   let meterSamples = null;
   const samples = () => {
-    if (!meterSamples) meterSamples = readMeterSamples(root);
+    if (!meterSamples) meterSamples = readMeterSamples(root, unread);
     return meterSamples;
   };
   const dayRecords = (day, range) => {
@@ -352,7 +356,7 @@ export function makeHooks({
   let tel = null; let first = null;
   const telemetryOf = () => {
     if (!root) return null;
-    if (!tel) { tel = readTelemetry(root); first = versionFirstSeen(tel); }
+    if (!tel) { tel = readTelemetry(root, { unread }); first = versionFirstSeen(tel); }
     return tel;
   };
   const telemetryHook = (day) => {
@@ -439,13 +443,12 @@ function depDays(day, boundary, wstates) {
 
 // ----------------------------------------------------------------- inputs --
 
-function historyRecord(root, day) {
-  try {
-    for (const line of readFileSync(usagePaths(root).history, 'utf8').split('\n')) {
-      if (!line.includes(`"day":"${day}"`)) continue;
-      try { const j = JSON.parse(line); if (j && j.day === day) return j; } catch { /* torn line */ }
-    }
-  } catch { /* no history */ }
+// The day's record from the history log, read line by line. A missing log: none. A log that cannot be read adds { file, why } to `unread`.
+export function historyRecord(root, day, unread = null) {
+  for (const line of readLinesCounted(usagePaths(root).history, { unread })) {
+    if (!line.includes(`"day":"${day}"`)) continue;
+    try { const j = JSON.parse(line); if (j && j.day === day) return j; } catch { /* torn line */ }
+  }
   return null;
 }
 
@@ -520,10 +523,20 @@ function whyOf(entry) {
   return c ? c.why : '';
 }
 
-function computeDay(ctx, day, parts, prior, force) {
+/**
+ * The trailing-7 figure is the only combined figure that reads the lead compaction counts; when one of its days is marked incomplete the
+ * answer is { days, fields, trailing7 } (the days stay in the figure; this only says so), else null. Scenario comparisons never read those
+ * counts, so they carry no note. The evaluated day's own mark is not repeated here.
+ */
+function combinedOf(trailInc) {
+  if (!trailInc) return null;
+  return { days: [...trailInc.days].sort(), fields: [...trailInc.fields], trailing7: [...trailInc.days] };
+}
+
+function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {}) {
   const { cfg, store, loadDay, sources, boundary } = ctx;
   // With claude_accounts set the checkup records the one limit the day's units were divided by (dayLimitUnits); days without it use the single limit.
-  const hist = historyRecord(ctx.root, day);
+  const hist = historyRecord(ctx.root, day, ctx.unread);
   const limit = hist && hist.dayLimitUnits > 0 ? hist.dayLimitUnits : ctx.limit;
   const f = store.read(day).facts;
   const resolved = cfg.resolved;
@@ -566,16 +579,20 @@ function computeDay(ctx, day, parts, prior, force) {
   const unattributed = weeks && hist.unattributed && Number.isFinite(hist.unattributed.units) ? { units: hist.unattributed.units, pct: hist.unattributed.pct } : null;
 
   // the day against the mean of the previous 7 settled days (totals only; scenarios do the rest)
-  const prev = [];
+  const prev = []; const prevDays = [];
   for (let i = 1; i <= 7; i += 1) {
     const d = addDays(day, -i);
     const g = store.read(d);
     if (g.gap || store.partial(d)) continue;
-    prev.push(unitsOfFacts(g.facts));
+    prev.push(unitsOfFacts(g.facts)); prevDays.push(d);
   }
-  const vsTrailing7 = prev.length >= 4
+  const vsTrailing7Base = prev.length >= 4
     ? (() => { const mean = prev.reduce((a, b) => a + b, 0) / prev.length; return mean > 0 ? { pct: r4(((total - mean) / mean) * 100), days: prev.length } : { why: 'the baseline days have no usage' }; })()
     : { why: `${prev.length} usable of 7 baseline days; 4 needed` };
+  // a figure that spans days says so when one of them is marked incomplete (the day itself is shown by its own mark)
+  const markOfDay = ctx.incOf || (() => null);
+  const trailInc = incompleteAmong(prevDays, markOfDay);
+  const vsTrailing7 = trailInc ? { ...vsTrailing7Base, incompleteDays: trailInc.days } : vsTrailing7Base;
 
   // scenarios
   const scenarios = [];
@@ -608,6 +625,7 @@ function computeDay(ctx, day, parts, prior, force) {
     }
     scenarios.push({ ...base, ...r });
   }
+  const combined = combinedOf(trailInc);
   for (const e of scenarios) {
     if (e.skipped === 'gap' || e.status === 'gap' || e.status === 'no-data') gaps.push({ id: e.id, why: whyOf(e) || 'no value' });
   }
@@ -649,7 +667,6 @@ function computeDay(ctx, day, parts, prior, force) {
     revision = 1;
     revisions = [{ revision: 1, reason: 'first computation' }];
   }
-  void force;
   if (revisions.length > MAX_REVISIONS_KEPT) revisions = revisions.slice(-MAX_REVISIONS_KEPT);
 
   const res = {
@@ -670,17 +687,65 @@ function computeDay(ctx, day, parts, prior, force) {
     ...(weeks ? { weeks } : {}),
     ...(unattributed ? { unattributed } : {}),
     vsTrailing7,
+    ...(combined ? { combinedIncomplete: combined } : {}),
     scenarios,
     exclusions,
     windows,
     gaps,
     regressions,
   };
+  // --force recomputes every efficiency part (nothing is reused from the stored block); a retry of an incomplete day recomputes its compactions part only
   res.efficiency = computeEfficiency({
-    f, fromMs: dayStartMs(day, boundary), toMs: dayEndMs(day, boundary), seams: ctx.effSeams(day, prior, same ? prior.efficiency : null),
+    f, fromMs: dayStartMs(day, boundary), toMs: dayEndMs(day, boundary), seams: ctx.effSeams(day, prior, same && !force ? prior.efficiency : null, !!retryWhy),
   });
+  // A recompute that could read FEWER transcripts than the earlier computation (they are gone now), or that ran out of time, keeps the earlier compactions block:
+  // a day whose source data is gone keeps its value and its mark.
+  const fc = res.efficiency && res.efficiency.compactions;
+  const pc = prior && prior.efficiency && prior.efficiency.compactions;
+  let kept = false;
+  if (same && isObj(fc) && isObj(pc) && !pc.gap && !pc.deferred && !fc.gap && (fc.deferred === true || fc.unreadable > (pc.unreadable || 0))) {
+    res.efficiency.compactions = pc;
+    kept = fc.deferred !== true;
+  }
+  const mark = withInputs(markOf(res.efficiency && res.efficiency.compactions, { nowT: ctx.nowT, kept }), ctx.unread, { nowT: ctx.nowT });
+  if (mark) res.incomplete = mark;
+  const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: !same ? (retryWhy ? `${reasonOf(prior, parts)}; ${retryWhy}` : reasonOf(prior, parts)) : retryWhy ? `recomputed: ${retryWhy}` : force ? 'forced recompute' : 'recomputed' });
+  if (history.length) res.valueHistory = history;
   const lines = summaryLines(res);
   res.summary = { lines, regressionIds: regressionIdsOf(regressions), infoRegressionIds: regressionIdsOf(infoRegressionsOf(scenarios)) };
+  return res;
+}
+
+/**
+ * The retry of an incomplete day (a transcript that was unread may be readable now): the stored result with ONLY efficiency.compactions, the
+ * incomplete mark and valueHistory replaced; every other stored value (totals, scenarios, inputs, digest, revision, opus, landings, ...) stays
+ * byte for byte, whatever has happened to the day's other inputs since. Returns null when nothing can be retried (the day's facts are gone, or
+ * the time budget is used up) and the stored day then stays as it is.
+ */
+function retryDay(ctx, day, prior, retryWhy) {
+  const { store, boundary } = ctx;
+  const f = store.read(day).facts;
+  if (!f || !Array.isArray(f.rows)) return null;
+  const seams = ctx.effSeams(day, prior, null, true);
+  if (!seams.transcriptsRoot) return null;
+  let comp = leadCompactionsOf({ rows: f.rows, fromMs: dayStartMs(day, boundary), toMs: dayEndMs(day, boundary), transcriptsRoot: seams.transcriptsRoot, stop: seams.stop, locate: seams.locate || null });
+  if (comp.deferred === true) return null;
+  const pc = prior.efficiency && prior.efficiency.compactions;
+  let kept = false;
+  // fewer transcripts readable than when the day was computed (they are gone now): the earlier figures stay, with their mark
+  if (isObj(pc) && !pc.gap && !pc.deferred && comp.unreadable > (pc.unreadable || 0)) { comp = pc; kept = true; }
+  const res = { ...prior, efficiency: { ...(prior.efficiency || {}), compactions: comp } };
+  delete res.incomplete;
+  const mark = withInputs(markOf(comp, { nowT: ctx.nowT, kept }), [...(ctx.unread || []), ...((prior.incomplete && prior.incomplete.inputs) || [])], { nowT: ctx.nowT });
+  if (mark) res.incomplete = mark;
+  delete res.valueHistory;
+  const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: `recomputed: ${retryWhy}` });
+  if (history.length) res.valueHistory = history;
+  // only the data line follows the mark and the correction; the other stored summary lines stay as stored
+  if (isObj(prior.summary) && Array.isArray(prior.summary.lines)) {
+    const extra = incompleteLine(res);
+    res.summary = { ...prior.summary, lines: [...prior.summary.lines.filter((l) => !String(l).startsWith('data: ')), ...(extra ? [extra] : [])] };
+  }
   return res;
 }
 
@@ -700,7 +765,7 @@ export function efficiencyPending(res) {
 // The usage report's per-account rate: the one weekly-limit answer for that account at time t (hooks/lib/plan-allowance.mjs weeklyLimitAt).
 export const accountRateFor = (acct, t) => weeklyLimitAt({ account: acct, t });
 
-function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null }) {
+function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null, locate = null, unread = null }) {
   const e = opts.efficiency || {};
   const lazy = (fn) => { let v; let done = false; return () => { if (!done) { try { v = fn(); } catch { v = null; } done = true; } return v; }; };
   const rows = lazy(() => {
@@ -709,15 +774,16 @@ function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null }) {
     for (const r of (tel && tel.spawns) || []) if (typeof r.tool_use_id === 'string') m.set(r.tool_use_id, r);
     return m;
   });
-  const handoffRows = lazy(() => (root ? readRows(join(telemetryDirOf(root), 'handoff-limit.jsonl')) : null));
+  const handoffRows = lazy(() => (root ? readRows(join(telemetryDirOf(root), 'handoff-limit.jsonl'), unread) : null));
   const history = lazy(() => accountHistory());
   const repoCache = new Map();
-  return (day, prior, reuse = null) => {
+  return (day, prior, reuse = null, recheck = false) => {
     const prevDay = addDays(day, -1);
     const pv = readResult(root, prevDay);
     const markersOf = (res) => (res && res.efficiency && res.efficiency.markers && res.efficiency.markers.values ? res.efficiency.markers : null);
     return {
-      git: e.git, repoCache, stop, reuse,
+      git: e.git, repoCache, stop, reuse, recheck, locate,
+      prevIncomplete: !!incompleteOf(pv),
       transcriptsRoot: e.transcriptsRoot || opts.transcriptsRoot || defaultTranscriptsRoot(),
       accountHistory: e.accountHistory !== undefined ? e.accountHistory : history(),
       rateFor: e.rateFor || accountRateFor,
@@ -747,6 +813,7 @@ function buildLatest(res, reportPath) {
     regressions: res.regressions,
     surfaceKey: regressionSetKey(ids),
     report: String(reportPath).replace(/\\/g, '/'),
+    ...(incompleteOf(res) ? { incomplete: { files: incompleteOf(res).files, fields: incompleteOf(res).fields } } : {}),
   };
 }
 
@@ -817,7 +884,8 @@ function runAnalysisUnsafe(opts, t0, clock) {
   const keepDays = env.report && Number.isInteger(env.report.keepDays) ? env.report.keepDays : DEFAULT_KEEP_DAYS;
 
   // event sources, with the config digest journal (a change of a scenario's series is itself an event)
-  const sources = loadEventSources(root, { environment: env, git: opts.git });
+  const unread = []; // inputs (meter samples, history log, spawn and telemetry logs) that could not be read to their end; the same file is named once
+  const sources = loadEventSources(root, { environment: env, git: opts.git, unread });
   const priorRows = typeof sources.configRows === 'function' ? sources.configRows() : [];
   const newRows = diffConfigDigests(priorRows, [...cfg.resolved.scenarios.values()], cfg.resolved.exclusions, nowT);
   if (persist && newRows.length) {
@@ -830,7 +898,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
 
   const routineFolders = readRoutineFolders(root);
   const hooks = makeHooks({
-    store, environment: env, routineFolders, root, boundary, nowT, sessionsRoot: opts.sessionsRoot || null, claudeDirPath: opts.claudeDirPath || null,
+    unread, store, environment: env, routineFolders, root, boundary, nowT, sessionsRoot: opts.sessionsRoot || null, claudeDirPath: opts.claudeDirPath || null,
   });
   const base = makeFactsLoader({ root, hooks });
   // a partial day is never a baseline either
@@ -846,10 +914,15 @@ function runAnalysisUnsafe(opts, t0, clock) {
   for (const [n, w] of Object.entries(wstates)) wparts[n] = w.gap ? `gap` : h12(w);
   const attrs = h12(routineFolders);
 
+  const locate = transcriptLocator((opts.efficiency && opts.efficiency.transcriptsRoot) || opts.transcriptsRoot || defaultTranscriptsRoot());
+  // the stored incomplete mark of a day (null when complete or without a result); kept current as this run writes days
+  const incCache = new Map();
+  const incOf = (d) => { if (!incCache.has(d)) incCache.set(d, incompleteOf(readResult(root, d))); return incCache.get(d); };
   const ctx = {
-    root, cfg, store, loadDay, sources, boundary, limit, wstates, metrics: opts.metrics || defaultMetrics,
+    incCache, incOf, unread,
+    root, nowT, cfg, store, loadDay, sources, boundary, limit, wstates, metrics: opts.metrics || defaultMetrics,
     only: restricted ? new Set(opts.scenarios) : null,
-    effSeams: makeEfficiencySeams({ root, hooks, nowT, opts, stop: () => clock() - t0 >= maxMs }),
+    effSeams: makeEfficiencySeams({ root, hooks, nowT, opts, stop: () => clock() - t0 >= maxMs, locate, unread }),
   };
 
   // order: days with no result yet (oldest first), then recent days that may need a revision (oldest first)
@@ -861,18 +934,33 @@ function runAnalysisUnsafe(opts, t0, clock) {
     if (!r) fresh.push(d); else if (efficiencyPending(r)) pending.push(d); else stale.push(d);
   }
   // a day whose efficiency parts were not reached comes FIRST (it has the whole fresh budget), whatever its age
-  const order = explicit ? [...pending, ...fresh, ...stale] : [...pending, ...fresh, ...stale.filter((d) => d >= reviseFrom)];
+  // Incomplete stored days (a transcript was unread) of ANY age whose source files now look different (or which an old version stored without saying which
+  // files): recomputed once per reason, newest first, at most MAX_INCOMPLETE_RETRIES a run, outside the ordinary day limit. Not on an explicit selection.
+  const transcriptsRoot = (opts.efficiency && opts.efficiency.transcriptsRoot) || opts.transcriptsRoot || defaultTranscriptsRoot();
+  const retryMax = Number.isInteger(opts.maxIncompleteRetries) && opts.maxIncompleteRetries >= 0 ? opts.maxIncompleteRetries : MAX_INCOMPLETE_RETRIES;
+  const retryWhyOf = new Map();
+  if (!explicit && !restricted) {
+    for (const d of [...stale].sort().reverse()) {
+      if (retryWhyOf.size >= retryMax) break;
+      const why = retryReason(readResult(root, d), transcriptsRoot, undefined, locate);
+      if (why) retryWhyOf.set(d, why);
+    }
+  }
+  const windowStale = stale.filter((d) => d >= reviseFrom);
+  const order = explicit ? [...pending, ...fresh, ...stale]
+    : [...pending, ...fresh, ...windowStale, ...[...retryWhyOf.keys()].filter((d) => d < reviseFrom)];
+  let retried = 0;
   const limitDays = Number.isInteger(opts.maxDays) && opts.maxDays > 0 ? opts.maxDays : Infinity;
 
   const meterSamplesOf = (day) => {
     const a = dayStartMs(day, boundary);
-    const inDay = readMeterSamples(root).filter((x) => x.tMs >= a && x.tMs < a + DAY_MS);
+    const inDay = readMeterSamples(root, unread).filter((x) => x.tMs >= a && x.tMs < a + DAY_MS);
     return inDay.length ? inDay[inDay.length - 1] : null;
   };
   const inputsFor = (day) => {
     const facts = {};
     for (const d of depDays(day, boundary, wstates)) { const h = store.hash(d); if (h) facts[d] = h; }
-    const hist = historyRecord(root, day);
+    const hist = historyRecord(root, day, unread);
     const parts = {
       runner: RUNNER_VERSION, limitUnits: limit, config: cparts, windows: wparts, facts, attrs,
       history: hist ? h12({ ...(hist.dayLimitUnits > 0 ? { d: hist.dayLimitUnits } : {}), w: hist.week, p: hist.pct && hist.pct.total, l: hist.limit, ...(hist.weeks ? { a: hist.weeks } : {}), ...(hist.unattributed ? { u: hist.unattributed } : {}) }) : null,
@@ -900,26 +988,36 @@ function runAnalysisUnsafe(opts, t0, clock) {
     const { parts, digest } = inputsFor(day);
     // a day with an unfinished efficiency part is recomputed only while there is budget left (with none, it stays as it is: no endless loop)
     const unfinished = !!prior && efficiencyPending(prior) && !clockStop();
-    if (prior && prior.inputsDigest === digest && prior.runnerVersion === RUNNER_VERSION && !opts.force && !unfinished) {
+    const retryWhy = retryWhyOf.get(day) || '';
+    if (prior && prior.inputsDigest === digest && prior.runnerVersion === RUNNER_VERSION && !opts.force && !unfinished && !retryWhy) {
       skipped.push(day);
       if (restricted || opts.dryRun) results[day] = prior;
       if (persist) writeIfChanged(reportPathFor(root, day, opts.reportDir || null), renderReport(prior)); // restores a deleted report
       continue;
     }
-    if (computed.length >= limitDays) {
+    const retryOnly = !!retryWhy && day < reviseFrom; // outside the ordinary window: bounded by its own count, not the day limit
+    if (!retryOnly && computed.length >= limitDays) {
       remaining += 1;
       deferred.push({ day, kind: 'run-limit', reason: `the run computes at most ${limitDays} day(s); the next run resumes here` });
       continue;
     }
     if (computed.length > 0 && clock() - t0 >= maxMs) {
+      if (retryOnly) continue; // an older incomplete day just waits for the next run
       budgetHit = true;
       remaining += 1;
       deferred.push({ day, kind: 'time-budget', reason: `the run budget of ${opts.maxSeconds} s was used; the next run resumes here` });
       continue;
     }
-    const res = computeDay(ctx, day, parts, prior, !!opts.force);
+    // a retried day older than the window whose inputs also changed (digest) is an ordinary revision with that reason; the retry reason shows when only the files changed
+    // A retry for unread files replaces only the compactions, the mark and the value history of the stored day; a day that is also due an ordinary recompute
+    // (its inputs or the version changed inside the window, or --force) is recomputed whole, as before.
+    const graft = !!retryWhy && !retryWhy.startsWith('input ') && !!prior && !opts.force && (retryOnly || (prior.inputsDigest === digest && prior.runnerVersion === RUNNER_VERSION));
+    let res = graft ? retryDay(ctx, day, prior, retryWhy) : computeDay(ctx, day, parts, prior, { force: !!opts.force, retryWhy });
+    if (!res) { skipped.push(day); continue; }
     computed.push(day);
+    if (retryWhy) retried += 1;
     results[day] = res;
+    incCache.set(day, incompleteOf(res));
     if (persist) {
       writeIfChanged(resultPath(root, day), `${stableStringify(res)}\n`);
       writeIfChanged(reportPathFor(root, day, opts.reportDir || null), renderReport(res));
@@ -945,11 +1043,12 @@ function runAnalysisUnsafe(opts, t0, clock) {
   }
 
   return {
-    computed, skipped, deferred, remaining, partial: remaining > 0,
+    computed, skipped, deferred, remaining, partial: remaining > 0, retried,
     budgetHit, results, latest,
     configProblems: cfg.problems.length, persisted: persist,
     durationMs: Math.round(clock() - t0),
     lastClosed,
+    ...(unread.length ? { unreadNote: unreadNote([...new Map(unread.map((u) => [u.file, u])).values()]) } : {}),
   };
 }
 
@@ -987,7 +1086,8 @@ export function writeStatus(root, { out, run, nowT, errors = [] }) {
   for (const d of Object.keys(days).sort().slice(0, Math.max(0, Object.keys(days).length - STATUS_DAYS_KEPT))) delete days[d];
   for (const d of [...(out.computed || []), ...(out.skipped || [])]) {
     const r = readResult(root, d);
-    if (r) days[d] = { state: 'computed', revision: r.revision, inputsDigest: r.inputsDigest };
+    const inc = r && incompleteOf(r);
+    if (r) days[d] = { state: 'computed', revision: r.revision, inputsDigest: r.inputsDigest, ...(inc ? { incompleteFiles: inc.files } : {}) };
   }
   const status = {
     schema: STATUS_SCHEMA,
@@ -1007,6 +1107,7 @@ export function writeStatus(root, { out, run, nowT, errors = [] }) {
       budgetHit: !!out.budgetHit,
       configProblems: out.configProblems || 0,
       errors,
+      ...(out.retried > 0 ? { retried: out.retried } : {}),
       llm: { enabled: false, units: 0 },
     },
     deferred: (out.deferred || []).map((x) => ({ day: x.day, kind: x.kind, reason: x.reason })),

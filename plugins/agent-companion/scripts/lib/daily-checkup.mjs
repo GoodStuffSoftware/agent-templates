@@ -52,6 +52,7 @@ import {
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { join, dirname, relative } from 'node:path';
+import { readLines, readLinesCounted, unreadNote } from './read-lines.mjs';
 import { fileURLToPath } from 'node:url';
 import { stateFile, telemetryDir, stateRootPath, opt, rolloutTable, canonicalTaskType } from '../../hooks/lib/context.mjs';
 import { briefDeclarations, declarationValue, BRIEF_ROLES } from '../../hooks/lib/brief-directives.mjs';
@@ -617,7 +618,7 @@ function backfillFacts(st, root, nowT, mainSeen) {
 
 // --- The scan ------------------------------------------------------------------------
 
-export function scanTranscripts({ root = transcriptsRoot(), nowT = nowMs(), holdMs = HOLD_RECENT_MS, state = null, seen = null, ceiling = activeCeilingTokens() } = {}) {
+export function scanTranscripts({ root = transcriptsRoot(), nowT = nowMs(), holdMs = HOLD_RECENT_MS, state = null, seen = null, ceiling = activeCeilingTokens(), scanOne = scanFile } = {}) {
   const p = checkupPaths();
   const st = state || loadState(nowT);
   const sn = seen || (FRESH_STATES.has(st) ? new SeenStore(p.seen) : new SeenStore(p.seen).load());
@@ -636,13 +637,18 @@ export function scanTranscripts({ root = transcriptsRoot(), nowT = nowMs(), hold
   const found = discoverTranscripts(root, { sinceMs: Math.max(st.scanFromMs, nowT - KEEP_DAYS * DAY_MS), main: true, subagents: true, workflows: true, meta: false });
   let read = 0;
   let bytes = 0;
+  const unread = [];
   for (const f of found.files) {
     const rel = relative(root, f.path).split('\\').join('/');
     const fst = (st.files[rel] ||= { o: 0 });
     if (fst.o > f.size) fst.o = 0; // the file shrank: a different file under the same name
     if (fst.o === f.size) continue;
     const before = fst.o;
-    try { scanFile(f, fst, ctx); } catch { /* one unreadable file never stops the scan */ }
+    try { scanOne(f, fst, ctx); } catch (e) {
+      // One unreadable file never stops the scan; it counts once as not read, never as read.
+      unread.push({ file: f.path, why: (e && (e.code || e.message)) || 'read error' });
+      continue;
+    }
     read += 1;
     bytes += Math.max(0, f.size - before);
   }
@@ -663,7 +669,7 @@ export function scanTranscripts({ root = transcriptsRoot(), nowT = nowMs(), hold
       if (mt < keepFrom) delete st.files[rel];
     } catch { delete st.files[rel]; void v; }
   }
-  return { state: st, seen: sn, filesRead: read, bytesRead: bytes, filesSeen: found.files.length, truncated: !!found.truncated };
+  return { state: st, seen: sn, filesRead: read, bytesRead: bytes, filesSeen: found.files.length, truncated: !!found.truncated, unread, unreadNote: unreadNote(unread) };
 }
 
 // --- Rollout schedule and nudge log (read-only here) ---------------------------------
@@ -677,17 +683,22 @@ export function readRollout() {
 
 // Rows of context-ceiling.jsonl (UTC `at`) inside [fromMs, toMs). A missing or
 // unreadable log is 0.
-export function countCeilingNudges(fromMs, toMs) {
+// Read line by line, whatever the size. A log that exists but cannot be read is added to `unread` (when given) and the next place is tried.
+export function countCeilingNudges(fromMs, toMs, unread = null) {
   for (const dir of [telemetryDir(), stateRootPath(), stateFile('.')]) {
-    let text;
-    try { text = readFileSync(join(dir, CEILING_LOG), 'utf8'); } catch { continue; }
+    const file = join(dir, CEILING_LOG);
     let n = 0;
-    for (const line of text.split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const t = Date.parse(JSON.parse(line).at);
-        if (t >= fromMs && t < toMs) n += 1;
-      } catch { /* corrupt row: skipped */ }
+    try {
+      for (const line of readLines(file)) {
+        if (!line.trim()) continue;
+        try {
+          const t = Date.parse(JSON.parse(line).at);
+          if (t >= fromMs && t < toMs) n += 1;
+        } catch { /* corrupt row: skipped */ }
+      }
+    } catch (e) {
+      if (!(e && e.code === 'ENOENT') && Array.isArray(unread)) unread.push({ file, why: (e && (e.code || e.message)) || 'read error' });
+      continue;
     }
     return n;
   }
@@ -803,7 +814,7 @@ export function accountWeeks(state, endMs, accounts, history, limit) {
   return accountSplit(state, endMs, accounts, history, limit).weeks;
 }
 
-export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), target = DEFAULT_PACE_PCT, computedAt = nowMs(), accounts = null, history = null } = {}) {
+export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), target = DEFAULT_PACE_PCT, computedAt = nowMs(), accounts = null, history = null, unread = null } = {}) {
   const endMs = startMs + DAY_MS;
   const day = sumHours(state, startMs, endMs);
   const total = day.m + day.s;
@@ -856,7 +867,7 @@ export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), tar
       unitsOverCeiling: day.ceiling ? r1(day.c) : null,
       shareOverCeilingPct: day.ceiling && day.s > 0 ? r1((day.c / day.s) * 100) : null,
     },
-    ceilingNudges: countCeilingNudges(startMs, endMs),
+    ceilingNudges: countCeilingNudges(startMs, endMs, unread),
     limit: { hits: acc.limitHits || 0, firstAt: acc.firstLimitMs ? iso(acc.firstLimitMs) : null },
     changes: {
       active: rollout.filter((c) => c.activeFrom < endMs).map((c) => ({ id: c.id, activeFrom: iso(c.activeFrom) })),
@@ -868,11 +879,9 @@ export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), tar
 
 // --- History -------------------------------------------------------------------------
 
-export function readHistory(file = checkupPaths().history) {
-  let text;
-  try { text = readFileSync(file, 'utf8'); } catch { return []; }
+export function readHistory(file = checkupPaths().history, unread = null) {
   const out = [];
-  for (const line of text.split('\n')) {
+  for (const line of readLinesCounted(file, { unread })) {
     if (!line.trim()) continue;
     try { const j = JSON.parse(line); if (j && typeof j.day === 'string') out.push(j); } catch { /* corrupt line: skipped */ }
   }
@@ -897,22 +906,27 @@ export function factsDir() { return stateFile('usage-facts'); }
 export function fitIndex() { return spawnRowIndex().fit; }
 
 // The same read, with the declared task type each spawn row logged (declared_type_resolved, else declared_type): { fit, type } by tool_use_id.
-export function spawnRowIndex() {
-  const out = { fit: {}, type: {} };
-  try {
-    const file = join(telemetryDir(), 'spawns.jsonl');
-    if (statSync(file).size > 64 * 1024 * 1024) return out;
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      if (!line.includes('"tool_use_id"') || !(line.includes('"fit"') || line.includes('"declared_type'))) continue;
-      try {
-        const r = JSON.parse(line);
-        if (!r || typeof r.tool_use_id !== 'string') continue;
-        if (typeof r.fit === 'string') out.fit[r.tool_use_id] = r.fit;
-        const dt = [r.declared_type_resolved, r.declared_type].find((v) => typeof v === 'string' && /^[a-z][a-z0-9-]{0,39}$/.test(v));
-        if (dt) out.type[r.tool_use_id] = dt;
-      } catch { /* a torn line */ }
-    }
-  } catch { /* no log */ }
+// A missing log gives empty maps. A log that exists but cannot be read to its end adds { file, why } to `unread` (when given), and the maps
+// carry `incomplete: true` (the rows read before the error stand).
+export function spawnRowIndex(unread = null) {
+  const out = { fit: {}, type: {}, incomplete: false };
+  const file = join(telemetryDir(), 'spawns.jsonl');
+  if (!existsSync(file)) return out;
+  const mine = [];
+  for (const line of readLinesCounted(file, { unread: mine })) { // no size limit (0.36.21: it returned nothing over 64 MB)
+    if (!line.includes('"tool_use_id"') || !(line.includes('"fit"') || line.includes('"declared_type'))) continue;
+    try {
+      const r = JSON.parse(line);
+      if (!r || typeof r.tool_use_id !== 'string') continue;
+      if (typeof r.fit === 'string') out.fit[r.tool_use_id] = r.fit;
+      const dt = [r.declared_type_resolved, r.declared_type].find((v) => typeof v === 'string' && /^[a-z][a-z0-9-]{0,39}$/.test(v));
+      if (dt) out.type[r.tool_use_id] = dt;
+    } catch { /* a torn line */ }
+  }
+  if (mine.length) {
+    out.incomplete = true;
+    if (Array.isArray(unread)) unread.push(...mine);
+  }
   return out;
 }
 
@@ -934,10 +948,11 @@ export function writeOpenFile(state, nowT) {
 // The facts file of every closed day that is settled (close + SETTLE_MS), whole
 // (inside the facts window) and not yet written. A day file is never rewritten.
 // `deferredOut`, when given, receives the day keys held back for a still-open spawn (retried on a later run).
-export function writeFactsFiles(state, nowT, deferredOut = null) {
+export function writeFactsFiles(state, nowT, deferredOut = null, unread = null) {
   const facts = state.facts;
   if (!facts) return [];
   const out = [];
+  let idx = null; // the spawn log index, read once per call and only when a day has spawns
   let firstHour = 0;
   for (const r of Object.values(facts.rows)) if (!firstHour || r.hour < firstHour) firstHour = r.hour;
   const lastClosedStart = dayStartMs(nowT) - DAY_MS;
@@ -953,9 +968,12 @@ export function writeFactsFiles(state, nowT, deferredOut = null) {
     // still-open spawns (closed: idle 30 min, or 48 h after the start).
     const mine = Object.values(facts.spawns || {}).filter((a) => a.n > 0 && (a.start || a.t0) >= s && (a.start || a.t0) < s + DAY_MS);
     if (mine.some((a) => isOpen(a, nowT, completedOf(facts, a)))) { if (deferredOut) deferredOut.push(day); continue; }
-    const idx = mine.length ? spawnRowIndex() : { fit: {}, type: {} };
+    // The fit and type of each spawn come from spawns.jsonl. A day file is written once, so when that log could not be read the day waits
+    // (counted in `unread`, retried on a later run) instead of being stored without them.
+    if (mine.length && !idx) idx = spawnRowIndex(unread);
+    if (mine.length && idx.incomplete) { if (deferredOut) deferredOut.push(day); continue; }
     const spawns = mine
-      .map((a) => spawnRecord(a, { fit: (a.tu && idx.fit[a.tu]) || null, type: (a.tu && idx.type[a.tu]) || null }))
+      .map((a) => spawnRecord(a, { fit: (a.tu && idx && idx.fit[a.tu]) || null, type: (a.tu && idx && idx.type[a.tu]) || null }))
       .sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     atomicWrite(file, JSON.stringify(buildFactsFile(facts, {
       day, startMs: s, endMs: s + DAY_MS, weightsFor: weightInfoFor,
@@ -974,12 +992,16 @@ export function runCheckup({ root = transcriptsRoot(), nowT = nowMs(), holdMs = 
   const { limit, target, accounts, history } = checkupOptions();
   const scan = scanTranscripts({ root, nowT, holdMs });
   const { state, seen } = scan;
-  const have = new Set(readHistory(p.history).map((r) => r.day));
+  const unread = [...scan.unread];
+  const histUnread = [];
+  const have = new Set(readHistory(p.history, histUnread).map((r) => r.day));
+  unread.push(...histUnread);
   const lastClosedStart = dayStartMs(nowT) - DAY_MS;
   const written = [];
   for (let s = dayStartMs(state.scanFromMs); s <= lastClosedStart; s += DAY_MS) {
     if (s < state.scanFromMs || have.has(dayKeyOf(s))) continue;
-    const rec = buildDayRecord(state, s, { limit, target, computedAt: nowT, accounts, history });
+    if (histUnread.length) break; // the history could not be read whole: appending could repeat a day
+    const rec = buildDayRecord(state, s, { limit, target, computedAt: nowT, accounts, history, unread });
     mkdirSync(dirname(p.history), { recursive: true });
     appendFileSync(p.history, `${JSON.stringify(rec)}\n`);
     written.push(rec.day);
@@ -987,7 +1009,7 @@ export function runCheckup({ root = transcriptsRoot(), nowT = nowMs(), holdMs = 
   // Facts: one file per closed, settled day, written once. Fail-open; the history line above is the contract.
   let factsWritten = [];
   const factsDeferred = [];
-  try { factsWritten = writeFactsFiles(state, nowT, factsDeferred); } catch { /* facts are additive: never fail the checkup */ }
+  try { factsWritten = writeFactsFiles(state, nowT, factsDeferred, unread); } catch { /* facts are additive: never fail the checkup */ }
   try { writeOpenFile(state, nowT); } catch { /* the mirror is informational */ }
   // Write the cursor and the seen set together, after the history line: a crash
   // before this point re-reads the same bytes and the history guard stops a duplicate line.
@@ -1000,7 +1022,7 @@ export function runCheckup({ root = transcriptsRoot(), nowT = nowMs(), holdMs = 
   atomicWrite(p.status, JSON.stringify({
     lastRunMs: nowT, lastAttemptMs: nowT, lastDay, written,
   }));
-  return { written, factsWritten, filesRead: scan.filesRead, bytesRead: scan.bytesRead, filesSeen: scan.filesSeen, dataThrough: state.dataThroughMs ? iso(state.dataThroughMs) : null };
+  return { written, factsWritten, filesRead: scan.filesRead, bytesRead: scan.bytesRead, filesSeen: scan.filesSeen, unread, unreadNote: unreadNote(unread), dataThrough: state.dataThroughMs ? iso(state.dataThroughMs) : null };
 }
 
 // Rebuild the history record of the named closed days from the saved scan state and replace each one's line in place (a forced re-run:

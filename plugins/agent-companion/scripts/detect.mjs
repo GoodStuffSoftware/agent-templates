@@ -11,6 +11,7 @@
 // Emits JSON to stdout: { changed: bool, signals: [...], baseline: {...} }
 
 import { execSyncHidden } from './lib/proc.mjs';
+import { readLinesCounted, unreadNote } from './lib/read-lines.mjs';
 import { readFileSync, existsSync, writeFileSync, appendFileSync, readdirSync, statSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { userInfo } from 'node:os';
@@ -115,11 +116,11 @@ const syncResult = syncLegacy();
 // ONLY telemetryDir()/state, no more per-marketplace union: the import above
 // has already merged every legacy sibling directory into this one place.
 const telemetryDir = resolveTelemetryDir();
+const jsonlUnread = []; // telemetry logs that exist but could not be read: said once, after the last readJsonl call (denials.jsonl)
 function readJsonl(name) {
   const out = [];
   const f = join(telemetryDir, name);
-  if (!existsSync(f)) return out;
-  for (const l of readFileSync(f, 'utf8').split('\n')) {
+  for (const l of readLinesCounted(f, { unread: jsonlUnread })) {
     if (!l) continue;
     try { out.push(JSON.parse(l)); } catch { /* torn line */ }
   }
@@ -748,16 +749,16 @@ try {
 // A fresh install with no rules file, and the cloud (no local config), render the shipped rules, which fit.
 // Rules the fire log shows as dropped over the last 7 days, in any place (session start, prompts, event turns, spawn
 // briefs): which rule, how often, where, and whether it is the operator's own or built in. The log is large (tens of
-// thousands of rows), so a line is parsed only when it carries `"dropped":true`; over 64 MB it is skipped; a missing
+// thousands of rows), so a line is parsed only when it carries `"dropped":true`; the file is read line by line whatever its size; a missing
 // log gives nothing. Rows from before 0.36.21 have no `operator` flag: the rule is looked up in the current rules.
-function droppedRuleFires(nowT) {
+function droppedRuleFires(nowT, unread = null) {
   const file = join(telemetryDir, 'standing-rules-fires.jsonl');
   try {
-    if (!existsSync(file) || statSync(file).size > 64 * 1024 * 1024) return [];
+    if (!existsSync(file)) return [];
     const since = nowT - 7 * 86400000;
     let own = null;
     const by = new Map();
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
+    for (const line of readLinesCounted(file, { unread })) {
       if (!line.includes('"dropped":true')) continue;
       let r;
       try { r = JSON.parse(line); } catch { continue; }
@@ -782,8 +783,10 @@ function droppedRuleFires(nowT) {
 
 try {
   const over = sessionStartOverflow();
-  const fired = droppedRuleFires(nowDate().getTime());
+  const firesUnread = [];
+  const fired = droppedRuleFires(nowDate().getTime(), firesUnread);
   const parts = [];
+  if (firesUnread.length) parts.push(`the fire log could not be read, so dropped rules may be missing here (${unreadNote(firesUnread)})`);
   if (over.length) parts.push(`the session-start standing-rules block drops rules before they reach the model: ${over.map(overflowLine).join('; ')}`);
   if (fired.length) {
     const shown = fired.slice(0, 10).map((e) => `${e.id} x${e.n} in ${e.place} (${e.operator ? 'yours' : 'built in'})`).join('; ');
@@ -866,6 +869,8 @@ try {
 // A guard that stopped matching looks identical to one never tripped.
 // Zero denials across a week of real spawn activity is a signal, not good news.
 const denials = readJsonl('denials.jsonl');
+// The last readJsonl call: every unread log is named here, once.
+if (jsonlUnread.length) sig('telemetry_unread', `${unreadNote(jsonlUnread)}; figures that rest on these logs are missing or too low this run`, 'manual-check');
 const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
 const recentDenials = denials.filter((d) => Date.parse(d.at) > weekAgo);
 const weekSpawns = spawns.filter((s) => Date.parse(s.at) > weekAgo);
@@ -1441,21 +1446,31 @@ try {
 // --- 7. Enforcement silent (telemetry coverage vs. transcripts) --------
 // spawns.jsonl going quiet looks identical whether nothing was spawned or the
 // guard stopped recording. Transcripts are independent ground truth. Bounded
-// to 20s / 5,000 files / 2GB here specifically — this is the DAILY scout, and
-// a slow signal that blocks the quiet-day fast path defeats the point of it;
-// the full-depth version of this check has no such cap (see the
-// telemetry-coverage audit check).
+// to 60s here (no file or byte limit, newest files first) — this is the DAILY
+// scout, and a slow signal that blocks the quiet-day fast path defeats the point
+// of it. When the time limit hits, the days the unread files could still add to
+// are "unknown" (not a signal) and the signal text names what was left out.
 try {
   const coverage = await telemetryCoverage({
-    days: daysArg, maxMs: 20000, maxFiles: 5000, maxBytes: 2 * 1024 * 1024 * 1024,
+    days: daysArg, maxMs: 60000,
     partialRatio: opt('coverage_partial_ratio', 0.5),
   });
   const bad = coverage.days.filter((d) => d.status === 'silent' || d.status === 'partial');
+  // What the check could not see is said whenever there is any of it, not only next to a bad day: files that could not be
+  // read ("N files not read", named), files the limits left out, and the days those make unknown.
+  const unseen = [];
+  if (coverage.scope && coverage.scope.sentence) unseen.push(`transcripts ${coverage.scope.sentence}`);
+  if (coverage.notRead && coverage.notRead.files > 0) unseen.push(coverage.notRead.sentence);
+  if (coverage.unknownDays > 0) unseen.push(`${coverage.unknownDays} day(s) unknown`);
+  const unseenText = unseen.length ? ` (${unseen.join('; ')})` : '';
   if (bad.length) {
     const label = bad.map((d) => `${d.day}(${d.status})`).join(', ');
     sig('enforcement_silent',
-      `${bad.length} day(s) in the last ${daysArg} had spawns but no guard telemetry: ${label}`
-      + (coverage.truncated ? ' (transcript walk truncated by caps)' : ''),
+      `${bad.length} day(s) in the last ${daysArg} had spawns but no guard telemetry: ${label}${unseenText}`,
+      'telemetry-coverage');
+  } else if (unseen.length) {
+    sig('enforcement_unchecked',
+      `no day in the last ${daysArg} showed a silent guard in what was read, but the check did not see everything${unseenText}`,
       'telemetry-coverage');
   }
 } catch { /* coverage check unreadable: not a signal, does not block the scout */ }

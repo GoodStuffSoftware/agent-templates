@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
-  rowUnits, median, repoOf, landingRef, countLandings, landingsOf, compactionRecords, leadCompactionsOf, isWriterSpawn, opusSharesOf,
+  rowUnits, median, repoOf, landingRef, countLandings, landingsOf, compactionRecords, compactionRecordsOfFile, leadCompactionsOf, isWriterSpawn, opusSharesOf,
   accountsOf, markerValues, changedMarkers, computeEfficiency, handoffOf, MARKER_KEYS,
 } from '../scripts/lib/usage/efficiency.mjs';
 import { runAnalysis, readResult, efficiencyPending } from '../scripts/lib/usage/runner.mjs';
@@ -466,4 +466,52 @@ test('handoff counts: notices, repeats, denies, send-backs, continuations, and d
   assert.match(text, /2 soft notices \(1 repeats\), 2 hard denies, 1 end-of-run send-backs, 1 continuations the lead was told to spawn; 1 subagents went over the hard limit anyway/);
   assert.match(efficiencyLines({ ...eff, handoff: undefined }).join('\n'), /computed before handoff counts existed/);
   assert.match(efficiencyLines({ ...eff, handoff: { gap: 'no handoff-limit.jsonl' } }).join('\n'), /Not measured: no handoff-limit\.jsonl/);
+});
+
+// ---- no size limit: a file is read in chunks (a small injected chunk size stands in for a huge file) ----
+
+test('compactions of a file read in tiny chunks equal those read whole; a line longer than a chunk and a multi-byte character across chunks survive', () => {
+  const fx = makeFixture();
+  try {
+    const lines = [
+      asst('2026-11-18T09:00:00Z'),
+      JSON.stringify({ type: 'user', message: { content: 'long ' + 'x'.repeat(3000) + ' café 中文 \u{1F600}' } }), // longer than a chunk, multi-byte
+      boundary('sess-1', '2026-11-18T10:00:00Z', { pre: 200000 }),
+      JSON.stringify({ type: 'user', message: { content: 'é'.repeat(50) } }),
+      boundary('sess-1', '2026-11-18T12:00:00Z', { pre: 220000 }),
+    ];
+    const file = join(fx.dir, 'big.jsonl');
+    for (const tail of ['\n', '']) { // with and without a final newline
+      writeFileSync(file, lines.join('\n') + tail);
+      const whole = compactionRecords(Buffer.from(lines.join('\n') + tail));
+      assert.equal(whole.length, 2);
+      for (const chunkBytes of [1, 2, 3, 7, 64, 1000, 1 << 20]) {
+        const got = compactionRecordsOfFile(file, { chunkBytes });
+        assert.deepEqual(got, whole, `chunk ${chunkBytes}`);
+      }
+    }
+  } finally { fx.cleanup(); }
+});
+
+test('leadCompactionsOf counts a file larger than the chunk in full, and counts a file it cannot read as unreadable', () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    mkdirSync(join(root, 'proj-a'), { recursive: true });
+    writeFileSync(join(root, 'proj-a', 'sess-1.jsonl'), [
+      asst('2026-11-18T09:00:00Z'),
+      JSON.stringify({ type: 'user', message: { content: 'y'.repeat(5000) } }),
+      boundary('sess-1', '2026-11-18T10:00:00Z', { pre: 200000 }),
+      boundary('sess-1', '2026-11-18T11:00:00Z', { pre: 210000 }),
+    ].join('\n') + '\n');
+    mkdirSync(join(root, 'proj-a', 'sess-2.jsonl')); // exists but cannot be read as a file
+    const rows = [
+      row('2026-11-18T10:00:00.000Z', 'sess-1', { main: { [OPUS]: 10 } }),
+      row('2026-11-18T10:00:00.000Z', 'sess-2', { main: { [OPUS]: 10 } }),
+    ];
+    const c = leadCompactionsOf({ rows, fromMs: FROM, toMs: TO, transcriptsRoot: root, chunkBytes: 256 });
+    assert.equal(c.total, 2);
+    assert.equal(c.unreadable, 1);
+    assert.equal(c.leadSessions, 2);
+  } finally { fx.cleanup(); }
 });

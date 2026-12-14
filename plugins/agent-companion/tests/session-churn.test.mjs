@@ -3,6 +3,8 @@
 // Plus the two spawn-row fixes in detect.mjs section 3:
 // inherited_effort_spawns and spawn_activity's routed-aware premium count.
 
+import './isolate.mjs';
+import { unreadNote } from '../scripts/lib/read-lines.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, utimesSync } from 'node:fs';
@@ -10,7 +12,7 @@ import { join } from 'node:path';
 import { makeFixture, runScript, readJsonl } from './helpers.mjs';
 import { telemetryDir, stateFile } from '../hooks/lib/context.mjs';
 import {
-  isCorrection, churnOfTranscript, scanChurn, mergeChurnRows, churnVerdict, churnFreshness, CHURN_THRESHOLDS,
+  isCorrection, churnOfTranscript, scanChurn, readSpawnRows, mergeChurnRows, churnVerdict, churnFreshness, CHURN_THRESHOLDS,
 } from '../scripts/lib/session-churn.mjs';
 
 const TODAY = new Date().toISOString().slice(0, 10);
@@ -280,5 +282,108 @@ test('inherited_effort_spawns: does not say the spawn ran at the lead effort (2.
     assert.doesNotMatch(s.detail, /ran at the lead session's effort/);
     assert.match(s.detail, /saved or default effort/);
     assert.match(s.detail, /2\.1\.317/);
+  } finally { fx.cleanup(); }
+});
+
+test('churn: the raw-line test gives the same counts as parsing every line (tool results, quoted text, other record types)', async () => {
+  const fx = makeFixture();
+  try {
+    const p = transcript(fx.dir, 'sess-pre', [
+      { type: 'attachment', attachment: { kind: 'file' } },
+      prompt('a prompt that quotes "type":"tool_result" and "is_error":true in plain words'),
+      asst('r1', 'high'),
+      result(true), result(true),
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', is_error: false, content: 'x' }] } },
+      result(true),
+      result(true), result(true), // a second run of three after a reset: counted
+      { type: 'system', subtype: 'x' },
+      asst('r2', 'low'),
+    ]);
+    const r = (await churnOfTranscript(p, 'sess-pre', TODAY)).get(TODAY);
+    assert.equal(r.tool_error_runs, 1, 'the success between the errors resets the run');
+    assert.equal(r.requests, 2);
+    assert.equal(r.effort_switches, 1);
+    assert.equal(r.prompts, 1);
+  } finally { fx.cleanup(); }
+});
+
+test('scanChurn: no default file limit; an injected limit says what was left out, newest first', async () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    const n = 410; // more than the old 400-file limit
+    for (let i = 0; i < n; i++) {
+      const d = join(root, `p${i % 5}`);
+      mkdirSync(d, { recursive: true });
+      const p = join(d, `s${i}.jsonl`);
+      writeFileSync(p, `${JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { content: 'go' } })}\n`);
+      const t = new Date(Date.now() - i * 60000);
+      utimesSync(p, t, t);
+    }
+    const all = await scanChurn({ root, spawnRows: [] });
+    assert.equal(all.stats.scanned, n);
+    assert.equal(all.stats.dropped, 0);
+    assert.equal(all.stats.truncated, false);
+    assert.equal(all.stats.scope.sentence, '');
+    assert.ok(all.stats.bytes > 0);
+    const cut = await scanChurn({ root, spawnRows: [], maxFiles: 10 });
+    assert.equal(cut.stats.scanned, 10);
+    assert.equal(cut.stats.dropped, n - 10);
+    assert.equal(cut.stats.scope.newestFirst, true);
+    assert.match(cut.stats.scope.sentence, /, the newest files; 400 older files left out$/);
+    assert.deepEqual(cut.rows.map((r) => r.session_id).sort(), Array.from({ length: 10 }, (_, i) => `s${i}`).sort());
+    const h = runScript('scripts/transcript-harvest.mjs', ['--churn'], { env: { AGENT_COMPANION_TRANSCRIPTS_ROOT: root } });
+    assert.match(h.stdout, /410\/410 transcript\(s\) scanned, newest first;/);
+  } finally { fx.cleanup(); }
+});
+
+test('a spawns.jsonl that cannot be read: churn finishes, names the file, says which figures rest on it; a missing one is no rows', async () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    transcript(root, 'sess-u', [prompt('go'), asst('r1', 'high')]);
+    mkdirSync(telemetryDir(), { recursive: true });
+    assert.deepEqual(readSpawnRows(), [], 'a missing file is no rows');
+    const missing = await scanChurn({ root });
+    assert.deepEqual(missing.stats.unread, []);
+    assert.equal(missing.stats.spawnsUnread, false);
+    mkdirSync(join(telemetryDir(), 'spawns.jsonl')); // a folder where the file should be: reading it fails with EISDIR
+    const unread = [];
+    assert.deepEqual(readSpawnRows({ unread }), []);
+    assert.equal(unread.length, 1);
+    const { rows, stats } = await scanChurn({ root });
+    assert.equal(rows.length, 1);
+    assert.equal(stats.spawnsUnread, true);
+    assert.match(unreadNote(stats.unread), /1 file not read: spawns\.jsonl/);
+    const h = runScript('scripts/transcript-harvest.mjs', ['--churn'], { env: { AGENT_COMPANION_TRANSCRIPTS_ROOT: root } });
+    assert.equal(h.status, 0, h.stderr);
+    assert.match(h.stdout, /1 file not read: spawns\.jsonl/);
+    assert.match(h.stdout, /review_rounds and writer_spawns rest on spawns\.jsonl/);
+  } finally { fx.cleanup(); }
+});
+
+test('detect.mjs with a spawns.jsonl that cannot be read: finishes and says the log was not read', () => {
+  const fx = makeFixture();
+  try {
+    mkdirSync(join(telemetryDir(), 'spawns.jsonl'), { recursive: true });
+    const s = detect(fx).find((x) => x.kind === 'telemetry_unread');
+    assert.ok(s);
+    assert.match(s.detail, /1 file not read: spawns\.jsonl/);
+    assert.match(s.detail, /figures that rest on these logs/);
+  } finally { fx.cleanup(); }
+});
+
+test('detect.mjs: a later log (denials.jsonl) that cannot be read is named; both unread give one signal naming both', () => {
+  const fx = makeFixture();
+  try {
+    mkdirSync(join(telemetryDir(), 'denials.jsonl'), { recursive: true });
+    const only = detect(fx).filter((x) => x.kind === 'telemetry_unread');
+    assert.equal(only.length, 1);
+    assert.match(only[0].detail, /denials\.jsonl/);
+    mkdirSync(join(telemetryDir(), 'spawns.jsonl'), { recursive: true });
+    const both = detect(fx).filter((x) => x.kind === 'telemetry_unread');
+    assert.equal(both.length, 1);
+    assert.match(both[0].detail, /spawns\.jsonl/);
+    assert.match(both[0].detail, /denials\.jsonl/);
   } finally { fx.cleanup(); }
 });

@@ -11,9 +11,10 @@
 // adds it to that run, so the question "why was it long" has data. Prints JSON { line, runs: [...] }. A missing file means none.
 // A long run is a signal to evaluate, not a failure (subagents auto-compact). No network.
 
-import { readFileSync, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { isMain } from './lib/is-main.mjs';
+import { readLinesCounted, unreadNote } from './lib/read-lines.mjs';
 import { stateRootPath } from '../hooks/lib/context.mjs';
 
 export const LONG_RUNS_FILE = 'long-runs.jsonl';
@@ -26,13 +27,13 @@ export function parseSince(s, now) {
   return Number.isFinite(t) ? t : null;
 }
 
+// The three readers below read line by line, whatever the size. A missing file is none; a file that cannot be read to its end adds
+// { file, why } to `unread` (when given) and the lines read before the error stand.
+
 // Highest crossing per agent (agentId, else sessionId) at or after `since`.
-export function readCrossings(path, since) {
-  if (!existsSync(path)) return [];
-  let text;
-  try { text = readFileSync(path, 'utf8'); } catch { return []; }
+export function readCrossings(path, since, unread = null) {
   const best = new Map();
-  for (const ln of text.split(/\r?\n/)) {
+  for (const ln of readLinesCounted(path, { unread })) {
     if (!ln.trim()) continue;
     let r;
     try { r = JSON.parse(ln); } catch { continue; }
@@ -46,12 +47,9 @@ export function readCrossings(path, since) {
 }
 
 // The summary row per agent (the latest), from the same log. Empty map when there is none.
-export function readSummaries(path) {
+export function readSummaries(path, unread = null) {
   const out = new Map();
-  if (!existsSync(path)) return out;
-  let text;
-  try { text = readFileSync(path, 'utf8'); } catch { return out; }
-  for (const ln of text.split(/\r?\n/)) {
+  for (const ln of readLinesCounted(path, { unread })) {
     if (!ln.includes('"summary"')) continue;
     let r;
     try { r = JSON.parse(ln); } catch { continue; }
@@ -63,15 +61,15 @@ export function readSummaries(path) {
 const toolsText = (tc) => Object.entries(tc || {}).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, v]) => `${k} ${v}`).join(', ');
 
 // Facts from a transcript jsonl: model, tokens, compactions, steps, finished. null when unreadable.
-export function enrich(path) {
-  if (!path) return null;
-  let text;
-  try { text = readFileSync(path, 'utf8'); } catch { return null; }
+export function enrich(path, unread = null) {
+  if (!path || !existsSync(path)) return null;
+  const mine = [];
+  const info = {};
   const byId = new Map();
   const models = new Map();
   let compactions = 0;
   let last = null;
-  for (const ln of text.split(/\r?\n/)) {
+  for (const ln of readLinesCounted(path, { unread: mine, info })) {
     if (!ln.trim()) continue;
     let o;
     try { o = JSON.parse(ln); } catch { continue; }
@@ -86,6 +84,8 @@ export function enrich(path) {
       last = m;
     } else if (o?.type === 'user') last = null;
   }
+  if (mine.length && Array.isArray(unread)) unread.push(...mine);
+  if (mine.length && !info.bytes) return null; // nothing could be read: unknown, as before
   const model = [...models.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
   const finished = !!last && last.stop_reason === 'end_turn';
   return { model, tokens: [...byId.values()].reduce((a, b) => a + b, 0), compactions, finalSteps: byId.size, finished };
@@ -115,11 +115,13 @@ export function reviewKinds(r) {
 export const reviewLabel = ({ slow, spend }) => (slow && spend ? 'slow review and soft spend' : spend ? 'soft spend' : 'slow review');
 
 export function longRuns({ since = '24h', now = Date.now(), file } = {}) {
+  const unread = [];
+  const withNote = (r) => { const note = unreadNote([...new Map(unread.map((u) => [u.file, u])).values()]); return note ? { ...r, unread: note } : r; };
   const from = parseSince(since, now);
   const path = file || join(stateRootPath(), 'state', LONG_RUNS_FILE);
-  const sums = from == null ? new Map() : readSummaries(path);
-  const runs = from == null ? [] : readCrossings(path, from).map((r) => {
-    const e = enrich(r.transcriptPath);
+  const sums = from == null ? new Map() : readSummaries(path, unread);
+  const runs = from == null ? [] : readCrossings(path, from, unread).map((r) => {
+    const e = enrich(r.transcriptPath, unread);
     const sm = sums.get(r.agentId) || null;
     return {
       summary: sm ? {
@@ -133,7 +135,7 @@ export function longRuns({ since = '24h', now = Date.now(), file } = {}) {
       reason: r.reason ?? null, slowMin: r.slowMin ?? null, costUsd: r.costUsd ?? null, softUsd: r.softUsd ?? null,
     };
   });
-  if (!runs.length) return { line: 'Long runs (24h): none', runs };
+  if (!runs.length) return withNote({ line: 'Long runs (24h): none', runs });
   const items = runs.map((r) => {
     const f = r.finalSteps != null ? ` (final ${r.finalSteps}${r.finished ? ', finished' : ', not finished'})` : '';
     const mins = r.minutes != null ? `${Math.max(0, Math.round(r.minutes))} min` : '? min';
@@ -152,7 +154,7 @@ export function longRuns({ since = '24h', now = Date.now(), file } = {}) {
   const kinds = `${nSlow} slow review, ${nSpend} soft spend${nBoth ? ` (${nBoth} both, counted in each)` : ''}`;
   const slowText = `api-review past a soft limit, time or spend (turns, not steps; not stopped): ${kinds}`;
   const head = !nReviews ? `${runs.length} ${markText}` : !marks ? `${runs.length} ${slowText}` : `${runs.length}: ${marks} ${markText}; ${nReviews} ${slowText}`;
-  return { line: `Long runs (24h): ${head}\n${items.join('\n')}`, runs };
+  return withNote({ line: `Long runs (24h): ${head}\n${items.join('\n')}`, runs });
 }
 
 export function main(argv, { out = (s) => process.stdout.write(`${s}\n`), ...inject } = {}) {

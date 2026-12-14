@@ -4,10 +4,10 @@
 // compaction segment; a block costs the turns spent re-sending after it. All figures are Sonnet-priced units and are
 // reported as shares of total usage in the window (never bare units). Operator rule 2026-12-07 / ADR 0010.
 
-import { createReadStream, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, sep, basename } from 'node:path';
 import { createHash } from 'node:crypto';
-import { createInterface } from 'node:readline';
+import { readLines, readLinesCounted, unreadNote } from './read-lines.mjs';
 import { REGISTRY, BENEFIT_SOURCE_KEYS, featureOfHook, featureOfGuard, retiredFeatureOfHook } from './feature-registry.mjs';
 import { readGrants } from './resource-rules.mjs';
 import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
@@ -93,11 +93,11 @@ export function deprecationVerdict(statuses, { infrastructure = false } = {}) {
 
 // ---- readers ---------------------------------------------------------------------------------------------------
 
-export function readJsonl(file, timeKey, since, until) {
+// Read line by line, whatever the size. A missing file is no rows; a file that cannot be read to its end is added to `unread` (when
+// given, { file, why }) and the rows read before the error stand.
+export function readJsonl(file, timeKey, since, until, unread = null) {
   const out = [];
-  let text = '';
-  try { text = readFileSync(file, 'utf8'); } catch { return out; }
-  for (const l of text.split('\n')) {
+  for (const l of readLinesCounted(file, { unread })) {
     if (!l) continue;
     let r; try { r = JSON.parse(l); } catch { continue; }
     const t = Date.parse(r[timeKey] || r.at || r.ts || '');
@@ -235,6 +235,11 @@ function closeOutcomeEvents(ost, prev, ev, ts) {
   return ev;
 }
 
+// The lines of one file; an error while opening or reading is put in box.failed and the lines read so far stand.
+function* linesOrFail(f, box) {
+  try { yield* readLines(f); } catch (e) { box.failed = (e && (e.code || e.message)) || 'read error'; }
+}
+
 // One transcript -> a window-independent, JSON-safe record (cacheable). Window filters and cross-file uuid dedupe happen in mergeFile.
 async function scanOne(f, root) {
   const nf = f.split(sep).join('/');
@@ -248,8 +253,8 @@ async function scanOne(f, root) {
   const corr = []; const partial = []; const partialSeen = new Set(); const denyRaw = []; const compacts = [];
   let seq = 0; let seg = 0;
   const xst = newExtraState({ sid, proj, sub }); const ost = {}; const oEv = []; const oPrev = {}; let oLast = 0;
-  const rl = createInterface({ input: createReadStream(f), crlfDelay: Infinity });
-  for await (const line of rl) {
+  const rd = {}; // rd.failed: the file could not be read to its end; the scan then says so instead of keeping a half record
+  for (const line of linesOrFail(f, rd)) {
     seq++;
     if (!line.startsWith('{"')) continue;
     outcomeCounters(line, ost); // never throws; prefilters on its own
@@ -309,6 +314,7 @@ async function scanOne(f, root) {
       if (j.type === 'user' && CORRECTION_RE.test(userTextOf(j).slice(0, 200))) corr.push(Date.parse(j.timestamp));
     }
   }
+  if (rd.failed) return { failed: rd.failed };
   // attribute and cost this file's injections
   const atts = rawAtts.map((att) => ({
     uuid: att.uuid, ts: att.ts, suffixes: att.suffixes,
@@ -351,6 +357,7 @@ async function scanOneCachedRaw(f, root, st, { cacheDir, scanVersion = SCAN_VERS
   } catch { /* miss */ }
   if (stats) stats.misses++;
   const rec = await scanOne(f, root);
+  if (rec.failed) return rec; // never cached: the next run reads the file again
   try { mkdirSync(cacheDir, { recursive: true }); writeFileSync(cf, JSON.stringify({ scanVersion, path: f, size: st.size, mtimeMs: st.mtimeMs, rec })); } catch { /* cache is best effort */ }
   return rec;
 }
@@ -393,6 +400,7 @@ function mergeFile(rec, since, until, ctx) {
 export async function scanTranscripts({ root, since, until, projectPrefix = '', cacheDir = null, scanVersion = SCAN_VERSION }) {
   const ctx = { seenUuid: new Set(), sessions: new Map(), injections: [], denyRows: [], byTu: new Map(), pendingSuffixes: [], subFileUnits: [], extraStates: [] };
   const stats = { hits: 0, misses: 0 };
+  const unread = [];
   const files = [];
   for (const f of walk(root)) {
     const proj = projectOfDir(f.split(sep).join('/').slice(root.split(sep).join('/').length + 1).split('/')[0]);
@@ -400,7 +408,11 @@ export async function scanTranscripts({ root, since, until, projectPrefix = '', 
     let st; try { st = statSync(f); } catch { continue; }
     if (st.mtimeMs >= since) files.push([f, st]);
   }
-  for (const [f, st] of files) mergeFile(await scanOneCached(f, root, st, { cacheDir, scanVersion, stats }), since, until, ctx);
+  for (const [f, st] of files) {
+    const rec = await scanOneCached(f, root, st, { cacheDir, scanVersion, stats });
+    if (rec.failed) { unread.push({ file: f, why: rec.failed }); continue; } // one unread file, never a read one
+    mergeFile(rec, since, until, ctx);
+  }
   // PreToolUse:Agent prompt suffixes land in the spawned worker's first context
   for (const s of ctx.pendingSuffixes) {
     const w = ctx.byTu.get(s.tu); if (!w) continue;
@@ -409,7 +421,7 @@ export async function scanTranscripts({ root, since, until, projectPrefix = '', 
   let mainU = 0; let mainN = 0; let subU = 0; let subN = 0; let total = 0;
   for (const s of ctx.sessions.values()) { mainU += s.mainUnits; mainN += s.mainCalls; subU += s.subUnits; subN += s.subCalls; total += s.mainUnits + s.subUnits; }
   return {
-    sessions: ctx.sessions, injections: ctx.injections, totalUnits: total, files: files.length, cache: stats,
+    sessions: ctx.sessions, injections: ctx.injections, totalUnits: total, files: files.length - unread.length, unread, unreadNote: unreadNote(unread), cache: stats,
     meanMainCall: mainN ? mainU / mainN : 0, meanSubCall: subN ? subU / subN : 0, meanSubFile: ctx.subFileUnits.length ? ctx.subFileUnits.reduce((a, b) => a + b, 0) / ctx.subFileUnits.length : 0,
     denyRows: ctx.denyRows, extra: mergeExtra(ctx.extraStates, { since, until }), calls: mergeCalls(ctx.extraStates, { since, until }),
   };
@@ -1194,8 +1206,8 @@ export function collectGrants(dir, since, until, info = null) {
 // Holdout rows: the rows inside the window, plus the first row ever of each (feature, session) that has one inside it. A session is put in
 // its arm at that first row, and a resumed session writes a new row at each start, so the window would otherwise move the assignment
 // to the resume (trialView tests the session against it). A session with no row inside the window is not read.
-export function collectHoldoutRows(dir, since, until) {
-  const all = readJsonl(join(dir, 'holdout.jsonl'), 'at', -Infinity, until).filter((r) => r.v === 2);
+export function collectHoldoutRows(dir, since, until, unread = null) {
+  const all = readJsonl(join(dir, 'holdout.jsonl'), 'at', -Infinity, until, unread).filter((r) => r.v === 2);
   const key = (r) => `${r.feature}\u0000${r.session_id}`;
   const firstOf = new Map(); const inside = new Set();
   for (const r of all) { if (!firstOf.has(key(r))) firstOf.set(key(r), r); if (r._t >= since) inside.add(key(r)); }
@@ -1205,12 +1217,13 @@ export function collectHoldoutRows(dir, since, until) {
 }
 
 // grantsDir: where the resource queue keeps grants.jsonl (ci-budget's budgetDir(); the CLI passes it); defaults to the telemetry dir.
-export async function collectTelemetry(dir, since, until, { grantsDir = dir } = {}) {
-  const rd = (f, k) => readJsonl(join(dir, f), k, since, until);
+// unread: an array that collects { file, why } for each log that could not be read to its end (the CLI says it with unreadNote).
+export async function collectTelemetry(dir, since, until, { grantsDir = dir, unread = null } = {}) {
+  const rd = (f, k) => readJsonl(join(dir, f), k, since, until, unread);
   const grantsInfo = {};
   return {
     denials: rd('denials.jsonl', 'at'), bashTail: rd('bash-tail.jsonl', 'at'), readDedupe: rd('read-dedupe.jsonl', 'at'),
-    holdout: collectHoldoutRows(dir, since, until), subagentContext: rd('subagent-context.jsonl', 'at'),
+    holdout: collectHoldoutRows(dir, since, until, unread), subagentContext: rd('subagent-context.jsonl', 'at'),
     ...Object.fromEntries(TELEMETRY_FILES.map(([key, file]) => [key, rd(file, 'at')])),
     resourceGrants: collectGrants(grantsDir, since, until, grantsInfo), resourceGrantsCoverage: grantsInfo,
   };

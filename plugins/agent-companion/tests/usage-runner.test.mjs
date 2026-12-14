@@ -139,9 +139,11 @@ test('a first run computes every settled day and writes results, reports, the la
 
     const latest = readLatest(root);
     assert.equal(latest.day, LAST);
-    assert.equal(latest.lines.length, 3);
+    // the fixture has no lead transcripts, so the day says so in one extra line before the report path
+    assert.equal(latest.lines.length, 4);
     assert.match(latest.lines[0], /^\[agent-companion\] usage 10-10: /);
-    assert.match(latest.lines[2], /^report: .*usage-2026-10-10\.md$/);
+    assert.match(latest.lines[2], /^data: 3 transcript files not read \(3 missing\): lead compaction counts too low; uses 7 incomplete days/);
+    assert.match(latest.lines[3], /^report: .*usage-2026-10-10\.md$/);
     assert.ok(existsSync(p.latest));
 
     writeStatus(root, { out, run: { scheduled: true, durationMs: 5, bytesRead: 0 }, nowT: NOW });

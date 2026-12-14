@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { opt, appendLog, claudeDir } from '../hooks/lib/context.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseSince, readLogRows, nearestRank } from './lib/stats-helpers.mjs';
+import { unreadNote } from './lib/read-lines.mjs';
 import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, transcriptsDbPath, openTranscriptsDb, getMeta, withWriteLock, lockHolder, viewTokenizerStale, settleTokenizerMark, LockBusyError } from './lib/code-index/db.mjs';
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, checkAnchors, gcOrphanContent, repoEntryGone } from './lib/code-index/indexer.mjs';
@@ -735,11 +736,13 @@ function cmdStats({ flags }) {
   if (flags.json) return cmdStatsProbe();
   const since = flags.since ? parseSince(flags.since) : null;
   if (flags.since && since === null) { out('stats: --since takes a window like 7d'); return 1; }
-  const rows = readLogRows('code-index.jsonl', since ? Date.now() - since : 0);
+  const unreadLogs = [];
+  const rows = readLogRows('code-index.jsonl', since ? Date.now() - since : 0, unreadLogs);
   const by = {};
   for (const r of rows) (by[r.action] ||= []).push(r);
   out(`code index telemetry${flags.since ? ` (last ${flags.since})` : ''}: ${rows.length} row(s)`);
   for (const [a, rs] of Object.entries(by)) out(`  ${a}: ${rs.length}`);
+  if (unreadNote(unreadLogs)) out(`  ${unreadNote(unreadLogs)}`);
   const q = (by.query || []).filter((r) => r.ms != null).map((r) => r.ms).sort((a, b) => a - b);
   if (q.length) out(`  query ms p50 ${nearestRank(q, 0.5)} p95 ${nearestRank(q, 0.95)}; empty ${(by.query || []).filter((r) => r.empty).length}`);
   const nfq = (by.query || []).filter((r) => r.name_fallback);
