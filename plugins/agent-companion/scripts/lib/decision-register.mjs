@@ -31,7 +31,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, openSync, readSync, closeSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { readLines } from './read-lines.mjs';
+import { readLines, readLinesCounted, unreadNote } from './read-lines.mjs';
 import { createHash } from 'node:crypto';
 import { configDir, stateFile as stateFilePath, telemetryDir, stateRootPath, rolloutTable, rolloutStartMs, compareVersions, writeTextAtomic } from '../../hooks/lib/context.mjs';
 import { METRIC_CATALOG, LEAD_LEVEL_METRICS, metricDayStat, buildLeadIndex } from './usage/metrics/index.mjs';
@@ -1143,14 +1143,15 @@ export function markFlagsSurfaced(keys, stateFile = statePath()) {
 
 // Rows of spawns.jsonl; corrupt lines are skipped. The file is read whole, line by line, whatever its size
 // (0.36.21: it was cut to its last 32 MB, which dropped the oldest rows once the file passed that).
-export function readSpawnRows(file = spawnsPath(), { foldVerdicts = true } = {}) {
+// A file that could not be read is added to `unread` (when given) and what was read stands.
+export function readSpawnRows(file = spawnsPath(), { foldVerdicts = true, unread = null } = {}) {
   try {
     const rows = [];
-    for (const line of readLines(file)) {
+    for (const line of readLinesCounted(file, { unread })) {
       if (!line.trim()) continue;
       try { const j = JSON.parse(line); if (isObj(j) && !j.denied) rows.push(j); } catch { /* corrupt row: skipped */ } // 0.31.91: a review-round denial row (denied: true) is not a spawn
     }
-    return foldVerdicts ? withReviewVerdicts(rows, file) : rows;
+    return foldVerdicts ? withReviewVerdicts(rows, file, unread) : rows;
   } catch { return []; }
 }
 
@@ -1159,13 +1160,13 @@ export function readSpawnRows(file = spawnsPath(), { foldVerdicts = true } = {})
 // A row that already carries the field keeps it. Fail open: unreadable verdicts change nothing.
 // Counts file reads of review-verdicts.jsonl (a test asserts one read per evaluation).
 export const verdictReadStats = { reads: 0, outcomeReads: 0 };
-function withReviewVerdicts(rows, file) {
+function withReviewVerdicts(rows, file, unread = null) {
   try {
     const vf = join(dirname(file), 'review-verdicts.jsonl');
     const by = new Map();
     if (existsSync(vf)) {
       verdictReadStats.reads += 1;
-      for (const line of readFileSync(vf, 'utf8').split('\n')) {
+      for (const line of readLinesCounted(vf, { unread })) {
         if (!line.trim()) continue;
         try {
           const j = JSON.parse(line);
@@ -1179,7 +1180,7 @@ function withReviewVerdicts(rows, file) {
     const of = join(dirname(file), 'review-outcomes.jsonl');
     if (existsSync(of)) {
       verdictReadStats.outcomeReads += 1;
-      for (const line of readFileSync(of, 'utf8').split('\n')) {
+      for (const line of readLinesCounted(of, { unread })) {
         if (!line.trim()) continue;
         try {
           const j = JSON.parse(line);
@@ -1269,8 +1270,9 @@ export function runRegister({
     const scenRev = scenarioResultsRev(register);
     if (!force && !parsed && lastDay === state.lastEvalDay && regRev === state.registerRev && scenRev === (state.scenarioRev ?? null)) return { ok: true, skipped: 'nothing new' };
     const fresh = parsed ? scanChangelog(parsed, register, state, { nowT }) : [];
-    const spawnRows = readSpawnRows(spawnsFile || spawnsPath());
-    const denialRows = readSpawnRows(denialsPath(), { foldVerdicts: false }); // denial rows carry no tool_use_id: the verdict file is read once, for the spawn rows
+    const unread = [];
+    const spawnRows = readSpawnRows(spawnsFile || spawnsPath(), { unread });
+    const denialRows = readSpawnRows(denialsPath(), { foldVerdicts: false, unread }); // denial rows carry no tool_use_id: the verdict file is read once, for the spawn rows
     const { newFlags } = evaluateTriggers({ register, history, spawnRows, denialRows, nowT, state, evaluators });
     state.lastEvalDay = lastDay;
     state.lastEvalAt = new Date(nowT).toISOString();
@@ -1278,7 +1280,7 @@ export function runRegister({
     state.scenarioRev = scenRev;
     writeStateMerged(state, snap, sFile);
     const detail = writeDetail(state, register, detailFile || detailPath(), nowT);
-    return { ok: true, evaluated: true, newFlags: [...fresh, ...newFlags], open: openFlags(state, register, nowT).length, detail };
+    return { ok: true, evaluated: true, newFlags: [...fresh, ...newFlags], open: openFlags(state, register, nowT).length, detail, ...(unread.length ? { unreadNote: unreadNote(unread) } : {}) };
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e).slice(0, 200) };
   }

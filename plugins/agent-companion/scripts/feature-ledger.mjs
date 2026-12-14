@@ -73,6 +73,7 @@ async function main() {
   const t0 = Date.now();
   const scan = await scanTranscripts({ root, since: args.since, until: args.until, projectPrefix: args.projectPrefix, cacheDir: args.noCache ? null : join(dir, 'scan-cache') });
   process.stderr.write(`feature-ledger: scanned ${scan.files} transcripts in ${((Date.now() - t0) / 1000).toFixed(1)}s (cache ${scan.cache.hits} hit, ${scan.cache.misses} miss)\n`);
+  if (scan.unreadNote) process.stderr.write(`feature-ledger: ${scan.unreadNote}\n`);
   const telemetry = await collectTelemetry(telemetryDir(), args.since, args.until, { grantsDir: budgetDir() });
   const adhoc = args.custom || !!args.projectPrefix; // a filtered or custom-window run never enters history
   const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: adhoc ? {} : priorHistory(dir, args.since), projectPrefix: args.projectPrefix, windowKind: args.custom ? 'custom' : 'default' });

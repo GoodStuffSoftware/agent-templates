@@ -46,6 +46,7 @@ if (s.crossFile) {
   console.log(`cross-file: ${n(s.crossFile.ids)} request ids in more than one file; max over copies changed ${n(s.crossFile.idsMaxDiffers)}, `
     + `original file is not the first in path order for ${n(s.crossFile.ownerNotPathFirst)}`);
 }
+if (s.unreadNote) console.log(s.unreadNote);
 const d = report.dedup;
 console.log(`dedup: ${n(d.reloggedLines)} re-logged lines, ${n(d.duplicateUuidLines)} duplicate-uuid lines, `
   + `${n(d.crossFileDuplicates)} cross-file copies${report.options.crossFileDedup ? ' (not counted)' : ' (dedup off)'}, `

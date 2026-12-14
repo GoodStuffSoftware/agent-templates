@@ -105,7 +105,7 @@
 import {
   readdirSync, statSync, createReadStream, readFileSync, openSync, readSync, closeSync, fstatSync,
 } from 'node:fs';
-import { readLines } from './read-lines.mjs';
+import { readLines, unreadNote } from './read-lines.mjs';
 import { join, resolve } from 'node:path';
 import { claudeDir } from '../../hooks/lib/context.mjs';
 
@@ -1023,6 +1023,7 @@ export async function scanCorpus({
   let read = 0;
   let attempted = 0;
   let readBytes = 0;
+  const unread = [];
   const buffered = [];
   for (const f of files) {
     if (maxMs != null && clock() - started > maxMs) { truncated = true; break; }
@@ -1035,7 +1036,9 @@ export async function scanCorpus({
         agentName: f.kind === 'subagent' ? f.agentName : null,
         keepSummaries,
       });
-    } catch { continue; }
+    } catch (e) { unread.push({ file: f.path, why: (e && (e.code || e.message)) || 'read error' }); continue; }
+    // A file that failed (at the start or halfway) is one unread file, never a read one: its partial result is dropped.
+    if (result.stats.failed) { unread.push({ file: f.path, why: result.stats.failed }); continue; }
     read += 1;
     readBytes += f.size || 0;
     if (crossFileDedup) buffered.push({ result, entry: f, mtimeMs: f.mtimeMs });
@@ -1053,7 +1056,7 @@ export async function scanCorpus({
   }
   return {
     root: dir, exists: disc.exists, filesFound: disc.found?.files ?? disc.files.length, filesRead: read,
-    filesSkipped: files.length - attempted, truncated: truncated || readScope(disc, { readFiles: read, readBytes }).leftOut,
+    filesSkipped: files.length - attempted, unread, unreadNote: unreadNote(unread), truncated: truncated || readScope(disc, { readFiles: read, readBytes }).leftOut,
     scope: readScope(disc, { readFiles: read, readBytes }), wallMs: clock() - started, crossFile,
   };
 }
