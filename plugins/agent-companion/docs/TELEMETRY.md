@@ -1264,9 +1264,11 @@ against `spawns.jsonl` day by day:
 
 Surfaced two ways: the `telemetry-coverage` audit check (`node
 scripts/audit.mjs --only telemetry-coverage`), and the `enforcement_silent`
-scout signal in `scripts/detect.mjs` (capped at 20s / 5,000 files / 2GB so
-the daily scout's quiet-day fast path stays fast; `truncated: true` when a
-cap applies).
+scout signal in `scripts/detect.mjs`. Neither has a file or byte limit; the
+scout reads the newest files first under a 60 s time limit so its quiet-day
+fast path stays fast. When the time limit leaves files out, the days they could
+still add to are `status: 'unknown'` (never a signal) and the output says
+what was left out (`scope.sentence`).
 
 ## Reading these files
 
