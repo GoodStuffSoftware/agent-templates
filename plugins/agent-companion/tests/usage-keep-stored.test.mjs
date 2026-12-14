@@ -330,3 +330,11 @@ test('scenario: regressions and the summary are worked out from what is kept', (
   assert.equal(regressionsOf(fresh.scenarios).length, 0);
   assert.equal(typeof summaryLines({ day: DAY, totals: null, scenarios }), 'object');
 });
+
+test('scenario: missed runs with nothing stored yet is computed as before and stamped when it saw tasks', () => {
+  const missed = (seen) => ({ id: 'missed', metric: 'routine.missedRuns', severity: 'info', comparisons: [{ compare: 'day', status: 'ok', current: { value: 0, sample: seen, detail: { tasks: { 'task-a': { seen } } } } }] });
+  const scenarios = [missed(3)];
+  const kept = keepScenarios(scenarios, null, { kinds: new Map([['missed', 'routines']]), same: () => false, histPresent: false, nowT: NOW, runner: RUNNER_VERSION });
+  assert.equal(kept.length, 0);
+  assert.equal(scenarios[0].sources.read, 3);
+});

@@ -135,6 +135,7 @@ export function keptText(list) {
 export const SCENARIO_KINDS = new Set(['routines', 'spawns', 'history']);
 
 const currentOf = (e) => {
+  if (!isObj(e)) return null;
   const c = Array.isArray(e.comparisons) ? e.comparisons.find((x) => isObj(x) && isObj(x.current)) : null;
   return c ? c.current : null;
 };
