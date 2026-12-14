@@ -14,7 +14,7 @@ import { basename, dirname, join } from 'node:path';
 import { editKnowledge, readKnowledgeFile, KnowledgeError } from '../../hooks/lib/knowledge-store.mjs';
 import { appendLessons, logPathFor } from '../../hooks/lib/knowledge-lesson-log.mjs';
 import { writeTextAtomic } from '../../hooks/lib/context.mjs';
-import { readLinesCounted, unreadWhy, checkReadable } from './read-lines.mjs';
+import { readLinesCounted, unreadWhy } from './read-lines.mjs';
 
 // A file that exists but cannot be read is named and stops the run before anything is written (a missing file is no data). Every read
 // below goes into an `unread` list first; the writes start only when it is empty.
@@ -52,10 +52,10 @@ const jsonBytes = (v) => Buffer.byteLength(JSON.stringify(v, null, 2), 'utf8');
 export function planArchive(file) {
   const logFile = logPathFor(file);
   const unread = [];
-  checkReadable(file, unread); // the store reader takes any read error for a missing store
+  const f = readKnowledgeFile(file); // a store that exists but cannot be read comes back with `error`, not as an empty one
+  if (f.error) unread.push({ file, why: f.error });
   const logRows = archivedRows(logFile, unread).length;
   if (unread.length) return { ok: false, unread, reason: stopped(unread) };
-  const f = readKnowledgeFile(file);
   if (f.state === 'invalid') return { ok: false, reason: `${file} is not valid JSON with a top-level "records" array (${f.reason}); nothing was read further` };
   const recs = f.doc.records;
   const agents = movableAgents(recs);
@@ -156,7 +156,8 @@ export function undoArchive({ file, now = new Date(), edit = editKnowledge } = {
   const rows = archivedRows(logFile, unread);
   if (unread.length) return { ok: false, reason: stopped(unread) };
   if (!rows.length) return { ok: true, restored: 0, kept: 0 };
-  checkReadable(file, unread); // the store reader takes any read error for a missing store, and the rows would go into an empty one
+  const sf = readKnowledgeFile(file); // an unread store is not an empty one: the rows would go into it
+  if (sf.error) unread.push({ file, why: sf.error });
   const hints = slotHints(dirname(file), unread);
   if (unread.length) return { ok: false, reason: stopped(unread) };
   const backup = join(dirname(file), `knowledge-undo-backup-${stampOf(now)}`);

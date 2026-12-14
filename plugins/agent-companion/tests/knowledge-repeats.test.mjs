@@ -314,7 +314,7 @@ test('writeRepeats reads everything first: an unreadable file leaves the folder 
   try { code = weeklyRun(['--html'], { dir: out, now: NOW, repeatsFn: (o) => writeRepeats({ ...o, logFile: log }), ledgerFn: () => 0 }); } finally { process.stderr.write = orig; }
   assert.equal(code, 0);
   assert.match(stderr.join(''), /repeat list: 1 file not read: knowledge-fixes\.jsonl/);
-  assert.equal(existsSync(out), false);
+  assert.deepEqual(readdirSync(out), ['repeats-failed.json'], 'no list, only the note the scout shows');
 }));
 
 test('a normal run still writes the same list file and a fix line (missing fixes file is no fixes)', withTmp((d) => {

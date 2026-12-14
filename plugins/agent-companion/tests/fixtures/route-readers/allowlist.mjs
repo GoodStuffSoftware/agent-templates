@@ -337,13 +337,15 @@ export const ALLOWED = {
     "const raw = readJson(stateFile(DENY_OVERRIDES_FILE), null);",
     "export function addDenyOverrides(ids, { now = nowIso() } = {}) {",
     "const have = denyOverrides();",
+    "try { readFileSync(stateFile(DENY_OVERRIDES_FILE)); } catch (e) {",
+    "if (e && e.code !== 'ENOENT') return { added: [], all: [], error: `1 file not read: ${DENY_OVERRIDES_FILE} (${e.code || e.message}); nothing was written` };",
     "if (added.length) writeJsonAtomic(stateFile(DENY_OVERRIDES_FILE), { v: 1, updated: now, ids: [...have, ...added].sort() });",
     "// restore work on their ids). Built-ins are never edited in code: a changed built-in is written back as an OVERRIDE STUB, the",
   ],
   "scripts/lib/knowledge-cmds/cost.mjs": [
     "import { addDenyOverrides } from '../../../hooks/lib/knowledge-store.mjs';",
     "// injection (H.3: the deny-overrides file the hook honours). --no-write leaves both alone.",
-    "r.switched_to_injection = addDenyOverrides(r.inject_instead.map((x) => x.id)).added;",
+    "const sw = addDenyOverrides(r.inject_instead.map((x) => x.id));",
   ],
   "scripts/lib/knowledge-cost.mjs": [
     "// whose denies cost more than carrying it is listed in inject_instead (`cost` writes those ids to the deny-overrides file, which",

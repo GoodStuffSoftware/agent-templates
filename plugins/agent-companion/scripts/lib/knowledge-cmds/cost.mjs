@@ -20,7 +20,9 @@ export const command = {
     // injection (H.3: the deny-overrides file the hook honours). --no-write leaves both alone.
     if (mode === 'project' && r.available !== false && flags['no-write'] !== true) {
       saveLatest(r);
-      r.switched_to_injection = addDenyOverrides(r.inject_instead.map((x) => x.id)).added;
+      const sw = addDenyOverrides(r.inject_instead.map((x) => x.id));
+      r.switched_to_injection = sw.added;
+      if (sw.error) err(`cost: ${sw.error}`);
     }
     out(json ? JSON.stringify(r, null, 2) : render(r));
     // Gate (section H): going active needs the projection at or below the baseline.

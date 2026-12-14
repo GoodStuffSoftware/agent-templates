@@ -38,7 +38,7 @@ import { churnVerdict, churnFreshness } from './lib/session-churn.mjs';
 import { runReleaseWatch } from './lib/release-watch.mjs';
 import { ossWatchDetector } from './lib/oss-watch.mjs';
 import { launchCheckup } from './lib/daily-checkup.mjs';
-import { launchLedger, candidateSignal } from './lib/ledger-weekly.mjs';
+import { launchLedger, candidateSignal, repeatsFailureSignal } from './lib/ledger-weekly.mjs';
 import { longRuns } from './long-runs.mjs';
 import { usageSignals } from './lib/usage/signals.mjs';
 import { loadRegister, readState as readRegisterState, openFlags, scanChangelogToState, scanSignalsToState, scanDatesToState } from './lib/decision-register.mjs';
@@ -393,6 +393,11 @@ try { launchLedger({ nowT: nowDate().getTime() }); } catch { /* advisory: never 
 try {
   const cand = opt('feature_ledger', true) ? candidateSignal() : null;
   if (cand) sig('feature_deprecation_candidates', cand, 'none');
+} catch { /* advisory: never block the scout */ }
+// A weekly run's repeat list that failed leaves a note (the run itself prints nothing); one plain sentence until the next good run.
+try {
+  const bad = opt('feature_ledger', true) ? repeatsFailureSignal() : null;
+  if (bad) sig('repeat_list_failed', bad, 'none');
 } catch { /* advisory: never block the scout */ }
 
 // --- 1f2. Long runs ----------------------------------------------------------

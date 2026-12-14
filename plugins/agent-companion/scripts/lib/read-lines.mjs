@@ -13,7 +13,7 @@
 //   - Unlike the tail readers in the hooks, an error is NOT swallowed: opening or reading can throw, and the caller decides what a
 //     file it could not read means. The file is closed in every case.
 // `info.bytes` is the number of bytes read so far.
-import { openSync, readSync, closeSync, readFileSync } from 'node:fs';
+import { openSync, readSync, closeSync } from 'node:fs';
 
 export const DEFAULT_CHUNK_BYTES = 1 << 20;
 
@@ -83,15 +83,4 @@ export function unreadWhy(unread, { max = 5 } = {}) {
   if (!n) return '';
   const list = unread.slice(0, max).map((u) => `${String(u.file).split(/[\\/]/).pop()} (${u.why})`).join(', ');
   return `${n} ${n === 1 ? 'file' : 'files'} not read: ${list}${n > max ? `, and ${n - max} more` : ''}`;
-}
-
-// A file that exists but cannot be read is added to `unread`; a missing file is not. For a file whose bytes are not wanted here, only
-// whether it can be read (the rule store, which the store reader takes for "missing" on any error).
-export function checkReadable(path, unread) {
-  try { readFileSync(path); } catch (e) {
-    if (e && e.code === 'ENOENT') return true;
-    if (Array.isArray(unread)) unread.push({ file: path, why: (e && (e.code || e.message)) || 'read error' });
-    return false;
-  }
-  return true;
 }
