@@ -144,7 +144,8 @@ test('without a live main view nothing is borrowed: the header never names the m
 test('the CLI says it too: search text and --json, and outline, from a new worktree', { skip }, async () => {
   await indexMain();
   const t = cli(['search', 'alphaOnly', '--kind', 'text'], wtOut);
-  assert.ok(t.stdout.split('\n')[0].includes(MAIN_COPY_NOTE), t.stdout + t.stderr);
+  assert.match(t.stdout.split('\n')[0], /^index: (this folder is not indexed|the index of this folder is still being built); this is a text search of its files instead/, t.stdout + t.stderr);
+  assert.ok(!t.stdout.includes(MAIN_COPY_NOTE), 'a text search of the folder, not the main copy');
   const j = JSON.parse(cli(['search', 'alphaOnly', '--kind', 'text', '--json'], wtIn).stdout);
   assert.equal(j.fromMainCopy, true);
   assert.equal(j.index.views[0].freshness, 'main-checkout-copy');
