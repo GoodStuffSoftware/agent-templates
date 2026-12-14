@@ -116,11 +116,11 @@ const syncResult = syncLegacy();
 // ONLY telemetryDir()/state, no more per-marketplace union: the import above
 // has already merged every legacy sibling directory into this one place.
 const telemetryDir = resolveTelemetryDir();
+const jsonlUnread = []; // telemetry logs that exist but could not be read: said once, below the spawn read
 function readJsonl(name) {
   const out = [];
   const f = join(telemetryDir, name);
-  if (!existsSync(f)) return out;
-  for (const l of readFileSync(f, 'utf8').split('\n')) {
+  for (const l of readLinesCounted(f, { unread: jsonlUnread })) {
     if (!l) continue;
     try { out.push(JSON.parse(l)); } catch { /* torn line */ }
   }
@@ -570,6 +570,7 @@ if (unknownRecords.length) {
 // is of real spawns. telemetryCoverage (scripts/lib/coverage.mjs) counts denied rows on purpose: it asks
 // "is the guard recording", and each denied row matches a transcript Agent call.
 const spawns = readJsonl('spawns.jsonl').filter((s) => !s.denied);
+if (jsonlUnread.length) sig('telemetry_unread', `${unreadNote(jsonlUnread)}; the spawn figures that rest on it are missing or low this run`, 'manual-check');
 const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
 const recent = spawns.filter((s) => Date.parse(s.at) > dayAgo);
 // "Premium" here means premium WITHOUT a routing reason. Under a table whose

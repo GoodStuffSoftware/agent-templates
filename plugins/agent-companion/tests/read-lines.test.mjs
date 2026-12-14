@@ -63,3 +63,26 @@ test('read-lines: a file that grows while it is read is followed to the end it h
     assert.throws(() => [...readLines(join(dir, 'd'))]); // a folder is not a file: the error reaches the caller
   });
 });
+
+test('read-lines: U+2028, U+2029 and a lone CR inside a record do not cut it (readline did); a torn line is still counted', async () => {
+  const { readRecords } = await import('../scripts/lib/transcripts.mjs');
+  const LS = String.fromCharCode(0x2028);
+  const PS = String.fromCharCode(0x2029);
+  const whole = JSON.stringify({ type: 'assistant', message: { usage: { output_tokens: 1 }, content: `a${LS}b${PS}c\rd` } });
+  const torn = '{"type":"user","message":{"content":"cut off';
+  withDir((dir) => {
+    const f = join(dir, 'a.jsonl');
+    writeFileSync(f, `${whole}\n${torn}\n${whole}\n`);
+    assert.deepEqual([...readLines(f)], [whole, torn, whole]);
+  });
+  const dir = mkdtempSync(join(tmpdir(), `ac-readlines-${process.pid}-`));
+  try {
+    const f = join(dir, 'b.jsonl');
+    writeFileSync(f, `${whole}\n${torn}\n${whole}\n`);
+    const stats = {};
+    const recs = [];
+    for await (const r of readRecords(f, { stats })) recs.push(r);
+    assert.equal(recs.length, 2, 'both whole records are read');
+    assert.equal(stats.unparseable, 1, 'the torn line is counted');
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});

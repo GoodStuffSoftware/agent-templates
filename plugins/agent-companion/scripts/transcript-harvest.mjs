@@ -119,15 +119,19 @@ if (args.flags.has('--churn')) {
   const churn = await import('./lib/session-churn.mjs');
   const { rows, stats } = await churn.scanChurn();
   const unreadChurn = unreadNote(stats.unread);
-  const merged = churn.mergeChurnRows(churn.readChurnRows(), rows);
-  churn.writeChurnRows(merged);
+  const oldUnread = [];
+  const old = churn.readChurnRows(undefined, { unread: oldUnread });
+  // An unreadable history file is left alone: writing now would drop the older rows it holds.
+  if (!oldUnread.length) churn.writeChurnRows(churn.mergeChurnRows(old, rows));
   const churning = rows.filter((r) => churn.churnReasons(r).length).length;
   const cap = [
     stats.scope?.sentence || '',
     stats.timedOut ? 'stopped at the time limit' : '',
   ].filter(Boolean).join(', ');
-  console.log(`transcript-harvest --churn: ${stats.scanned}/${stats.found} transcript(s) scanned, newest first${cap ? ` (${cap})` : ''}; ${rows.length} session-day row(s), ${churning} over a threshold; wrote ${churn.churnFile()}`);
+  console.log(`transcript-harvest --churn: ${stats.scanned}/${stats.found} transcript(s) scanned, newest first${cap ? ` (${cap})` : ''}; ${rows.length} session-day row(s), ${churning} over a threshold; ${oldUnread.length ? "did not write" : "wrote"} ${churn.churnFile()}`);
   if (unreadChurn) console.log(`  ${unreadChurn}`);
+  if (stats.spawnsUnread) console.log('  review_rounds and writer_spawns rest on spawns.jsonl, which was not read: they are missing from these rows');
+  if (oldUnread.length) console.log(`  ${unreadNote(oldUnread)}; session-churn.jsonl was not rewritten, so its older rows stay as they are`);
   process.exit(0);
 }
 

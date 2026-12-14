@@ -27,8 +27,8 @@
 // MAX_MS wall clock (a safety net: the whole window takes well under it).
 // There is no file or byte limit; maxFiles and maxBytes remain as options.
 
-import { existsSync, writeFileSync, renameSync } from 'node:fs';
-import { readLines } from './read-lines.mjs';
+import { writeFileSync, renameSync } from 'node:fs';
+import { readLinesCounted } from './read-lines.mjs';
 import { join } from 'node:path';
 import { telemetryDir, taskTypeDef } from '../../hooks/lib/context.mjs';
 import {
@@ -186,11 +186,11 @@ function isWriterType(t) {
   try { const w = taskTypeDef(t, { profile: false })?.def?.weight; return w !== undefined && w !== 'parity'; } catch { return false; }
 }
 
-export function readSpawnRows() {
+// `unread` receives { file, why } when spawns.jsonl exists but cannot be read; a missing file is just no rows.
+export function readSpawnRows({ unread = null } = {}) {
   const f = join(telemetryDir(), 'spawns.jsonl');
-  if (!existsSync(f)) return [];
   const out = [];
-  for (const l of readLines(f)) {
+  for (const l of readLinesCounted(f, { unread })) {
     if (!l.trim()) continue;
     try { out.push(JSON.parse(l)); } catch { /* torn line */ }
   }
@@ -199,7 +199,7 @@ export function readSpawnRows() {
 
 export async function scanChurn({
   root = transcriptsRoot(), now = Date.now(), days = WINDOW_DAYS,
-  maxFiles = MAX_FILES, maxBytes = MAX_BYTES, maxMs = MAX_MS, spawnRows = readSpawnRows(),
+  maxFiles = MAX_FILES, maxBytes = MAX_BYTES, maxMs = MAX_MS, spawnRows = null,
 } = {}) {
   const sinceMs = now - days * 86400000;
   const started = Date.now();
@@ -216,6 +216,9 @@ export async function scanChurn({
   let timedOut = false;
   let scanned = 0;
   const unread = [];
+  const spawnUnread = [];
+  if (!spawnRows) spawnRows = readSpawnRows({ unread: spawnUnread });
+  unread.push(...spawnUnread);
   for (const f of files) {
     if (Date.now() - started > maxMs) { timedOut = true; break; }
     const fallbackDay = new Date(f.mtimeMs).toISOString().slice(0, 10);
@@ -252,7 +255,9 @@ export async function scanChurn({
     rows: [...byKey.values()].filter((r) => r.day >= sinceDay),
     stats: {
       found: disc.found ? disc.found.files : files.length, files: files.length, dropped, scanned,
-      unscanned: files.length - scanned, unread, truncated: capped || timedOut, timedOut,
+      unscanned: files.length - scanned, unread,
+      spawnsUnread: spawnUnread.length > 0, // review_rounds and writer_spawns come from spawns.jsonl alone
+      truncated: capped || timedOut, timedOut,
       bytes: readBytes, scope: readScope(disc, { readFiles: scanned, readBytes }),
     },
   };
@@ -270,10 +275,9 @@ export function mergeChurnRows(existing, fresh, { now = Date.now(), keepDays = K
 
 export function churnFile() { return join(telemetryDir(), 'session-churn.jsonl'); }
 
-export function readChurnRows(file = churnFile()) {
-  if (!existsSync(file)) return [];
+export function readChurnRows(file = churnFile(), { unread = null } = {}) {
   const out = [];
-  for (const l of readLines(file)) {
+  for (const l of readLinesCounted(file, { unread })) {
     if (!l.trim()) continue;
     try { out.push(JSON.parse(l)); } catch { /* torn line */ }
   }

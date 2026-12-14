@@ -3,6 +3,8 @@
 // Plus the two spawn-row fixes in detect.mjs section 3:
 // inherited_effort_spawns and spawn_activity's routed-aware premium count.
 
+import './isolate.mjs';
+import { unreadNote } from '../scripts/lib/read-lines.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, utimesSync } from 'node:fs';
@@ -10,7 +12,7 @@ import { join } from 'node:path';
 import { makeFixture, runScript, readJsonl } from './helpers.mjs';
 import { telemetryDir, stateFile } from '../hooks/lib/context.mjs';
 import {
-  isCorrection, churnOfTranscript, scanChurn, mergeChurnRows, churnVerdict, churnFreshness, CHURN_THRESHOLDS,
+  isCorrection, churnOfTranscript, scanChurn, readSpawnRows, mergeChurnRows, churnVerdict, churnFreshness, CHURN_THRESHOLDS,
 } from '../scripts/lib/session-churn.mjs';
 
 const TODAY = new Date().toISOString().slice(0, 10);
@@ -332,5 +334,40 @@ test('scanChurn: no default file limit; an injected limit says what was left out
     assert.deepEqual(cut.rows.map((r) => r.session_id).sort(), Array.from({ length: 10 }, (_, i) => `s${i}`).sort());
     const h = runScript('scripts/transcript-harvest.mjs', ['--churn'], { env: { AGENT_COMPANION_TRANSCRIPTS_ROOT: root } });
     assert.match(h.stdout, /410\/410 transcript\(s\) scanned, newest first;/);
+  } finally { fx.cleanup(); }
+});
+
+test('a spawns.jsonl that cannot be read: churn finishes, names the file, says which figures rest on it; a missing one is no rows', async () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    transcript(root, 'sess-u', [prompt('go'), asst('r1', 'high')]);
+    mkdirSync(telemetryDir(), { recursive: true });
+    assert.deepEqual(readSpawnRows(), [], 'a missing file is no rows');
+    const missing = await scanChurn({ root });
+    assert.deepEqual(missing.stats.unread, []);
+    assert.equal(missing.stats.spawnsUnread, false);
+    mkdirSync(join(telemetryDir(), 'spawns.jsonl')); // a folder where the file should be: reading it fails with EISDIR
+    const unread = [];
+    assert.deepEqual(readSpawnRows({ unread }), []);
+    assert.equal(unread.length, 1);
+    const { rows, stats } = await scanChurn({ root });
+    assert.equal(rows.length, 1);
+    assert.equal(stats.spawnsUnread, true);
+    assert.match(unreadNote(stats.unread), /1 file not read: spawns\.jsonl/);
+    const h = runScript('scripts/transcript-harvest.mjs', ['--churn'], { env: { AGENT_COMPANION_TRANSCRIPTS_ROOT: root } });
+    assert.equal(h.status, 0, h.stderr);
+    assert.match(h.stdout, /1 file not read: spawns\.jsonl/);
+    assert.match(h.stdout, /review_rounds and writer_spawns rest on spawns\.jsonl/);
+  } finally { fx.cleanup(); }
+});
+
+test('detect.mjs with a spawns.jsonl that cannot be read: finishes and says the log was not read', () => {
+  const fx = makeFixture();
+  try {
+    mkdirSync(join(telemetryDir(), 'spawns.jsonl'), { recursive: true });
+    const s = detect(fx).find((x) => x.kind === 'telemetry_unread');
+    assert.ok(s);
+    assert.match(s.detail, /1 file not read: spawns\.jsonl/);
   } finally { fx.cleanup(); }
 });
