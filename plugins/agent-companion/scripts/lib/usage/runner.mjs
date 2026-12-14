@@ -55,7 +55,7 @@ import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
 import { computeEfficiency } from './efficiency.mjs';
-import { markOf, incompleteOf, retryReason, nextHistory } from './incomplete.mjs';
+import { markOf, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
 import {
   renderReport, summaryLines, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
 } from './report.mjs';
@@ -524,6 +524,33 @@ function whyOf(entry) {
   return c ? c.why : '';
 }
 
+/**
+ * The comparisons of the day's scenarios (and the trailing-7 figure) that span days marked incomplete: each such comparison gets
+ * `incompleteDays` (its other days, dates only); the answer is one block for the day: { days, fields, comparisons, scenarios, trailing7 }, or null.
+ * The days stay in every figure; this only says so. The evaluated day's own mark is not repeated here.
+ */
+function combinedOf(scenarios, day, trailInc, markOfDay) {
+  const all = new Set(); const fields = new Set(); const hit = new Set();
+  let comparisons = 0;
+  const visit = (sc, c) => {
+    if (!c || typeof c !== 'object') return;
+    const used = [...((c.current && c.current.days) || []), ...((c.baseline && c.baseline.days) || [])].filter((d) => d !== day);
+    const inc = incompleteAmong(used, markOfDay);
+    if (!inc) return;
+    c.incompleteDays = inc.days;
+    comparisons += 1; hit.add(sc.id);
+    for (const d of inc.days) all.add(d);
+    for (const f of inc.fields) fields.add(f);
+  };
+  for (const sc of scenarios) {
+    for (const c of sc.comparisons || []) visit(sc, c);
+    for (const g of sc.groups || []) for (const c of g.comparisons || []) visit(sc, c);
+  }
+  if (trailInc) { for (const d of trailInc.days) all.add(d); for (const f of trailInc.fields) fields.add(f); }
+  if (!all.size) return null;
+  return { days: [...all].sort(), fields: [...fields], comparisons, scenarios: hit.size, trailing7: trailInc ? trailInc.days : [] };
+}
+
 function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {}) {
   const { cfg, store, loadDay, sources, boundary } = ctx;
   // With claude_accounts set the checkup records the one limit the day's units were divided by (dayLimitUnits); days without it use the single limit.
@@ -570,16 +597,20 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   const unattributed = weeks && hist.unattributed && Number.isFinite(hist.unattributed.units) ? { units: hist.unattributed.units, pct: hist.unattributed.pct } : null;
 
   // the day against the mean of the previous 7 settled days (totals only; scenarios do the rest)
-  const prev = [];
+  const prev = []; const prevDays = [];
   for (let i = 1; i <= 7; i += 1) {
     const d = addDays(day, -i);
     const g = store.read(d);
     if (g.gap || store.partial(d)) continue;
-    prev.push(unitsOfFacts(g.facts));
+    prev.push(unitsOfFacts(g.facts)); prevDays.push(d);
   }
-  const vsTrailing7 = prev.length >= 4
+  const vsTrailing7Base = prev.length >= 4
     ? (() => { const mean = prev.reduce((a, b) => a + b, 0) / prev.length; return mean > 0 ? { pct: r4(((total - mean) / mean) * 100), days: prev.length } : { why: 'the baseline days have no usage' }; })()
     : { why: `${prev.length} usable of 7 baseline days; 4 needed` };
+  // a figure that spans days says so when one of them is marked incomplete (the day itself is shown by its own mark)
+  const markOfDay = ctx.incOf || (() => null);
+  const trailInc = incompleteAmong(prevDays, markOfDay);
+  const vsTrailing7 = trailInc ? { ...vsTrailing7Base, incompleteDays: trailInc.days } : vsTrailing7Base;
 
   // scenarios
   const scenarios = [];
@@ -612,6 +643,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
     }
     scenarios.push({ ...base, ...r });
   }
+  const combined = combinedOf(scenarios, day, trailInc, markOfDay);
   for (const e of scenarios) {
     if (e.skipped === 'gap' || e.status === 'gap' || e.status === 'no-data') gaps.push({ id: e.id, why: whyOf(e) || 'no value' });
   }
@@ -673,6 +705,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
     ...(weeks ? { weeks } : {}),
     ...(unattributed ? { unattributed } : {}),
     vsTrailing7,
+    ...(combined ? { combinedIncomplete: combined } : {}),
     scenarios,
     exclusions,
     windows,
@@ -864,7 +897,11 @@ function runAnalysisUnsafe(opts, t0, clock) {
   for (const [n, w] of Object.entries(wstates)) wparts[n] = w.gap ? `gap` : h12(w);
   const attrs = h12(routineFolders);
 
+  // the stored incomplete mark of a day (null when complete or without a result); kept current as this run writes days
+  const incCache = new Map();
+  const incOf = (d) => { if (!incCache.has(d)) incCache.set(d, incompleteOf(readResult(root, d))); return incCache.get(d); };
   const ctx = {
+    incCache, incOf,
     root, nowT, cfg, store, loadDay, sources, boundary, limit, wstates, metrics: opts.metrics || defaultMetrics,
     only: restricted ? new Set(opts.scenarios) : null,
     effSeams: makeEfficiencySeams({ root, hooks, nowT, opts, stop: () => clock() - t0 >= maxMs }),
@@ -958,6 +995,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
     computed.push(day);
     if (retryWhy) retried += 1;
     results[day] = res;
+    incCache.set(day, incompleteOf(res));
     if (persist) {
       writeIfChanged(resultPath(root, day), `${stableStringify(res)}\n`);
       writeIfChanged(reportPathFor(root, day, opts.reportDir || null), renderReport(res));
