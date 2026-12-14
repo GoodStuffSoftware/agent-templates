@@ -19,10 +19,11 @@
 //
 // Log: telemetry/notice-hold.jsonl, one row per hold, per paused notice let through, per hand-over, per confirm/drop.
 // Everything here fails open: any error means "no hold" or "no hand-over", never a throw. Nothing is written to stderr.
-import { readdirSync, readFileSync, writeFileSync, renameSync, mkdirSync, appendFileSync, rmSync, statSync, rmdirSync, openSync, readSync, fstatSync, closeSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync, renameSync, mkdirSync, appendFileSync, rmSync, statSync, rmdirSync, openSync, readSync, fstatSync, closeSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { stateRoot } from './dispatch-run.mjs';
+import { heldRoot, heldDir } from './notice-paths.mjs';
 
 export const HOLD_REASON = 'Held: worker still running.';
 export const HANDOVER_MAX = 8000;
@@ -36,9 +37,9 @@ const CONFIRM_TAIL_BYTES = 1024 * 1024;
 const PAUSED_SUMMARY = 'is waiting on its own background work';
 const LOG_SCHEMA = 2;
 
-const safe = (s) => String(s || '').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 100);
-export const heldRoot = (root) => join(root, 'state', 'held-notices');
-export const heldDir = (root, sid) => join(heldRoot(root), safe(sid));
+export { heldRoot, heldDir };
+/** An in-flight file younger than this is another process's hand-over in progress, not an unconfirmed one: it is left alone. */
+export const FLIGHT_GRACE_MS = 15000;
 
 export function logRow(root, row) {
   try {
@@ -168,12 +169,21 @@ export async function takeHeld(payload, { root, othersChars = 0 } = {}) {
       const batches = [...new Set(flights.map((x) => x.m[2]))];
       const seen = tailHas(payload.transcript_path, batches.map((b) => `batch ${b}`));
       let confirmed = 0;
+      const now = Date.now();
       for (const { n, m } of flights) {
         const path = join(dir, n);
         if (seen.has(`batch ${m[2]}`)) { try { rmSync(path, { force: true }); confirmed++; } catch { /* TTL sweep */ } continue; }
+        // Not in the transcript yet. A file claimed a moment ago belongs to a hand-over that is still being printed (another prompt of
+        // this session or another hook process at the same time): leave it, so one file is never handed over twice.
+        try { if (now - statSync(path).mtimeMs < FLIGHT_GRACE_MS) continue; } catch { continue; }
         if (Number(m[3]) >= MAX_ATTEMPTS) {
-          try { rmSync(path, { force: true }); } catch { /* TTL sweep */ }
-          logRow(root, { session_id: sid, kind: 'dropped', why: 'unconfirmed', batch: m[2], count: 1 });
+          // Stop repeating it, but keep the text: it stays on disk under a name no hand-over reads until the 14-day sweep, and the row names it.
+          const kept = `${m[1]}.dropped-${m[2]}.json`;
+          let ids = [];
+          try { ids = readFile(path).notices.map((x) => x.id); } catch { /* the row still names the file */ }
+          let moved = true;
+          try { renameSync(path, join(dir, kept)); } catch { moved = false; }
+          logRow(root, { session_id: sid, kind: 'dropped', why: 'unconfirmed', batch: m[2], count: 1, file: moved ? kept : n, attempts: Number(m[3]), ...(ids.length ? { agent_ids: ids } : {}) });
           continue;
         }
         try { renameSync(path, join(dir, `${m[1]}.a${m[3]}.json`)); } catch { /* stays in flight: tried again next prompt */ }
@@ -188,19 +198,30 @@ export async function takeHeld(payload, { root, othersChars = 0 } = {}) {
     if (room < MIN_ROOM) return '';
 
     const batch = randomBytes(4).toString('hex').slice(0, 6).replace(/[^a-z0-9]/g, 'x');
-    const units = [];
-    for (const p of pending) {
-      const data = readFile(join(dir, p.n));
-      if (!data || !Array.isArray(data.notices)) { try { renameSync(join(dir, p.n), join(dir, `${p.n}.bad`)); } catch { /* TTL sweep */ } continue; }
-      units.push({ p, data, text: renderUnit(p.n, data), attempts: Number(p.m[2] || 0) });
-    }
-    if (units.length === 0) return '';
-
     const headLine = (count, again, spillPath) => `Notices held earlier, no action was needed at the time (batch ${batch}, ${count} held prompt${count === 1 ? '' : 's'}${again ? ', some handed over again because their delivery was not confirmed' : ''})${spillPath ? `. The part that did not fit is in ${spillPath}` : ''}:`;
     const spillPath = join(dir, `spill-${batch}.txt`);
+    // Longest form of the header, so the room it takes is never underestimated. No room even for that: nothing is claimed, the texts
+    // stay pending for the next prompt.
+    if (headLine(pending.length, true, spillPath).length + 2 > room) return '';
+
+    // Claim first: the rename to the in-flight name is atomic, so of two processes that read the same pending file only one wins it,
+    // and only the winner hands it over. The claimed file's time is set to now, which is what FLIGHT_GRACE_MS measures.
+    const claimTime = new Date();
+    const units = [];
+    for (const p of pending) {
+      const attempts = Number(p.m[2] || 0);
+      const flight = `${p.m[1]}.b-${batch}.a${attempts + 1}.json`;
+      try { renameSync(join(dir, p.n), join(dir, flight)); } catch { continue; } // taken by another process, or gone
+      try { utimesSync(join(dir, flight), claimTime, claimTime); } catch { /* the grace check then reads the older time: harmless */ }
+      const data = readFile(join(dir, flight));
+      if (!data || !Array.isArray(data.notices)) { try { renameSync(join(dir, flight), join(dir, `${p.n}.bad`)); } catch { /* TTL sweep */ } continue; }
+      units.push({ p, flight, data, text: renderUnit(p.n, data), attempts });
+    }
+    const release = (list) => { for (const u of list) { try { renameSync(join(dir, u.flight), join(dir, u.p.n)); } catch { /* stays in flight: found unconfirmed later */ } } };
+    if (units.length === 0) return '';
+
     const again = units.some((u) => u.attempts > 0);
-    const header = headLine(units.length, again, spillPath); // longest form, so the room it takes is never underestimated
-    let used = header.length + 2;
+    let used = headLine(units.length, again, spillPath).length + 2;
     const fit = [];
     let overflow = [];
     for (let i = 0; i < units.length; i++) {
@@ -218,18 +239,14 @@ export async function takeHeld(payload, { root, othersChars = 0 } = {}) {
         const left = room - used - 40;
         if (left >= 400) headText = `${overflow[0].text.slice(0, left)}\n[cut: the rest of this notice and later ones are in the file above]`;
       } catch {
-        overflow = []; // no file: those stay pending for the next prompt
+        release(overflow); // no file: those stay pending for the next prompt
+        overflow = [];
       }
     }
-    const handed = overflow.length > 0 ? [...fit, ...overflow] : fit;
+    const handed = [...fit, ...overflow];
     if (handed.length === 0) return '';
     const body = [...fit.map((u) => u.text), ...(headText ? [headText] : [])];
     const text = [headLine(handed.length, again, overflow.length > 0 ? spillPath : ''), ...body].join('\n\n');
-
-    // In flight before it is printed: a process that dies after this point leaves files the next prompt will find unconfirmed.
-    for (const u of handed) {
-      try { renameSync(join(dir, u.p.n), join(dir, `${u.p.m[1]}.b-${batch}.a${u.attempts + 1}.json`)); } catch { /* handed over again next time */ }
-    }
     logRow(root, {
       session_id: sid, kind: 'handover', why: 'next-prompt', batch, count: handed.reduce((s, u) => s + u.data.notices.length, 0),
       repeated: handed.filter((u) => u.attempts > 0).length, spilled: overflow.length, chars: text.length,
