@@ -1541,7 +1541,7 @@ const cacheTtlCheck = {
       // observed rewrite share vs. the share required to break even.
       `break-even per tier: ${result.breakEvenByTier.map((b) => `${b.alias} obs=${b.observedPct.toFixed(1)}% `
         + `be=${b.breakEvenPct.toFixed(1)}%`).join(', ')}`,
-      `verdict: ${result.verdict}`,
+      `verdict: ${result.verdict}${result.verdictBasis ? ` ${result.verdictBasis}` : ''}`,
       result.experimentProjects.included
         ? 'experiment projects included'
         : `${result.experimentProjects.excludedProjects} experiment project(s) excluded from every total `
@@ -1558,7 +1558,7 @@ const cacheTtlCheck = {
     if (result.subagentsAlreadyWriting1h) {
       findings.push(alreadyWriting1hNote(result.subagentWrite1hMTok));
     }
-    if (result.truncated) findings.push('transcript walk was truncated by the file/byte cap — numbers may be undercounted');
+    if (result.scope && result.scope.sentence) findings.push(`transcripts ${result.scope.sentence}: numbers rest on the newest files only`);
     return { status: result.truncated ? 'warn' : 'ok', findings, data: result };
   },
 };
