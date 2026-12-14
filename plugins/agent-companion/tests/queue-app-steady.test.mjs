@@ -305,7 +305,8 @@ test('"Cancel the job" sends the cancel and the row says "Asked to cancel" until
   gone.waiting = gone.waiting.slice(1);
   t.state.view = gone;
   await t.poll();
-  assert.equal(t.wait.children.length, 1, 'the row goes with the reading that no longer has the job');
+  assert.equal(t.wait.children.length, 2, 'the row goes with the reading that no longer has the job; its result line and the other job stay');
+  assert.match(t.wait.children[0].querySelector('.end-msg').textContent, /^job w1 is gone\./);
 });
 
 test('a job that started meanwhile: the refusal shows in plain words and nothing is marked as cancelling', async () => {
@@ -411,14 +412,14 @@ test('focus goes to the next row heading when a cancelled job leaves, else the o
   await t.settle();
   await open(t, t.wait.children[0]);
   await t.click(t.wait.children[0].querySelector('button[data-ask="yes"]'));
-  assert.equal(t.wait.children.length, 1);
-  assert.equal(t.doc.activeElement, t.wait.children[0].querySelector('summary'), 'the next row heading');
+  assert.equal(t.wait.children.length, 2, 'the result line and the next job');
+  assert.equal(t.doc.activeElement, t.wait.children[1].querySelector('summary'), 'the next row heading, not the result line');
   // the last row: the one before is gone too, so the Waiting heading takes it
   const t2 = boot(r, { cancel: (b) => ({ ok: true, message: 'x', view: { ...r, waiting: r.waiting.filter((j) => j.id !== b.id && j.id !== 'w2') } }) });
   await t2.settle();
   await open(t2, t2.wait.children[0]);
   await t2.click(t2.wait.children[0].querySelector('button[data-ask="yes"]'));
-  assert.equal(t2.wait.children.length, 0);
+  assert.equal(t2.wait.children.length, 1, 'only the result line');
   assert.equal(t2.doc.activeElement, t2.doc.getElementById('waiting-h'));
 });
 
@@ -730,6 +731,7 @@ const runReading = (at, control = runCtl(), extra = {}) => {
   r.running = [job('r1', { control }), job('r2', { startedAt: 1500, control: runCtl() })];
   return { ...r, ...extra };
 };
+const rec = (id, extra = {}) => ({ id, kind: 'run', startedAt: 1000, queuedAt: null, label: `job ${id}`, at: 5000, how: 'ended', spared: [], sparedMore: 0, left: [], leftMore: 0, ...extra });
 const runKeep = (row) => Array.from(row.querySelectorAll('.ctl-ask button')).find((b) => b.textContent === 'Keep it running');
 const esc = (row) => row.querySelector('.ctl-ask').listeners.keydown[0]({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
 
@@ -811,8 +813,10 @@ test('after Cancel the row says Cancelling with no buttons; the answer stays in 
   await t.poll();
   assert.equal(run.children[0].querySelector('summary .mark').textContent, 'Cancelling');
   assert.equal(run.children[0].querySelectorAll('.ctl-btns button').length, 0);
+  assert.equal(run.children[0].querySelector('.ctl-msg').textContent, '', 'the ask line goes away once a reading shows the job cancelling');
   const gone = runReading(6000);
   gone.running = gone.running.slice(1);
+  gone.cancels = [rec('r1')];
   t.state.view = gone;
   await t.poll();
   assert.equal(run.children.length, 2);
@@ -820,7 +824,7 @@ test('after Cancel the row says Cancelling with no buttons; the answer stays in 
   assert.equal(run.children[0].querySelector('.end-msg').dataset.plain, '1', 'no "Done:" in front');
   assert.equal(run.children[0].querySelector('.end-msg').hidden, false);
   assert.equal(run.children[1].dataset.key, 'r2');
-  t.timers.filter((f) => f.name === 'clearRunResult').at(-1)();
+  t.timers.filter((f) => f.name === 'clearResult').at(-1)();
   assert.equal(run.children.length, 1, 'it goes after its time');
 });
 
@@ -859,6 +863,7 @@ test('a cancelled running job that left something alone says so in its result li
   await t.poll();
   const gone = runReading(6000);
   gone.running = gone.running.slice(1);
+  gone.cancels = [rec('r1', { spared: ['Gradle'] })];
   t.state.view = gone;
   await t.poll();
   assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled. Gradle keeps running; other jobs may use it.');
@@ -912,7 +917,7 @@ test('a reading that showed the job cancelling and then not drops the mark at on
   assert.ok(run.children[0].querySelector('.ctl-btns button[data-act="cancel-run"]'));
 });
 
-test('a job that ended by itself after the ask is reported as finished, not as cancelled', async () => {
+test('a job that is gone with no record of a cancel says so, and does not claim it was cancelled', async () => {
   const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
   await t.settle();
   const run = t.doc.getElementById('running');
@@ -924,7 +929,7 @@ test('a job that ended by itself after the ask is reported as finished, not as c
   t.state.view = gone;
   await t.poll();
   const text = run.children[0].querySelector('.end-msg').textContent;
-  assert.match(text, /^job r1 finished\./);
+  assert.equal(text, 'job r1 is gone. The queue has no record of a cancel, so it finished on its own or its session ended.');
   assert.doesNotMatch(text, /was cancelled|Everything it started has ended/);
 });
 
@@ -1314,4 +1319,144 @@ test('Stop new jobs asks nothing, shows the way back at once even if the answer 
   assert.equal(t.posts.length, 1, 'a click on the stopped Stop sends nothing');
   await t.click(strip);
   assert.deepEqual(t.posts[1], { action: 'unstop' }, 'the way back works');
+});
+
+// ---- the result of a cancel, from the queue's own record ----
+async function askRun(t, id = 'r1') {
+  const run = t.doc.getElementById('running');
+  const row = Array.from(run.children).find((li) => li.dataset.key === id);
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  return run;
+}
+const withoutR1 = (at, cancels = []) => { const g = runReading(at); g.running = g.running.slice(1); g.cancels = cancels; return g; };
+const endMsgs = (ul) => Array.from(ul.children).filter((li) => li.dataset.key.startsWith('__result__')).map((li) => li.querySelector('.end-msg').textContent);
+
+test('a record that says some programs could not be ended: the line names them and how many', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const run = await askRun(t);
+  t.state.view = withoutR1(4000, [rec('r1', { how: 'left', left: ['node', 'java'], leftMore: 1 })]);
+  await t.poll();
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled, but 3 of its programs could not be ended and still run: node, java and 1 more.');
+});
+
+test('several spared programs use the plural sentence; names past five say how many more', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const run = await askRun(t);
+  t.state.view = withoutR1(4000, [rec('r1', { spared: ['Gradle', 'Docker'] })]);
+  await t.poll();
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled. Gradle and Docker keep running; other jobs may use them.');
+});
+
+test('a record for another start of the same id, or another kind, is not this cancel', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const run = await askRun(t);
+  t.state.view = withoutR1(4000, [rec('r1', { startedAt: 999 }), rec('r1', { kind: 'wait', startedAt: null, queuedAt: 1000 })]);
+  await t.poll();
+  assert.match(run.children[0].querySelector('.end-msg').textContent, /^job r1 is gone\. The queue has no record/);
+});
+
+test('the record one reading later changes the line; the 20 seconds do not start again', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const run = await askRun(t);
+  t.state.view = withoutR1(4000);
+  await t.poll();
+  assert.match(run.children[0].querySelector('.end-msg').textContent, /is gone/);
+  const timers = t.timers.filter((f) => f.name === 'clearResult').length;
+  t.state.view = withoutR1(6000, [rec('r1')]);
+  await t.poll();
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled. Everything it started has ended.');
+  assert.equal(t.timers.filter((f) => f.name === 'clearResult').length, timers, 'no new timer');
+});
+
+test('two cancelled jobs keep a line each, and one clearing leaves the other', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  await askRun(t, 'r1');
+  await askRun(t, 'r2');
+  const g = runReading(4000);
+  g.running = [];
+  g.cancels = [rec('r1'), rec('r2', { startedAt: 1500, how: 'left', left: ['node'] })];
+  t.state.view = g;
+  await t.poll();
+  const run = t.doc.getElementById('running');
+  assert.deepEqual(endMsgs(run), ['job r1 was cancelled. Everything it started has ended.', 'job r2 was cancelled, but 1 of its programs could not be ended and still run: node.']);
+  t.timers.filter((f) => f.name === 'clearResult')[0]();
+  assert.deepEqual(endMsgs(run), ['job r2 was cancelled, but 1 of its programs could not be ended and still run: node.']);
+});
+
+test('a reading that fails between the ask and the end changes nothing; the line still comes', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const run = await askRun(t);
+  t.state.view = { ok: false, error: 'x', at: null };
+  await t.poll();
+  assert.match(run.children[0].querySelector('.ctl-msg').textContent, /^Asked to cancel\./);
+  t.state.view = withoutR1(6000, [rec('r1')]);
+  await t.poll();
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled. Everything it started has ended.');
+});
+
+test('a cancelled waiting job: its command was not run; or no record; the line sits in the waiting list and is no job', async () => {
+  const t = boot(cancelReading(2000), { cancel: { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const row = t.wait.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  const gone = cancelReading(4000);
+  gone.waiting = gone.waiting.slice(1);
+  gone.cancels = [rec('w1', { kind: 'wait', startedAt: null, queuedAt: 1000 })];
+  t.state.view = gone;
+  await t.poll();
+  const line = t.wait.children[0];
+  assert.equal(line.querySelector('.end-msg').textContent, 'job w1 was cancelled. Its command was not run.');
+  assert.equal(t.wait.children.length, 2, 'the result line and the other waiting job');
+  assert.equal(t.doc.getElementById('waiting-count').textContent, '1', 'the count skips the line');
+  assert.equal(line.querySelector('.ctl-btns'), null, 'no buttons, not draggable');
+  assert.equal(line._job, undefined);
+  t.timers.filter((f) => f.name === 'clearResult').at(-1)();
+  assert.equal(t.wait.children.length, 1);
+});
+
+test('a waiting job gone with no record says so', async () => {
+  const t = boot(cancelReading(2000), { cancel: { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const row = t.wait.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  const gone = cancelReading(4000);
+  gone.waiting = gone.waiting.slice(1);
+  t.state.view = gone;
+  await t.poll();
+  assert.equal(t.wait.children[0].querySelector('.end-msg').textContent, 'job w1 is gone. The queue has no record of a cancel, so it finished on its own or its session ended.');
+});
+
+test('the answer to the cancel itself can already carry the record: the line shows at once', async () => {
+  const done = withoutR1(3000, [rec('r1')]);
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.', view: done } });
+  await t.settle();
+  const run = await askRun(t);
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled. Everything it started has ended.');
+});
+
+test('a result line is not moved over: move up on the first job leaves it below the line', async () => {
+  const t = boot(cancelReading(2000), { cancel: { ok: true, message: 'Cancelling.' }, 'move-up': { ok: true, message: 'Moved.' } });
+  await t.settle();
+  const row = t.wait.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  const gone = cancelReading(4000);
+  gone.waiting = gone.waiting.slice(1);
+  gone.waiting[0].actions = { 'move-up': act('Move up') };
+  t.state.view = gone;
+  await t.poll();
+  assert.equal(t.wait.children[0].dataset.key.startsWith('__result__'), true);
+  const w2 = t.wait.children[1];
+  await t.click(w2.querySelector('.ctl-btns button[data-act="move-up"]'));
+  assert.equal(t.wait.children[0].dataset.key.startsWith('__result__'), true, 'the line stays where the job was');
+  assert.equal(t.wait.children[1], w2);
 });

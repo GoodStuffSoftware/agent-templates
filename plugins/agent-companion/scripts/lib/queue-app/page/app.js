@@ -65,7 +65,7 @@ if (typeof document !== 'undefined') (() => {
 
   const app = { key: '', gone: false, readFailed: false, netFails: 0, failSince: null, holding: false, goneTimer: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
     controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
-    ask: null, cancelling: new Map(), stopBusy: false, stopMsg: null, runResult: null, runTimer: 0,
+    ask: null, cancelling: new Map(), stopBusy: false, stopMsg: null, results: new Map(),
     endAsk: null, endBusy: false, endMsg: null, endNotes: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, ended: new Map(), listHover: false, outOrder: null };
 
   // ---------- small helpers ----------
@@ -145,7 +145,7 @@ if (typeof document !== 'undefined') (() => {
     // The row that held the keyboard is gone: the focus goes to the next row's heading, else the one before, else the list's own heading.
     if (heldBy && !heldBy.isConnected) {
       const at = before.indexOf(heldBy);
-      const alive = (li) => li.parentNode === ul;
+      const alive = (li) => li.parentNode === ul && Boolean(li.querySelector('summary')); // a result line has no heading to take the focus
       const near = before.slice(at + 1).find(alive) || before.slice(0, at).reverse().find(alive);
       const target = near ? near.querySelector('summary') : fallback;
       if (target) { target.focus({ preventScroll: true }); return; }
@@ -693,9 +693,11 @@ if (typeof document !== 'undefined') (() => {
   function optimistic(li, name, job) {
     const ul = li.parentNode;
     const focus = document.activeElement;
-    if (name === 'move-up' && li.previousElementSibling) ul.insertBefore(li, li.previousElementSibling);
-    else if (name === 'move-down' && li.nextElementSibling) li.nextElementSibling.after(li);
-    else if (name === 'front') ul.insertBefore(li, ul.firstElementChild);
+    const jobAfter = (from, step) => { let n = step(from); while (n && isResultRow(n)) n = step(n); return n; }; // a result line is no job: moves skip it
+    const firstJob = (() => { let n = ul.firstElementChild; while (n && isResultRow(n)) n = n.nextElementSibling; return n; })();
+    if (name === 'move-up' && jobAfter(li, (n) => n.previousElementSibling)) ul.insertBefore(li, jobAfter(li, (n) => n.previousElementSibling));
+    else if (name === 'move-down' && jobAfter(li, (n) => n.nextElementSibling)) jobAfter(li, (n) => n.nextElementSibling).after(li);
+    else if (name === 'front' && firstJob) ul.insertBefore(li, firstJob);
     else if (name === 'pause') { setText(li.querySelector('.mark'), `paused by you for ${fmtSpan(PAUSE_DEFAULT_MS)}`); setHidden(li.querySelector('.mark'), false); }
     else if (name === 'resume') { setText(li.querySelector('.mark'), ''); setHidden(li.querySelector('.mark'), true); }
     if (focus && focus.isConnected) focus.focus({ preventScroll: true });
@@ -726,11 +728,12 @@ if (typeof document !== 'undefined') (() => {
     for (const b of li.querySelectorAll('button')) setBusy(b, false);
     if (name === 'cancel' || name === 'cancel-run') {
       app.ask = null;
-      if (out.ok === true) app.cancelling.set(job.id, { kind: name === 'cancel-run' ? 'running' : 'waiting', reads: 0, lastAt: app.lastGood ? app.lastGood.at : null, saw: false }); // "Asked to cancel" stays until a reading says more
-      if (out.ok === true && name === 'cancel-run') {
-        const at = app.lastGood && Array.isArray(app.lastGood.running) ? app.lastGood.running.findIndex((j) => j.id === job.id) : -1;
-        clearTimeout(app.runTimer);
-        app.runResult = { id: job.id, label: job.label || job.id, spared: [], plain: false, saw: false, text: ASKED, ok: true, at: Math.max(0, at), goneAt: null };
+      if (out.ok === true) { // "Asked to cancel" stays until a reading says more
+        const kind = name === 'cancel-run' ? 'running' : 'waiting';
+        const list = app.lastGood && Array.isArray(app.lastGood[kind]) ? app.lastGood[kind] : [];
+        const e = { kind, reads: 0, lastAt: app.lastGood ? app.lastGood.at : null, saw: false, label: job.label || job.id, at: Math.max(0, list.findIndex((j) => j.id === job.id)), startedAt: num(job.startedAt), queuedAt: num(job.queuedAt) };
+        app.cancelling.set(job.id, e);
+        dropResult(job.id); // a new ask is a new cancel
       }
     }
     let said = out.message || (out.ok ? 'Done.' : 'It could not be done.');
@@ -789,7 +792,9 @@ if (typeof document !== 'undefined') (() => {
   // Dragging by the handle. While a drag is on, new readings wait (app.deferred), so the list does not jump under the pointer.
   function dragStart(e, li) {
     if (!li._job || !li._job.canDrag || li.dataset.busy === '1') { e.preventDefault(); return; }
-    app.drag = { li, next: li.nextElementSibling };
+    let after = li.nextElementSibling;
+    while (after && isResultRow(after)) after = after.nextElementSibling;
+    app.drag = { li, next: after };
     try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', li._job.id); e.dataTransfer.setDragImage(li, 12, 12); } catch (x) { /* older browser */ }
     li.classList.add('dragging');
   }
@@ -797,7 +802,7 @@ if (typeof document !== 'undefined') (() => {
     if (!app.drag) return;
     e.preventDefault();
     const li = app.drag.li;
-    const rows = Array.from(ui.waiting.children).filter((r) => r !== li);
+    const rows = Array.from(ui.waiting.children).filter((r) => r !== li && !isResultRow(r));
     const after = rows.find((r) => { const b = r.getBoundingClientRect(); return e.clientY < b.top + b.height / 2; });
     const want = after || null;
     if (li.nextElementSibling !== want) ui.waiting.insertBefore(li, want);
@@ -810,7 +815,8 @@ if (typeof document !== 'undefined') (() => {
     li.classList.remove('dragging');
     if (!d) return;
     const dropped = e.dataTransfer && e.dataTransfer.dropEffect !== 'none';
-    const next = li.nextElementSibling;
+    let next = li.nextElementSibling;
+    while (next && isResultRow(next)) next = next.nextElementSibling; // the job it is dropped before, never a result line
     if (!dropped || next === d.next) {
       if (next !== d.next) ui.waiting.insertBefore(li, d.next);
       flushDeferred();
@@ -1005,28 +1011,13 @@ if (typeof document !== 'undefined') (() => {
     if (app.ask !== null && !waitingIds.has(app.ask) && !ids.has(app.ask)) app.ask = null;
     settleCancels(view, running, waiting, own === true);
     for (const [id, m] of Array.from(app.msgs)) if (Date.now() - m.at >= MSG_MS) app.msgs.delete(id); // a line past its time is never shown again
-    // The answer to a Cancel stays readable: in the job's row, and in a row of its own, where the job was, for 20 s after it has gone.
-    const runItems = running.slice();
-    const rr = app.runResult;
-    if (rr && ids.has(rr.id)) { // what the cancel is leaving alone is read from the last reading that still has the job
-      const mine = running.find((j) => j.id === rr.id);
-      const notes = mine && mine.control && Array.isArray(mine.control.notes) ? mine.control.notes : [];
-      rr.spared = notes.filter((t) => typeof t === 'string' && t && !/^Still running:/.test(t));
-    }
-    if (rr && !ids.has(rr.id)) {
-      if (rr.goneAt === null) {
-        // "Cancelled" only when a reading showed the job being cancelled; else it ended on its own, or too fast to be seen.
-        rr.text = rr.saw ? `${rr.label} was cancelled. ${rr.spared.length ? rr.spared.join(' ') : 'Everything it started has ended.'}` : `${rr.label} finished. It was asked to cancel, but no reading showed it being cancelled.`;
-        rr.plain = true;
-        rr.goneAt = Date.now();
-        clearTimeout(app.runTimer);
-        app.runTimer = setTimeout(clearRunResult, END_GONE_MS);
-      }
-      runItems.splice(Math.min(rr.at, runItems.length), 0, { id: RUN_RESULT_KEY, result: true });
-    }
+    // The answer to a Cancel stays readable in a row of its own, where the job was, for 20 s after it has gone.
+    const runItems = withResults(running, 'running');
+    const waitItems = withResults(waiting, 'waiting');
     const upRun = updateRow('running', now);
-    syncList(ui.running, runItems, (j) => j.id, (j) => (j.result ? makeResultRow() : makeRow('running')()), (li, j) => (j.result ? updateRunResultRow(li) : upRun(li, j)), ui.runningHead);
-    syncList(ui.waiting, waiting, (j) => j.id, makeRow('waiting'), updateRow('waiting', now), ui.waitingHead);
+    const upWait = updateRow('waiting', now);
+    syncList(ui.running, runItems, (j) => j.id, (j) => (j.result ? makeResultRow() : makeRow('running')()), (li, j) => (j.result ? updateJobResultRow(li, j.result) : upRun(li, j)), ui.runningHead);
+    syncList(ui.waiting, waitItems, (j) => j.id, (j) => (j.result ? makeResultRow() : makeRow('waiting')(j)), (li, j) => (j.result ? updateJobResultRow(li, j.result) : upWait(li, j)), ui.waitingHead);
     setText(ui.runningEmpty, 'Nothing is running.');
     setText(ui.waitingEmpty, 'Nothing is waiting.');
     setHidden(ui.runningEmpty, running.length > 0);
@@ -1040,11 +1031,20 @@ if (typeof document !== 'undefined') (() => {
   // What the readings say about the cancels that were asked: confirmed (the job shows "Cancelling"), refused or not taken up
   // (the job is there and is not being cancelled), or over (the job is gone, or a waiting one now runs).
   function settleCancels(view, running, waiting, own) {
+    const records = Array.isArray(view.cancels) ? view.cancels : [];
     for (const [id, e] of Array.from(app.cancelling)) {
       if (!own && view.at !== e.lastAt) { e.reads += 1; e.lastAt = view.at; }
       const r = running.find((j) => j.id === id);
       const w = waiting.find((j) => j.id === id);
       const say = (text) => app.msgs.set(id, { ok: false, text, at: Date.now(), act: 'cancel' });
+      const here = r || w;
+      if (here) { // where the job is, and when it began, for the result line and its record
+        const list = r ? running : waiting;
+        e.at = list.indexOf(here);
+        if (here.label) e.label = here.label;
+        if (r && num(r.startedAt) !== null) e.startedAt = r.startedAt;
+        if (w && num(w.queuedAt) !== null) e.queuedAt = w.queuedAt;
+      }
       if (e.kind === 'waiting' && r) { // it started before the cancel reached it
         app.cancelling.delete(id);
         say(`${r.label || id} is running now. It can be cancelled here.`);
@@ -1052,14 +1052,79 @@ if (typeof document !== 'undefined') (() => {
         if (e.reads >= CANCEL_READS) { app.cancelling.delete(id); say('Its ticket is still waiting. The cancel has not taken effect. You can ask again.'); }
       } else if (e.kind === 'running' && r) {
         const c = r.control && typeof r.control === 'object' ? r.control : {};
-        if (c.cancelling === true) { e.saw = true; if (app.runResult && app.runResult.id === id) app.runResult.saw = true; }
-        else if (e.saw || e.reads >= CANCEL_READS) { // it was being cancelled and is not any more, or nothing came of the ask: refused
+        if (c.cancelling === true) { // a reading confirmed it: the "asked" line has done its work
+          e.saw = true;
+          const m = app.msgs.get(id);
+          if (m && m.text === ASKED) app.msgs.delete(id);
+        } else if (e.saw || e.reads >= CANCEL_READS) { // it was being cancelled and is not any more, or nothing came of the ask: refused
           app.cancelling.delete(id);
-          if (app.runResult && app.runResult.id === id) { clearTimeout(app.runTimer); app.runResult = null; }
           say('It was not cancelled. You can ask again.');
         }
-      } else app.cancelling.delete(id); // the job is not in the lists any more
+      } else { // the job is not in the lists any more: its result line takes the place of the job
+        app.cancelling.delete(id);
+        const m = app.msgs.get(id);
+        if (m && m.text === ASKED) app.msgs.delete(id);
+        startResult(id, e);
+      }
     }
+    // A line made without a record takes the recorded text when a later reading brings the record.
+    for (const rs of app.results.values()) if (!rs.recorded) fillResult(rs, records);
+  }
+
+  // ---------- the result line of a cancel ----------
+
+  const RESULT_PREFIX = '__result__:';
+  const isResultRow = (n) => Boolean(n) && typeof n.dataset.key === 'string' && n.dataset.key.startsWith(RESULT_PREFIX);
+  const andMore = (names, more) => (more > 0 ? [...names, `${more} more`] : names);
+  const nameList = (names) => (names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0] || '');
+  const cleanNames = (x) => (Array.isArray(x) ? x.filter((n) => typeof n === 'string' && n) : []);
+
+  function startResult(id, e) {
+    const rs = { id, kind: e.kind, label: e.label, at: e.at, startedAt: e.startedAt, queuedAt: e.queuedAt, text: '', ok: false, recorded: false, timer: 0 };
+    fillResult(rs, []);
+    rs.timer = setTimeout(function clearResult() { dropResult(id, rs); if (app.deferred) return; if (app.lastGood) renderQueue(app.lastGood); }, END_GONE_MS);
+    app.results.set(id, rs);
+  }
+  // The record of this cancel: same id, same kind, same start (or queued) time. Without one the line says only that the job is gone.
+  function fillResult(rs, records) {
+    const kind = rs.kind === 'running' ? 'run' : 'wait';
+    const rec = records.find((c) => c && c.id === rs.id && c.kind === kind && (kind === 'run' ? c.startedAt === rs.startedAt : c.queuedAt === rs.queuedAt));
+    if (!rec) {
+      rs.text = `${rs.label} is gone. The queue has no record of a cancel, so it finished on its own or its session ended.`;
+      rs.ok = false;
+      return;
+    }
+    rs.recorded = true;
+    const spared = cleanNames(rec.spared);
+    const left = cleanNames(rec.left);
+    const sparedMore = Number.isInteger(rec.sparedMore) ? rec.sparedMore : 0;
+    const leftMore = Number.isInteger(rec.leftMore) ? rec.leftMore : 0;
+    const sparedText = spared.length + sparedMore > 0
+      ? (spared.length === 1 && sparedMore === 0 ? `${spared[0]} keeps running; other jobs may use it.` : `${nameList(andMore(spared, sparedMore))} keep running; other jobs may use them.`)
+      : '';
+    if (rs.kind === 'waiting') { rs.text = `${rs.label} was cancelled. Its command was not run.`; rs.ok = true; return; }
+    if (rec.how === 'left' && left.length + leftMore > 0) {
+      rs.text = `${rs.label} was cancelled, but ${left.length + leftMore} of its programs could not be ended and still run: ${nameList(andMore(left, leftMore))}.${sparedText ? ` ${sparedText}` : ''}`;
+      rs.ok = false;
+      return;
+    }
+    rs.text = `${rs.label} was cancelled. ${sparedText || 'Everything it started has ended.'}`;
+    rs.ok = true;
+  }
+  function dropResult(id, only) {
+    const rs = app.results.get(id);
+    if (!rs || (only && rs !== only)) return;
+    clearTimeout(rs.timer);
+    app.results.delete(id);
+  }
+  // The list with the result lines of that kind put where their jobs were. They are no jobs: only the real list is counted.
+  function withResults(list, kind) {
+    const out = list.slice();
+    for (const rs of Array.from(app.results.values()).filter((x) => x.kind === kind).sort((a, b) => a.at - b.at)) {
+      if (list.some((j) => j.id === rs.id)) { dropResult(rs.id); continue; } // the job is back: no line for it
+      out.splice(Math.min(rs.at, out.length), 0, { id: `${RESULT_PREFIX}${kind}:${rs.id}`, result: rs });
+    }
+    return out;
   }
 
   // ---------- rendering: outside the queue ----------
@@ -1420,19 +1485,12 @@ if (typeof document !== 'undefined') (() => {
     return app.listHover || Array.from(ui.groups.querySelectorAll('details')).some((d) => d.open);
   }
 
-  const RUN_RESULT_KEY = '__run-result__';
-  function updateRunResultRow(li) {
+  function updateJobResultRow(li, rs) {
     const msg = li.querySelector('.end-msg');
-    const rr = app.runResult;
-    setText(msg, rr ? rr.text : '');
-    msg.dataset.ok = rr && rr.ok ? '1' : '0';
-    msg.dataset.plain = rr && rr.plain ? '1' : '0'; // no "Done:" in front: the line says what became of the job
-    setHidden(msg, !rr);
-  }
-  function clearRunResult() {
-    clearTimeout(app.runTimer);
-    app.runResult = null;
-    if (app.lastGood) renderQueue(app.lastGood, true);
+    setText(msg, rs.text);
+    msg.dataset.ok = rs.ok ? '1' : '0';
+    msg.dataset.plain = '1'; // no "Done:" in front: the line says what became of the job
+    setHidden(msg, false);
   }
   function makeResultRow() {
     const li = el('li', 'row end-row');
