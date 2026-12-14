@@ -20,7 +20,8 @@ import { claudeDir, stateRootPath, opt, hookTimingFiles } from '../hooks/lib/con
 import * as S from '../hooks/lib/release-watch-state.mjs';
 import { isDesignedDeny, isStructuredRefusal, hookFailureKind, normalizeSignature } from '../hooks/lib/designed-denies.mjs';
 import { unitsPerPercent } from '../hooks/lib/plan-allowance.mjs';
-import { STATUS_LINE_RE, createEvidence, plannedHandoff, plannedFinal } from '../hooks/lib/handoff-final.mjs';
+import { isAutoRecord } from '../hooks/lib/handoff-file.mjs';
+import { STATUS_LINE_RE, createEvidence, plannedHandoff, plannedFinal, nameOf } from '../hooks/lib/handoff-final.mjs';
 
 // Session ids that only the install's live check writes (it feeds the guards invented commands and logs the denials). Exact ids, nothing guessed.
 export const SYNTHETIC_SESSIONS = new Set(['live-check']);
@@ -419,9 +420,17 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     if (r.limit === 'hard' && r.action === 'deny') e.hard = true;
     stopRows.set(String(r.agent_id), e);
   }
+  // 0.36.21: handoff files the SubagentStop hook found changed during the worker's run (handoff-file.jsonl), by agent id: lowercase file names. Only a stored row counts, so an
+  // older run (no row) is judged by its transcript alone and a later change or deletion of the file never alters the answer.
+  const fileProof = new Map();
+  for (const r of rd('handoff-file')) {
+    if (!r || !r.agent_id || r.changed !== true || typeof r.path !== 'string' || isAutoRecord(r.path) || !(ts(r) <= nowMs)) continue;
+    const k = String(r.agent_id); if (!fileProof.has(k)) fileProof.set(k, new Set()); fileProof.get(k).add(nameOf(r.path));
+  }
   // 0.36.20: the last change of the handoff limits (see limitChange); the context and units baselines start after it.
   const limChange = limitChange(rd('handoff-limit'), nowMs);
   for (const fp of pick) {
+    const proven = fileProof.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]) || new Set();
     let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
     let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let planned = false; const reps = []; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
     // The state at the start of this check's window (W0): was a status already given, was the last action a background job, when was the last record. A worker not final then is counted by the check it ends in.
@@ -487,7 +496,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
             txt = tx; const m = STATUS_LINE_RE.exec(tx); const tg = m ? null : tagStatus(tx);
             if (m || tg) { stLine = m ? m[1].toLowerCase() : tg; if (!(tm >= W0)) stBefore = true; }
             // Every report is kept with its reading; plannedFinal (hooks/lib/handoff-final.mjs) decides at the end whether the handoff is the worker's ending.
-            reps.push({ len: tx.length, st: m ? m[1].toLowerCase() : tg, pl: plannedHandoff(tx, { own: ev.writtenMd, brief: ev.briefNames, needOwn: true }), seq: ev.length });
+            reps.push({ len: tx.length, st: m ? m[1].toLowerCase() : tg, pl: plannedHandoff(tx, { own: proven.size ? new Set([...ev.writtenMd, ...proven]) : ev.writtenMd, brief: ev.briefNames, needOwn: true }), seq: ev.length });
           }
         }
         if (b.type === 'tool_result' && b.is_error) {
@@ -517,7 +526,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     const sr = stopRows.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]);
     const stopRow = !!(sr && sr.stop && !sr.hard);
     // 0.36.20: planned = the handoff is the worker's ending, the worker wrote the file itself, and it declared the file or met a handoff limit (plannedFinal).
-    planned = plannedFinal({ status: status0, reports: reps, hitLimit: !!(sr && sr.limit), ev });
+    planned = plannedFinal({ status: status0, reports: reps, hitLimit: !!(sr && sr.limit), ev, proven });
     WRall.push({ w, carry, acts, first, last: lastT || first, tu, planned, sigs, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, stopped: !!stopRow, status: status0 || (fin && !waiting ? 'none' : 'running') });
   }
   // Hook outages in the check window (0.31.84): workers that ran while the hooks were down are left out of the worker metrics below; usage keeps them.

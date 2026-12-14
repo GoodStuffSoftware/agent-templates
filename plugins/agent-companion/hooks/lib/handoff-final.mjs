@@ -281,6 +281,26 @@ export function plannedHandoff(msg, { own = new Set(), brief = new Set(), exists
   return best ? { path: best, form: 'named' } : null;
 }
 
+// The path a final message DECLARES as its handoff (0.36.21): the exact "DONE: partial, handoff at <path>" words or a "Handoff:" / "Handoff at" label (forms 1 and 2),
+// never a path that only appears in the text. The last valid line wins. Same status rule as plannedHandoff (a done, blocked or failed report names none; the label
+// form needs a partial STATUS line). Returns the path as written (cleaned), else null. The SubagentStop hook stats this file (lib/handoff-file.mjs).
+export function declaredHandoffPath(msg) {
+  const text = String(msg || '');
+  const st = statusOf(text);
+  if (st && st !== 'partial') return null;
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = DONE_LINE_RE.exec(lines[i].trim());
+    if (m && nameOf(clean(m[1])).endsWith('.md')) return clean(m[1]);
+  }
+  if (st !== 'partial') return null;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = LABEL_LINE_RE.exec(lines[i].trim());
+    if (m) { const p = clean(m[1] || m[2]); if (nameOf(p).endsWith('.md')) return p; }
+  }
+  return null;
+}
+
 // release-watch's count (0.36.20): is this partial worker a planned handoff? A stricter reading than the hook's notice. The handoff must be the worker's ending:
 //   A. The worker's last report declares the handoff (the exact DONE words or a "Handoff:" label: a report whose plannedHandoff form is exact or declared) and the
 //      worker wrote or extended that file itself: planned, also when it ran a test or tidied up between the write and the report. What undoes it is work (isWorkCall)
@@ -291,12 +311,14 @@ export function plannedHandoff(msg, { own = new Set(), brief = new Set(), exists
 //      record alone, or a file it only names, is not enough).
 // status: the worker's final status. reports: [{ len, st, pl, seq }] in order: pl = plannedHandoff(text, { own: ev.writtenMd, brief, needOwn: true }) at that time,
 // seq = ev.length at that time (the calls made before the report; calls with an index of seq or more came after it).
-export function plannedFinal({ status, reports, hitLimit, ev }) {
+// proven (0.36.21): lowercase file names the SubagentStop hook found changed during the worker's run (lib/handoff-file.mjs, row in handoff-file.jsonl). It stands
+// in for the transcript's own write proof of a declared file (a write by a script the transcript patterns do not know); work after the report still undoes it.
+export function plannedFinal({ status, reports, hitLimit, ev, proven = null }) {
   if (status !== 'partial') return false;
   let ci = -1;
   for (let i = reports.length - 1; i >= 0; i--) { const f = reports[i].pl && reports[i].pl.form; if (f === 'exact' || f === 'declared') { ci = i; break; } }
   if (ci >= 0) {
-    if (ev.lastWrite([nameOf(reports[ci].pl.path)]) < 0) return false;
+    if (ev.lastWrite([nameOf(reports[ci].pl.path)]) < 0 && !(proven && proven.has(nameOf(reports[ci].pl.path)))) return false;
     if (ev.workAfter(reports[ci].seq - 1) > 0) return false;
   } else {
     if (!hitLimit || ev.written.size === 0) return false;
