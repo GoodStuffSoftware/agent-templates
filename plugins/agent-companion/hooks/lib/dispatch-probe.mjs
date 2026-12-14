@@ -71,12 +71,14 @@ const NOOP = Object.freeze({ end() {}, stop() {}, fire() {} });
 /**
  * Start watching this dispatcher run. `status()` returns [{ id, started, ms, outcome }] (lib/dispatch-run.mjs handlerProgress).
  * Returns { end(run), stop() }; both are safe to call when nothing was written. Never throws.
- * Test seams: slowMs, env, status, entryTimeout.
+ * Test seams: slowMs, env, status, entryTimeout, payload, t0 (the performance.now() reading that counts as the start of the run).
  */
-export function startProbe({ event = '', group = '', env = process.env, status = () => [], slowMs = SLOW_MS, entryTimeout = entryTimeoutSeconds, payload = null } = {}) {
+export function startProbe({ event = '', group = '', env = process.env, status = () => [], slowMs = SLOW_MS, entryTimeout = entryTimeoutSeconds, payload = null, t0 = 0 } = {}) {
   if (String((env && env.AC_SLOW_HOOK_RECORD) ?? '') === '0') return NOOP;
   try {
+    if (!Number.isFinite(slowMs)) slowMs = SLOW_MS;
     const id = `${process.pid}-${Math.round(performance.timeOrigin)}`;
+    const wall = () => performance.now() - t0; // time since the run began: Node's own start for the dispatcher (t0 = 0)
     let maxLate = 0;
     let last = performance.now();
     let written = false;
@@ -112,7 +114,7 @@ export function startProbe({ event = '', group = '', env = process.env, status =
       if (written) return;
       written = true;
       try {
-        const lateNow = now - last - TICK_MS;
+        const lateNow = performance.now() - last - TICK_MS;
         const t = performance.now();
         let text = '';
         try { text = readFileSync(PLUGIN_JSON, 'utf8'); } catch { /* the time is still the time */ }
@@ -132,13 +134,13 @@ export function startProbe({ event = '', group = '', env = process.env, status =
         writeRecord(env, rec);
         // The hook's own limit comes next: the handlers still running 500 ms before it are the ones that get cut off.
         const limitS = entryTimeout(event, group);
-        const delay = limitS * 1000 - CUTOFF_LEAD_MS - performance.now();
+        const delay = limitS * 1000 - CUTOFF_LEAD_MS - wall();
         if (limitS > 0 && delay > 0) {
           cutoffTimer = setTimeout(() => {
             try {
               const q = pendingNow();
               if (!q.running.length) return;
-              const c = base('cutoff', performance.now());
+              const c = base('cutoff', wall());
               c.limit_s = limitS;
               c.running = q.running.slice(0, 16);
               writeRecord(env, c);
@@ -149,17 +151,17 @@ export function startProbe({ event = '', group = '', env = process.env, status =
       } catch { /* fail open */ }
     }
 
-    const wd = setTimeout(() => probe(performance.now()), Math.max(0, slowMs - performance.now()));
+    const wd = setTimeout(() => probe(wall()), Math.max(0, slowMs - wall()));
     wd.unref();
 
     const stop = () => { clearInterval(tick); clearTimeout(wd); if (cutoffTimer) clearTimeout(cutoffTimer); };
     return {
       stop,
-      fire() { probe(performance.now()); },
+      fire() { probe(wall()); },
       /** After the reply: `run` is the dispatch result. Writes the end record when the run was slow or a handler was cut off. */
       end(run, { forced = false } = {}) {
         try {
-          const now = performance.now();
+          const now = wall();
           const results = (run && Array.isArray(run.results)) ? run.results : [];
           const cut = results.filter((r) => r && (r.outcome === 'timeout' || (r.outcome === 'crash' && r.reason === 'deadline'))).map((r) => r.id);
           const hitDeadline = !!(run && run.deadlineHit);

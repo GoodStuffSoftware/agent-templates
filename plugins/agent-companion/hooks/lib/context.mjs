@@ -3593,12 +3593,47 @@ export function hookTimingFiles(dir) {
   for (let n = HOOK_TIMING_GENERATIONS; n >= 0; n--) out.push(join(dir, hookTimingGen(n)));
   return out;
 }
+// The daily summary (telemetry/hook-slow-daily.json, hooks/lib/hook-slow-daily.mjs) counts each rotated file once, in the release
+// watch tick or `node scripts/hook-timing.mjs`, never here: reading and counting one full file takes about 50 ms. What a rotation
+// does is one small read: if the oldest file (about to be overwritten) is not counted yet, rename it to hook-timing.parked.<n>.jsonl
+// (at most 3 at a time) so the next count still finds it. A file is told apart by its first line (the same key as fileKey() in
+// hook-slow-daily.mjs; a test keeps the two equal). Every failure is swallowed and the shift below goes on.
+function parkOldestUncounted(dir) {
+  try {
+    const oldest = join(dir, hookTimingGen(HOOK_TIMING_GENERATIONS));
+    let fd = null; let key = null;
+    try {
+      fd = openSync(oldest, 'r');
+      const buf = Buffer.alloc(1024);
+      const n = readSync(fd, buf, 0, 1024, 0);
+      if (n > 0) key = buf.toString('utf8', 0, n).split('\n')[0].slice(0, 200) || null;
+    } finally { if (fd !== null) closeSync(fd); }
+    if (key === null) return;
+    // The summary's first line lists the files counted; one 16 KiB read, the rows after it are never parsed here.
+    let counted = false;
+    let sfd = null;
+    try {
+      sfd = openSync(join(dir, 'hook-slow-daily.json'), 'r');
+      const sb = Buffer.alloc(16384);
+      const sn = readSync(sfd, sb, 0, 16384, 0);
+      const st = sb.toString('utf8', 0, sn);
+      const cut = st.indexOf('\n');
+      if (cut > 0) counted = JSON.parse(st.slice(0, cut)).folded.includes(key);
+    } catch { /* no summary yet, or unreadable: not counted */ } finally { if (sfd !== null) { try { closeSync(sfd); } catch { /* closed */ } } }
+    if (counted) return;
+    for (let n = 1; n <= 3; n++) {
+      const p = join(dir, `hook-timing.parked.${n}.jsonl`);
+      if (!existsSync(p)) { renameSync(oldest, p); return; }
+    }
+  } catch { /* no oldest file, or a racing process: the shift decides */ }
+}
 // Rotate when the live file is full. Same rename semantics as before (renameSync over the target); a failure, a missing file or
 // a racing process that already rotated is swallowed. The size is read right before the shift.
 function rotateHookTiming(dir) {
   const file = join(dir, HOOK_TIMING_FILE);
   try {
     if (statSync(file).size < HOOK_TIMING_MAX_BYTES) return;
+    parkOldestUncounted(dir);
     for (let n = HOOK_TIMING_GENERATIONS - 1; n >= 1; n--) {
       try { renameSync(join(dir, hookTimingGen(n)), join(dir, hookTimingGen(n + 1))); } catch { /* generation not there yet */ }
     }

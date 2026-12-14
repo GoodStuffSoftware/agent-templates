@@ -20,6 +20,7 @@ import { readLinesCounted, unreadNote } from './lib/read-lines.mjs';
 import { pathToFileURL } from 'node:url';
 import { claudeDir, stateRootPath, opt, hookTimingFiles, pluginVersion } from '../hooks/lib/context.mjs';
 import * as S from '../hooks/lib/release-watch-state.mjs';
+import { foldHookTimingDaily } from '../hooks/lib/hook-slow-daily.mjs';
 import { isDesignedDeny, isStructuredRefusal, hookFailureKind, normalizeSignature } from '../hooks/lib/designed-denies.mjs';
 import { unitsPerPercent } from '../hooks/lib/plan-allowance.mjs';
 import { STATUS_LINE_RE, createEvidence, plannedHandoff, plannedFinal, nameOf, usableProof } from '../hooks/lib/handoff-final.mjs';
@@ -1436,6 +1437,8 @@ function tickBody({ at, installed, holdMinutes, run: analyzeFn, standingRun }, i
   const res = { ran: false, checks: [], flagged: [], held: false, installed: false, verdict: null };
   try {
     const P = S.paths();
+    // The daily per-handler summary of hook times (0.36.21): counts the rotated timing files not counted yet. Here, off the hook path; it never changes the tick.
+    try { foldHookTimingDaily(join(stateRootPath(), 'telemetry')); } catch { /* a summary never breaks the tick */ }
     if (S.removeIgnoredHold({ at, by: 'tick' })) res.ignoredHoldRemoved = true; // a hold file the check did not write is ignored everywhere; the tick removes it (a copy is kept beside it)
     const mig = migrateFlag({ at, run: analyzeFn });
     if (mig) res.migrated = mig;

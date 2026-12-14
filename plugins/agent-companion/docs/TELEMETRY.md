@@ -578,6 +578,28 @@ The dispatcher also writes one row per run with `hook: "dispatch"`. It has the c
 
 **Cut-off notice rows (0.36.16).** When a later dispatcher finds a PreToolUse dispatcher that was killed before it replied, the tool call ran without those checks. The sweep queues one notice for that session (and agent) in `state/runaway-queue/<sid>[.agent-<id>].cutoff.jsonl` and writes a row with `hook: "cutoff-notice"`, `handler: "cutoff-notice"`, `outcome: "queued"`, `event` and `tool` of the cut call, `chars` the notice length and `wall_ms` 0. The next PostToolUse of that session or agent delivers it (`hooks/advisory-b.mjs`) and writes a second row, `outcome: "delivered"`. The notice names the hook, the tool and a redacted 60-character head of the command, and says it was stopped after N seconds by a stall or an abort. A `queued` with no `delivered` is a session that made no further tool call. Counting `outcome: "aborted"` rows still counts every killed or aborted dispatcher; the cut-off rows count the notices.
 
+### `slow-hook.jsonl` and `hook-slow-daily.json`: slow hook runs (0.36.21)
+
+When the dispatcher takes over 2 seconds, or ends a handler at its time-out, the time was spent waiting, not computing. Two causes fit: waiting on file access (disk, antivirus), or waiting for the processor or for memory. `slow-hook.jsonl` keeps what is needed to tell them apart, for slow runs only. A fast run writes nothing, starts no process, and costs a few microseconds (one 50 ms timer, cleared at the end; timed in-process, 0.002 ms a run). The dispatcher's reply and exit code are the same with or without it, and every failure of the record is silent. `AC_SLOW_HOOK_RECORD=0` switches it off. Bounded: at 256 KiB the file moves to `slow-hook.1.jsonl` (about 1,000 records each).
+
+| `kind` | when it is written | fields beyond the common ones |
+|---|---|---|
+| `probe` | the run reaches 2 s and is still going (from a timer in the main thread; handlers run in worker threads or child processes) | `timer_late_ms` (the worst lateness of a 50 ms timer so far), `file_ms` (one read of a small file, timed), `cpu_ms`, `free_mb`, `total_mb`, `load1` (not on Windows), `running` (handlers still going), `slowest` (the slowest finished handler) |
+| `cutoff` | 500 ms before the hook's own time-out, if handlers are still running | `limit_s`, `running`: the handlers Claude Code is about to kill. Its kill leaves no code behind, so this is the only record of what was cut off |
+| `end` | after the reply, for a run over 2 s or with a handler ended at its time-out | `slowest` (`handler`, `ms`), `cutoff` (handlers ended at their time-out), `deadline` and `forced` when set |
+
+Every record has `at`, `kind`, `id` (one per dispatcher run: the three kinds of one run share it), `version`, `event`, `group`, `session_id` and `wall_ms` (since the process started). An example probe:
+
+```json
+{"at":"2026-12-14T10:00:02.015Z","kind":"probe","id":"4120-1765706400000","version":"0.36.21","event":"PreToolUse","group":null,"session_id":"…","wall_ms":2003.2,"timer_late_ms":4.1,"file_ms":412.6,"cpu_ms":310.5,"free_mb":9120,"total_mb":65400,"running":["pretooluse.bash-tail"],"slowest":{"handler":"pretooluse.spawn-guard","ms":380.2}}
+```
+
+How the two causes are told apart. The timer and the read are both in the main thread, which is free while handlers run elsewhere. A slow read (`file_ms` 50 or more) with a timely timer (`timer_late_ms` under 100) is waiting on files. A late timer with a quick read is waiting for the processor or memory. Both slow, neither slow, or a run with no probe (the main thread was blocked, so only the `end` record exists) is unclear. `node scripts/hook-timing.mjs` prints one line with the three counts for its window.
+
+`hook-slow-daily.json` keeps one row per day, plugin version and handler, so versions can be compared after `hook-timing.jsonl` (about 5 hours) has rolled over: `[day, version, handler, runs, runs over 2 s, time-outs, slowest ms]`, 60 days, a few hundred kilobytes at most. The dispatcher's own rows count under the handler name `(dispatch)`, and a dispatcher found aborted counts as a time-out there. It is built from the rotated timing files, each counted once (told apart by its first line, so a file moving from `.1` to `.2` is not counted again), about an hour after its rows were written. The live file is not counted.
+
+Who builds it. Never a hook: counting one full timing file takes about 50 ms, so a hook only checks, at rotation, that the file it is about to overwrite is already counted, and when it is not, renames it to `hook-timing.parked.<n>.jsonl` (at most 3 at a time) so no row is lost. The release watch tick (every 10 minutes) and `node scripts/hook-timing.mjs` do the counting, take a lock (`hook-slow-daily.lock`, taken over after 30 s) so two processes never write at once, replace the summary as a whole, and remove the parked files they counted. No new scheduled job. Without either running, up to 3 parked files wait and a fourth rotation drops the oldest, as before.
+
 ### `memory-search.jsonl`: one record per memory search
 
 Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time memory brief, which calls the engine in-process). A write failure is silent and never changes the output or exit code. Read with `node scripts/memory-search.mjs stats [--since 7d]`.
