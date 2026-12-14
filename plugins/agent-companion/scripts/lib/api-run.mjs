@@ -215,13 +215,19 @@ export const softUsdNote = (softUsd) => `passed the $${Number(softUsd).toFixed(2
 // Append the slow-review row to state/long-runs.jsonl (the schema of hooks/lib/long-run.mjs). Written for both soft
 // limits, 8 minutes and the soft spend limit; for the spend limit `notes` (what it passed) go into the description, which is
 // what the scout's `long-runs.mjs` listing shows. Returns the row, or null when the log could not be written. Never throws.
-export async function logSlowReview({ meta = '', turns = 0, startedAt = Date.now(), now = Date.now(), logRow = null, notes = [] } = {}) {
+// `reason` ('slow' or 'spend') is what made the row; `usd`, `softUsd` and `slowMs` (the spend so far and the two limits in force) are
+// kept on it so scripts/long-runs.mjs can tell a spend-only, a slow-only and a both row apart.
+export async function logSlowReview({ meta = '', turns = 0, startedAt = Date.now(), now = Date.now(), logRow = null, notes = [], reason = null, usd = null, softUsd = null, slowMs = null } = {}) {
   try {
     const row = {
       ts: new Date(now).toISOString(), sessionId: null, agentId: `api-review-${process.pid}-${startedAt}`, agentType: 'api-review',
       steps: turns, startedAt: new Date(startedAt).toISOString(), durationMin: Math.round(((now - startedAt) / 60000) * 10) / 10,
       description: `${String(meta || 'review')}${notes.length ? ` [${notes.join('; ')}]` : ''}`.slice(0, 200), transcriptPath: null,
     };
+    if (reason) row.reason = reason;
+    if (Number.isFinite(usd)) row.costUsd = Math.round(usd * 10000) / 10000;
+    if (Number.isFinite(softUsd)) row.softUsd = softUsd;
+    if (Number.isFinite(slowMs)) row.slowMin = Math.round((slowMs / 60000) * 10) / 10;
     const log = logRow || (await import('../../hooks/lib/long-run.mjs')).logLongRun;
     log(row);
     return row;
@@ -296,7 +302,7 @@ export async function runApi({
       if (slowLogged || clock() - startedAt < slowMs) return;
       slowLogged = true;
       notes.push(slowNote(Math.round(slowMs / 6000) / 10));
-      await logSlowReview({ meta, turns: turnCount, startedAt, now: clock(), logRow });
+      await logSlowReview({ meta, turns: turnCount, startedAt, now: clock(), logRow, reason: 'slow', usd, softUsd, slowMs });
     };
     let turns = 0;
     let last = null;
@@ -367,7 +373,7 @@ export async function runApi({
       last = j;
       if (usd >= softUsd && !notes.some((n) => n.startsWith('passed the $'))) {
         notes.push(softUsdNote(softUsd)); // also a long-runs row, so the scout lists the review (unless the slow row below already is one)
-        await logSlowReview({ meta, turns: turnCount, startedAt, now: clock(), logRow, notes: [`${notes[notes.length - 1]}: $${usd.toFixed(2)} after ${turnCount} turn(s)`] });
+        await logSlowReview({ meta, turns: turnCount, startedAt, now: clock(), logRow, reason: 'spend', usd, softUsd, slowMs, notes: [`${notes[notes.length - 1]}: $${usd.toFixed(2)} after ${turnCount} turn(s)`] });
       }
       const content = Array.isArray(j.content) ? j.content : [];
       const uses = content.filter((b) => b && b.type === 'tool_use');
