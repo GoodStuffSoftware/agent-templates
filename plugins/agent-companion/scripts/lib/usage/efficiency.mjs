@@ -18,6 +18,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, statSync, openSync, readSync, closeSync, existsSync, readdirSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
+import { readLines } from '../read-lines.mjs';
 import { unitsFromTokens } from './facts.mjs';
 import { r4 } from './report.mjs';
 import { MAX_UNREAD_LISTED } from './incomplete.mjs';
@@ -197,29 +198,17 @@ export function compactionRecords(buf) {
 
 export const TRANSCRIPT_CHUNK_BYTES = 8 * 1024 * 1024;
 
-// compactionRecords over a file of any size: it is read `chunkBytes` at a time and the BYTES are cut at the last newline of each chunk,
-// so a record is never split, a multi-byte character is never torn and a line longer than a chunk is joined once its end is found.
-// Memory: one chunk plus the longest line. Throws when the file cannot be read (the caller counts it, never as zero compactions).
+// compactionRecords over a file of any size: the shared line reader (scripts/lib/read-lines.mjs) reads it `chunkBytes` at a time, so a
+// record is never split and a multi-byte character is never torn. Memory: one chunk plus the longest line.
+// Throws when the file cannot be read (the caller counts it, never as zero compactions).
 export function compactionRecordsOfFile(path, { chunkBytes = TRANSCRIPT_CHUNK_BYTES } = {}) {
-  const size = Math.max(1, Math.floor(Number(chunkBytes)) || TRANSCRIPT_CHUNK_BYTES);
   const out = [];
-  const fd = openSync(path, 'r');
-  try {
-    const buf = Buffer.allocUnsafe(size);
-    let carry = []; // pieces of the unfinished last line (copies: buf is reused)
-    for (;;) {
-      const n = readSync(fd, buf, 0, size, null);
-      if (n <= 0) break;
-      const view = buf.subarray(0, n);
-      const nl = view.lastIndexOf(10);
-      if (nl < 0) { carry.push(Buffer.from(view)); continue; }
-      const head = view.subarray(0, nl + 1);
-      out.push(...compactionRecords(carry.length ? Buffer.concat([...carry, head]) : head));
-      carry = nl + 1 < n ? [Buffer.from(view.subarray(nl + 1))] : [];
-    }
-    if (carry.length) out.push(...compactionRecords(Buffer.concat(carry)));
-  } finally {
-    try { closeSync(fd); } catch { /* nothing left to do */ }
+  for (const line of readLines(path, { chunkBytes })) {
+    if (!line.includes('"subtype":"compact_boundary"')) continue;
+    try {
+      const j = JSON.parse(line);
+      if (j && j.type === 'system' && j.subtype === 'compact_boundary') out.push(j);
+    } catch { /* torn line */ }
   }
   return out;
 }

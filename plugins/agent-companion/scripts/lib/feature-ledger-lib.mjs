@@ -7,7 +7,7 @@
 import { readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, sep, basename } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readLines, unreadNote } from './read-lines.mjs';
+import { readLines, readLinesCounted, unreadNote } from './read-lines.mjs';
 import { REGISTRY, BENEFIT_SOURCE_KEYS, featureOfHook, featureOfGuard, retiredFeatureOfHook } from './feature-registry.mjs';
 import { readGrants } from './resource-rules.mjs';
 import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
@@ -93,11 +93,11 @@ export function deprecationVerdict(statuses, { infrastructure = false } = {}) {
 
 // ---- readers ---------------------------------------------------------------------------------------------------
 
-export function readJsonl(file, timeKey, since, until) {
+// Read line by line, whatever the size. A missing file is no rows; a file that cannot be read to its end is added to `unread` (when
+// given, { file, why }) and the rows read before the error stand.
+export function readJsonl(file, timeKey, since, until, unread = null) {
   const out = [];
-  let text = '';
-  try { text = readFileSync(file, 'utf8'); } catch { return out; }
-  for (const l of text.split('\n')) {
+  for (const l of readLinesCounted(file, { unread })) {
     if (!l) continue;
     let r; try { r = JSON.parse(l); } catch { continue; }
     const t = Date.parse(r[timeKey] || r.at || r.ts || '');
@@ -1206,8 +1206,8 @@ export function collectGrants(dir, since, until, info = null) {
 // Holdout rows: the rows inside the window, plus the first row ever of each (feature, session) that has one inside it. A session is put in
 // its arm at that first row, and a resumed session writes a new row at each start, so the window would otherwise move the assignment
 // to the resume (trialView tests the session against it). A session with no row inside the window is not read.
-export function collectHoldoutRows(dir, since, until) {
-  const all = readJsonl(join(dir, 'holdout.jsonl'), 'at', -Infinity, until).filter((r) => r.v === 2);
+export function collectHoldoutRows(dir, since, until, unread = null) {
+  const all = readJsonl(join(dir, 'holdout.jsonl'), 'at', -Infinity, until, unread).filter((r) => r.v === 2);
   const key = (r) => `${r.feature}\u0000${r.session_id}`;
   const firstOf = new Map(); const inside = new Set();
   for (const r of all) { if (!firstOf.has(key(r))) firstOf.set(key(r), r); if (r._t >= since) inside.add(key(r)); }
@@ -1217,12 +1217,13 @@ export function collectHoldoutRows(dir, since, until) {
 }
 
 // grantsDir: where the resource queue keeps grants.jsonl (ci-budget's budgetDir(); the CLI passes it); defaults to the telemetry dir.
-export async function collectTelemetry(dir, since, until, { grantsDir = dir } = {}) {
-  const rd = (f, k) => readJsonl(join(dir, f), k, since, until);
+// unread: an array that collects { file, why } for each log that could not be read to its end (the CLI says it with unreadNote).
+export async function collectTelemetry(dir, since, until, { grantsDir = dir, unread = null } = {}) {
+  const rd = (f, k) => readJsonl(join(dir, f), k, since, until, unread);
   const grantsInfo = {};
   return {
     denials: rd('denials.jsonl', 'at'), bashTail: rd('bash-tail.jsonl', 'at'), readDedupe: rd('read-dedupe.jsonl', 'at'),
-    holdout: collectHoldoutRows(dir, since, until), subagentContext: rd('subagent-context.jsonl', 'at'),
+    holdout: collectHoldoutRows(dir, since, until, unread), subagentContext: rd('subagent-context.jsonl', 'at'),
     ...Object.fromEntries(TELEMETRY_FILES.map(([key, file]) => [key, rd(file, 'at')])),
     resourceGrants: collectGrants(grantsDir, since, until, grantsInfo), resourceGrantsCoverage: grantsInfo,
   };
