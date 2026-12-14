@@ -11,7 +11,7 @@
 //   <key>.b-<batch>.aN.json      handed over in batch <batch>, delivery not yet confirmed     spill-<batch>.txt   text that did not fit
 //
 // Delivery (handed over once, never lost): a hand-over first renames the files it includes to the in-flight name, then prints. The text's
-// first line carries the batch id. At the next prompt that runs, takeHeld() looks for "batch <id>" in the lead's transcript, from the size it had at the hand-over (stored in the claimed name, about 1 MB forward; the last 1 MB when none is stored, the file is another or smaller)
+// first line carries the batch id. At the next prompt that runs, takeHeld() looks for "batch <id>" in the lead's transcript, from the size it had at the hand-over (stored in the claimed name, up to 8 MB forward; the last 1 MB when none is stored, the file is another or smaller)
 // (Claude Code records hook context there as an attachment row of type hook_additional_context). Found: the files are deleted, never
 // handed over again. Not found (another plugin's hook blocked that prompt, or the process died after printing): the files go back to
 // pending and are handed over again in the next batch. A notice that stays unconfirmed MAX_ATTEMPTS times is dropped and logged, so a
@@ -37,6 +37,9 @@ export const MAX_CLAIM = 40;
 export const HELD_TTL_MS = 14 * 86400000;
 const TMP_TTL_MS = 3600000;
 const CONFIRM_TAIL_BYTES = 1024 * 1024;
+// Reading forward from the stored size: the prompt's own row comes first there and can be several MB (pasted images), so the
+// hook-context row after it must still be reached. The fallback to the last 1 MB keeps CONFIRM_TAIL_BYTES.
+const CONFIRM_FORWARD_BYTES = 8 * 1024 * 1024;
 const PAUSED_SUMMARY = 'is waiting on its own background work';
 const LOG_SCHEMA = 2;
 
@@ -134,7 +137,7 @@ function transcriptMark(transcriptPath) {
 }
 
 /**
- * The text to search for one claimed file: from the stored offset forward (about 1 MB: the hook-context row is written right after the
+ * The text to search for one claimed file: from the stored offset forward (up to 8 MB: the hook-context row is written right after the
  * prompt), or the last 1 MB when no offset is stored, the transcript is another file, smaller than the offset, or missing.
  */
 function confirmText(transcriptPath, m, cache) {
@@ -151,8 +154,9 @@ function rangeOf(path, from) {
   try {
     fd = openSync(path, 'r');
     const size = fstatSync(fd).size;
-    const start = from !== null && from <= size ? from : Math.max(0, size - CONFIRM_TAIL_BYTES);
-    const buf = Buffer.alloc(Math.min(size - start, CONFIRM_TAIL_BYTES));
+    const forward = from !== null && from <= size;
+    const start = forward ? from : Math.max(0, size - CONFIRM_TAIL_BYTES);
+    const buf = Buffer.alloc(Math.min(size - start, forward ? CONFIRM_FORWARD_BYTES : CONFIRM_TAIL_BYTES));
     let got = 0;
     while (got < buf.length) {
       const n = readSync(fd, buf, got, buf.length - got, start + got);

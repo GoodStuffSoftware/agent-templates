@@ -38,7 +38,7 @@ const REPORT_TAGS = ['STATUS', 'VERDICT', 'RISK', 'REVIEW', 'BLOCKERS?'];
 const TAG_RE = new RegExp(`(?:^|\\n)[ \\t]*(?:(?:#{1,6}|\\d{1,3}[.)]|[-*+>])[ \\t]*)*(?:\\*\\*|__)?(?:${[...REPORT_TAGS, ...CONTRACT_TAGS].join('|')})(?:\\*\\*|__)?(?:[ \\t]*[(\\[][^)\\]\\n]{0,40}[)\\]])?(?:\\*\\*|__)?[ \\t]*:`);
 // A markdown header that is only a tag ("## BLOCKED") needs no colon.
 const HEADER_TAG_RE = new RegExp(`(?:^|\\n)[ \\t]*#{1,6}[ \\t]+(?:\\*\\*|__)?(?:${[...REPORT_TAGS, ...CONTRACT_TAGS].join('|')})(?:\\*\\*|__)?[ \\t]*(?:[(\\[][^)\\]\\n]{0,40}[)\\]])?[ \\t]*(?:\\r?\\n|$)`);
-const TERMINAL =new Set(['completed', 'failed', 'killed', 'stopped', 'cancelled', 'canceled', 'error']);
+const TERMINAL = new Set(['completed', 'failed', 'killed', 'stopped', 'cancelled', 'canceled', 'error']);
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 const HEAD_RE = /<task-notification>\s*<task-id>([^<\n]*)<\/task-id>\s*(?:<tool-use-id>[^<\n]*<\/tool-use-id>\s*)?<output-file>[^<\n]*<\/output-file>\s*<status>([^<\n]*)<\/status>\s*<summary>([^\n]*?)<\/summary>\s*(?:<note>([^\n]*?)<\/note>\s*)?<result>/y;

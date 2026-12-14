@@ -441,6 +441,18 @@ test('more than 1 MB written after the hand-over: the batch is still found, conf
   assert.deepEqual(w.log().map((x) => x.kind), ['hold', 'handover', 'confirmed']);
 });
 
+test('a 3 MB row between the stored size and the hook-context row: still confirmed, not handed over again', (t) => {
+  const w = world(t);
+  w.worker('aaa111');
+  w.run(notice({ result: 'BIG PROMPT' }));
+  const batch = /batch ([a-z0-9]{6})/.exec(ctx(w.run('one').stdout))[1];
+  appendFileSync(w.lead, `${row({ type: 'user', message: { content: [{ type: 'text', text: 'y'.repeat(3 * 1024 * 1024) }] } })}\n`);
+  appendFileSync(w.lead, hookRow(batch));
+  old(join(w.dir(), w.files()[0]));
+  assert.equal(ctx(w.run('two').stdout), 'P'.repeat(20), 'not handed over again');
+  assert.deepEqual(w.files(), []);
+});
+
 test('a transcript without the batch: the notice is handed over again, with or without a stored offset', (t) => {
   const w = world(t);
   w.worker('aaa111');
