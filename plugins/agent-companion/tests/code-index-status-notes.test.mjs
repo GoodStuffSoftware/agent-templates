@@ -156,3 +156,103 @@ test('"last index": with nothing newer the two figures agree; a store never brou
     } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
   });
 });
+
+// ---- the note of one search ("N file(s) to go") counts only what a refill could still fill ----
+
+const goSource = (name) => `package demo\n\nfunc ${name}(a, b int) int {\n\treturn a + b\n}\n`;
+
+/** Two repositories (repoA: a1, a2; repoB: b1), each file with its own text, indexed without a parser (every Go file waits for symbols). */
+async function twoRepos(root, c) {
+  const make = (name, files) => {
+    const repo = join(root, name);
+    mkdirSync(repo, { recursive: true });
+    for (const [f, text] of Object.entries(files)) writeFileSync(join(repo, f), text);
+    git(repo, 'init', '-q'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'x');
+    return repo;
+  };
+  const a = make('repoA', { 'a1.go': goSource('alphaOne'), 'a2.go': goSource('alphaTwo') });
+  const b = make('repoB', { 'b1.go': goSource('betaOne') });
+  const dbPath = join(root, 'code.db'); const dir = join(root, 'grammars');
+  const db0 = openCodeDb({ path: dbPath });
+  try { await reindexView(db0, a, { parser: null }); await reindexView(db0, b, { parser: null }); } finally { closeDb(db0); }
+  const fetchImpl = async (url) => ({ ok: true, status: 200, headers: new Map(), arrayBuffer: async () => (url === tarballUrl(c.runtime) ? RUNTIME_TAR : GO_TAR) });
+  assert.equal((await ensureGrammarsBackoff({ cfg: c, dir, fetchImpl, now: 1 })).reason, 'fetched');
+  const db = openCodeDb({ path: dbPath });
+  let ids;
+  try {
+    const idOf = (file) => db.prepare('SELECT v.repo_id FROM view_file vf JOIN view v ON v.view_id = vf.view_id WHERE vf.path = ?').get(file).repo_id;
+    ids = { a: idOf('a1.go'), b: idOf('b1.go') };
+  } finally { closeDb(db); }
+  return { a, b, dbPath, dir, ids };
+}
+const noteOf = (S, c, repoIds) => { const db = openCodeDb({ path: S.dbPath }); try { return symbolsState(db, { dir: S.dir, cfg: c, repoIds }); } finally { closeDb(db); } };
+const toGo = (s) => /(\d+) to go/.exec(s.text)?.[1] ?? null;
+
+test('search note: leftover rows only (their files are gone) leave no "to go" note for that repository', { skip }, async () => {
+  await withState(async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ci-notes-f-'));
+    try {
+      const c = cfg(); const S = await twoRepos(root, c);
+      assert.equal(toGo(noteOf(S, c, [S.ids.a])), '2', 'before: both files of repoA are real work');
+      rmSync(join(S.a, 'a1.go')); writeFileSync(join(S.a, 'a2.go'), goSource('alphaTwo') + '// changed\n'); // gone, and changed since it was indexed
+      const s = noteOf(S, c, [S.ids.a]);
+      assert.notEqual(s.state, 'filling', s.text);
+      assert.doesNotMatch(s.text, /to go/, s.text);
+      assert.equal(s.hint, '', 'no "still filling" hint either');
+    } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+  });
+});
+
+test('search note: real work left still shows its number', { skip }, async () => {
+  await withState(async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ci-notes-r-'));
+    try {
+      const c = cfg(); const S = await twoRepos(root, c);
+      const s = noteOf(S, c, [S.ids.a]);
+      assert.equal(s.state, 'filling');
+      assert.equal(toGo(s), '2', s.text);
+      assert.match(s.hint, /\(2 file\(s\) to go\)/);
+    } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+  });
+});
+
+test('search note: leftover rows and real work together count only the real work', { skip }, async () => {
+  await withState(async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ci-notes-b-'));
+    try {
+      const c = cfg(); const S = await twoRepos(root, c);
+      rmSync(join(S.a, 'a1.go')); // a2.go is still there and fillable
+      const s = noteOf(S, c, [S.ids.a]);
+      assert.equal(s.state, 'filling');
+      assert.equal(toGo(s), '1', s.text);
+    } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+  });
+});
+
+test('search note: two repositories each get their own count; leftovers of one never hide the work of the other', { skip }, async () => {
+  await withState(async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ci-notes-t-'));
+    try {
+      const c = cfg(); const S = await twoRepos(root, c);
+      rmSync(join(S.a, 'a1.go')); rmSync(join(S.a, 'a2.go')); // repoA: only leftovers; repoB: one real file
+      assert.doesNotMatch(noteOf(S, c, [S.ids.a]).text, /to go/);
+      assert.equal(toGo(noteOf(S, c, [S.ids.b])), '1');
+      assert.equal(toGo(noteOf(S, c, [S.ids.a, S.ids.b])), '1', 'both together: only repoB is real work');
+    } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+  });
+});
+
+test('search note: a fill-state.json from an older version (no orphans, or a different total) does not change the per-repository count', { skip }, async () => {
+  await withState(async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ci-notes-o-'));
+    try {
+      const c = cfg(); const S = await twoRepos(root, c);
+      rmSync(join(S.a, 'a1.go'));
+      for (const note of [{ unfinished: true, at: 1 }, { unfinished: false, orphans: 387, at: 1 }, 'not json']) {
+        writeFileSync(join(codeIndexDir(), 'fill-state.json'), typeof note === 'string' ? note : JSON.stringify(note));
+        assert.equal(toGo(noteOf(S, c, [S.ids.a])), '1', JSON.stringify(note));
+        assert.equal(toGo(noteOf(S, c, [S.ids.b])), '1', JSON.stringify(note));
+      }
+    } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+  });
+});

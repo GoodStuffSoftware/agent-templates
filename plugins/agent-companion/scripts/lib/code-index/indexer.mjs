@@ -881,6 +881,41 @@ function heldByLive(repoIds = null) {
   return `EXISTS (SELECT 1 FROM view_file vf JOIN view v ON v.view_id = vf.view_id WHERE vf.content_id = content.content_id AND v.state = 'live'${ids ? ` AND v.repo_id IN (${ids.length ? ids.join(',') : 'NULL'})` : ''})`;
 }
 
+/** The rows a refill picks for one language after content id `after`: no symbols yet (or read again), not tried, held by a live folder (of repoIds when given). */
+function refillRows(db, lang, after, limit, { repoIds = null, reread = true } = {}) {
+  const stale = reread ? staleSql(lang) : null;
+  return db.prepare(`SELECT content_id, oid, lang, size, parser, parse FROM content WHERE lang = ? AND content_id > ?
+    AND ((${WITHOUT} AND COALESCE(parser, '') <> ?)${stale ? ` OR ${stale}` : ''}) AND ${heldByLive(repoIds)} ORDER BY content_id LIMIT ?`)
+    .all(lang, after, triedMarker(lang), limit);
+}
+
+/**
+ * How many rows without symbols the refill would find no readable file for (it leaves them waiting, as `none`), among those it would take for
+ * `languages`; read-again targets are left out. Same selection as refillPrepare, checked with one lstat per place and no file read, so it is cheap
+ * and synchronous. repoIds narrows it to rows a live folder of those repositories holds; a row no folder can read is unreadable for all of them.
+ */
+export function refillUnreadable(db, languages = [], { repoIds = null } = {}) {
+  const places = db.prepare(`SELECT v.path AS root, vf.path, vf.mtime_ms, vf.size FROM view_file vf JOIN view v ON v.view_id = vf.view_id
+    WHERE vf.content_id = ? AND v.state = 'live' ORDER BY (v.kind = 'main') DESC, v.view_id LIMIT 6`);
+  let n = 0;
+  for (const lang of languages) {
+    let after = 0;
+    for (;;) {
+      const rows = refillRows(db, lang, after, 500, { repoIds, reread: false });
+      if (!rows.length) break;
+      for (const c of rows) {
+        after = c.content_id;
+        let readable = false;
+        for (const p of places.all(c.content_id)) {
+          try { const st = lstatSync(`${p.root}/${p.path}`); if (st.isFile() && Math.floor(st.mtimeMs) === p.mtime_ms && st.size === p.size) { readable = true; break; } } catch { /* next place */ }
+        }
+        if (!readable) n++;
+      }
+    }
+  }
+  return n;
+}
+
 /**
  * First half of a batch, no store lock needed: pick up to `limit` rows, read each file and parse it (the slow part, WASM). Returns
  * { picked, jobs, blocked, cursors }; hand the jobs to refillWrite. A content row is keyed by its blob id, so the text read here cannot go stale.
@@ -899,10 +934,7 @@ export async function refillPrepare(db, opts = {}) {
   const rows = [];
   for (const lang of languages) {
     if (rows.length >= limit) break;
-    const stale = staleSql(lang);
-    rows.push(...db.prepare(`SELECT content_id, oid, lang, size, parser, parse FROM content WHERE lang = ? AND content_id > ?
-      AND ((${WITHOUT} AND COALESCE(parser, '') <> ?)${stale ? ` OR ${stale}` : ''}) AND ${heldByLive()} ORDER BY content_id LIMIT ?`)
-      .all(lang, cursors.get(lang) ?? 0, triedMarker(lang), limit - rows.length));
+    rows.push(...refillRows(db, lang, cursors.get(lang) ?? 0, limit - rows.length));
   }
   const places = db.prepare(`SELECT v.path AS root, vf.path, vf.mtime_ms, vf.size FROM view_file vf JOIN view v ON v.view_id = vf.view_id
     WHERE vf.content_id = ? AND v.state = 'live' ORDER BY (v.kind = 'main') DESC, v.view_id LIMIT 6`);
