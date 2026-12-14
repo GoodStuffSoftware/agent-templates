@@ -122,3 +122,81 @@ export function keptWords(e) {
 export function keptText(list) {
   return Array.isArray(list) && list.length ? list.map(keptWords).join('; ') : '';
 }
+
+// ------------------------------------------------------------------ scenarios --
+//
+// A scenario whose metric reads something besides the day's stored facts rests on sources that can shrink or vanish: the scheduled-run records
+// and pin files (source 'routines'), the spawn telemetry rows (source 'spawns'), the checkup history record (source 'history'). Its entry carries
+// `sources: { read, total, at }`. A new reading with a lower count leaves the stored entry in place WHOLE (value, comparisons with the trailing
+// days, flags), so nothing in the day mixes stored and new figures; regressions and the gap list are worked out from what stays.
+// The plan meter file (source 'plan-meter') is only ever appended to and needs none.
+
+/** The metric sources whose scenarios are counted. */
+export const SCENARIO_KINDS = new Set(['routines', 'spawns', 'history']);
+
+const currentOf = (e) => {
+  const c = Array.isArray(e.comparisons) ? e.comparisons.find((x) => isObj(x) && isObj(x.current)) : null;
+  return c ? c.current : null;
+};
+const hasValue = (e) => { const c = currentOf(e); return !!c && Number.isFinite(c.value); };
+
+/** The sources the day's figure of a scenario entry rests on (a count worked out from what it holds), or null when it cannot tell. */
+function countOf(kind, entry, { histPresent = null } = {}) {
+  if (kind === 'history') {
+    if (histPresent === true) return null; // the record is there: nothing is missing
+    return { read: hasValue(entry) ? 1 : 0, total: 1 };
+  }
+  const c = currentOf(entry);
+  if (!c || !hasValue(entry)) return { read: 0, total: 0 };
+  const d = isObj(c.detail) ? c.detail : {};
+  if (entry.metric === 'routine.modelDrift') return { read: fin(d.pinnedFires) ?? fin(c.sample) ?? 0, total: fin(d.fires) ?? fin(c.sample) ?? 0 };
+  if (entry.metric === 'routine.missedRuns') {
+    const seen = isObj(d.tasks) ? Object.values(d.tasks).reduce((a, t) => a + ((isObj(t) && fin(t.seen)) || 0), 0) : 0;
+    return { read: seen, total: seen };
+  }
+  const n = fin(c.sample) ?? 0;
+  return { read: n, total: n };
+}
+
+/** The sources a stored scenario entry rests on: its stored count, else one worked out from what it holds. */
+export function scenarioSourcesOf(kind, entry, { histWas = null } = {}) {
+  if (!isObj(entry) || entry.skipped) return null;
+  if (isObj(entry.sources) && Number.isFinite(entry.sources.read)) return { read: entry.sources.read, total: fin(entry.sources.total) };
+  if (kind === 'history') return { read: histWas === false ? 0 : hasValue(entry) ? 1 : 0, total: 1 };
+  return countOf(kind, entry);
+}
+
+const tasksOf = (e) => { const c = currentOf(e); return c && isObj(c.detail) && isObj(c.detail.tasks) ? Object.keys(c.detail.tasks).sort().join('\n') : ''; };
+
+/**
+ * After the scenarios of a day are worked out: stamp each counted entry with its sources, and put the stored entry back where the new reading
+ * rests on fewer. Mutates `scenarios` (the array of entries); returns the kept list [{ part, figure, gone, of, storedAt, storedRunner? }].
+ * `kinds` maps a scenario id to its metric's source; `same` says the stored day was worked out under the same facts, config and routine folders
+ * (a changed scenario or changed facts is a different figure, not a smaller reading); `histPresent` says the checkup history record is there.
+ */
+export function keepScenarios(scenarios, priorRes, { kinds, same, histPresent, nowT, runner } = {}) {
+  const out = [];
+  if (!Array.isArray(scenarios)) return out;
+  const stored = priorRes && Array.isArray(priorRes.scenarios) ? priorRes.scenarios : [];
+  const histWas = priorRes && isObj(priorRes.inputs) && 'history' in priorRes.inputs ? priorRes.inputs.history !== null : null;
+  const at = new Date(nowT).toISOString().slice(0, 10);
+  scenarios.forEach((e, i) => {
+    const kind = kinds && kinds.get(e.id);
+    if (!SCENARIO_KINDS.has(kind) || !isObj(e) || e.skipped) return;
+    const old = stored.find((s) => isObj(s) && s.id === e.id && s.metric === e.metric);
+    const now = countOf(kind, e, { histPresent });
+    const oldN = old ? scenarioSourcesOf(kind, old, { histWas }) : null;
+    // missed runs: only comparable while the same tasks are watched (a changed watch list is a different figure)
+    const comparable = e.metric !== 'routine.missedRuns' || tasksOf(e) === tasksOf(old);
+    const fewer = oldN !== null && now !== null && same(e.id) && comparable && now.read < oldN.read;
+    if (fewer) {
+      scenarios[i] = old;
+      out.push({
+        part: `scenarios[${e.id}]`, figure: `scenario ${e.id}`, gone: oldN.read - now.read, of: oldN.read, storedAt: storedDate(priorRes, old), ...(Number.isInteger(priorRes.runnerVersion) && priorRes.runnerVersion !== runner ? { storedRunner: priorRes.runnerVersion } : {}),
+      });
+    } else if (now !== null && now.read > 0 && !isObj(e.sources)) {
+      scenarios[i] = { ...e, sources: { read: now.read, total: now.total, at } };
+    }
+  });
+  return out;
+}

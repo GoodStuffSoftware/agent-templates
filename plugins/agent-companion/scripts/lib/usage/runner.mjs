@@ -56,7 +56,7 @@ import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
 import { computeEfficiency, transcriptLocator, leadCompactionsOf, leadTranscriptsPresent, markerValues, changedMarkers } from './efficiency.mjs';
-import { keepFewer, readFewer, stampSources, storedDate } from './keep.mjs';
+import { keepFewer, keepScenarios, readFewer, stampSources, storedDate } from './keep.mjs';
 import { markOf, withInputs, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
 import {
   renderReport, summaryLines, incompleteLine, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
@@ -631,6 +631,13 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
     }
     scenarios.push({ ...base, ...r });
   }
+  // A scenario that reads scheduled-run records, spawn telemetry or the checkup history keeps its stored entry whole where the new reading rests on fewer of them.
+  const scenKinds = new Map();
+  for (const sc of list) { const m = ctx.metrics(sc.metric); if (m) scenKinds.set(sc.id, m.source); }
+  const scenSame = (id) => !!prior && isObj(prior.inputs) && stableStringify(prior.inputs.facts || {}, 0) === stableStringify(parts.facts || {}, 0)
+    && prior.inputs.attrs === parts.attrs && prior.inputs.config && prior.inputs.config.environment === parts.config.environment
+    && prior.inputs.config.scenarios && prior.inputs.config.scenarios[id] === parts.config.scenarios[id];
+  const keptScenarios = keepScenarios(scenarios, prior, { kinds: scenKinds, same: scenSame, histPresent: !!hist, nowT: ctx.nowT, runner: RUNNER_VERSION });
   const combined = combinedOf(trailInc);
   for (const e of scenarios) {
     if (e.skipped === 'gap' || e.status === 'gap' || e.status === 'no-data') gaps.push({ id: e.id, why: whyOf(e) || 'no value' });
@@ -729,6 +736,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
     for (const k of priorKept) if (k.part === 'efficiency.landings') keptList.push(k);
   }
   if (histGone) keptList.push({ part: 'history', figure: 'week figures of the checkup history record', gone: 1, of: 1, storedAt: storedDate(prior, null), ...(Number.isInteger(prior.runnerVersion) && prior.runnerVersion !== RUNNER_VERSION ? { storedRunner: prior.runnerVersion } : {}) });
+  keptList.push(...keptScenarios);
   if (keptList.length) res.kept = keptList;
   const fc = res.efficiency && res.efficiency.compactions;
   const pc = prior && prior.efficiency && prior.efficiency.compactions;
