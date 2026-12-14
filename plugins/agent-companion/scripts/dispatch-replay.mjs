@@ -16,15 +16,14 @@
 // handler writes into a real working tree. transcript_path stays real and is only read. Payloads are processed one at a time.
 // Nothing from a transcript is written to disk except by --out (give it a path outside the repo). Exit: 0 no differences,
 // 1 differences, 2 error.
-import { createReadStream, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { createInterface } from 'node:readline';
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { readLines as readFileLines } from './lib/read-lines.mjs';
 import { flattenRegistrations, foldRegistryRows, REMOVED_SCRIPTS, runScenario, PLUGIN_ROOT } from './lib/dispatch-equivalence.mjs';
 
 export const PRIORITY_TOOLS = ['Agent', 'Bash', 'PowerShell', 'Read', 'Write', 'Edit', 'SendMessage'];
-const MAX_FILE_BYTES = 150 * 1024 * 1024;
 const MAX_CALL_BYTES = 200 * 1024;
 const MAX_FILES = 300;
 
@@ -78,12 +77,8 @@ export function subagentIdOf(file) {
   return m ? m[1] : undefined;
 }
 
-async function readLines(file) {
-  const out = [];
-  const rl = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-  for await (const l of rl) out.push(l);
-  return out;
-}
+// The lines of one transcript, whatever its size (0.36.21: no size limit; lib/read-lines.mjs cuts the bytes at newlines). A file that cannot be read throws.
+const readLines = (file) => readFileLines(file);
 
 export function listTranscripts(projectsDir, sinceMs) {
   const files = [];
@@ -92,7 +87,7 @@ export function listTranscripts(projectsDir, sinceMs) {
     for (const e of ents) {
       const p = join(dir, e.name);
       if (e.isDirectory() && depth < 4) { if (e.name !== 'tool-results') walk(p, depth + 1); } else if (e.isFile() && e.name.endsWith('.jsonl')) {
-        try { const st = statSync(p); if (st.size > 0 && st.size <= MAX_FILE_BYTES && (!sinceMs || st.mtimeMs >= sinceMs)) files.push(p); } catch { /* gone */ }
+        try { const st = statSync(p); if (st.size > 0 && (!sinceMs || st.mtimeMs >= sinceMs)) files.push(p); } catch { /* gone */ }
       }
     }
   };
@@ -102,7 +97,8 @@ export function listTranscripts(projectsDir, sinceMs) {
 
 // Stratified, seeded sample of calls: per-tool reservoirs while scanning files in seeded order, then round-robin across tools
 // (priority tools first) so rare guarded tools are in. Returns [{ call, file }].
-export async function sampleCalls({ files, count, seed, sinceMs, readFile = readLines }) {
+// `stats` (optional) gets `unreadable`: the number of files that could not be read.
+export async function sampleCalls({ files, count, seed, sinceMs, readFile = readLines, stats = null }) {
   const rng = makeRng(seed);
   const order = shuffle(files, rng);
   const cap = Math.max(count, 8);
@@ -112,7 +108,7 @@ export async function sampleCalls({ files, count, seed, sinceMs, readFile = read
     if (scanned >= MAX_FILES) break;
     scanned += 1;
     let calls;
-    try { calls = extractCalls(await readFile(file), { agentId: subagentIdOf(file) }); } catch { continue; }
+    try { calls = extractCalls(await readFile(file), { agentId: subagentIdOf(file) }); } catch { if (stats) stats.unreadable = (stats.unreadable || 0) + 1; continue; }
     for (const c of calls) {
       if (!c.session_id || !c.cwd) continue;
       if (sinceMs && c.ts && Date.parse(c.ts) < sinceMs) continue;
@@ -163,7 +159,9 @@ export async function main(argv) {
   const sinceMs = o.since ? Date.parse(o.since) : 0;
   const files = listTranscripts(o.projectsDir, sinceMs);
   if (!files.length) throw new Error('no transcripts found');
-  const sample = await sampleCalls({ files, count: o.count, seed: o.seed, sinceMs });
+  const stats = { unreadable: 0 };
+  const sample = await sampleCalls({ files, count: o.count, seed: o.seed, sinceMs, stats });
+  if (stats.unreadable) console.log(`${stats.unreadable} transcript file${stats.unreadable === 1 ? '' : 's'} could not be read and ${stats.unreadable === 1 ? 'was' : 'were'} left out of the sample`);
   if (!sample.length) throw new Error('no tool calls found');
 
   const tests = join(PLUGIN_ROOT, 'tests');
