@@ -15,25 +15,25 @@
 // Windows the fit cannot explain are left out: a window whose meter went DOWN by more than 2 points (a reset the card does
 // not show, as in September 2026), and, after a first fit, a window whose residual is far above the others'.
 // Accounts (0.31.59): a sample tagged with its account (`acct`, hooks/lib/account.mjs) belongs to that account's weekly meter, and each
-// account has its own plan. Only when TWO OR MORE accounts have tagged samples is the units per 1% fitted PER ACCOUNT (one parameter,
-// the model weights in force held fixed) over that account's readings and the requests made while it was signed in (the account
-// history); --apply writes it to unitsPerPercentByAccount only with 3+ windows behind it and an interval whose relative width is no
-// wider than the figure in force (the default, for an account with no entry yet). The all-readings fit is then narrowed to the
-// current account and unitsPerPercent (the default) is not overwritten. With one account, or none, nothing here changes from 0.31.58:
-// no account line, no account output, no account entry.
-// Only windows that opened after the history begins are used (earlier requests cannot be attributed). A window that holds a span whose
-// switch time is unknown (the account was seen as A, then as B, with nothing dated in between: hooks/lib/account.mjs) is left out of
-// the per-account fits and counted as unattributed, never guessed.
-// Lasting change (0.36.21): a second way to apply, for when the limit itself changed. Each weekly window of an account (of the default figure
-// when one account, or none, has tagged samples) gets a figure of its own. A window counts with MIN_WINDOW_READINGS readings and the meter
-// at MIN_WINDOW_PCT; it does not count if it opened before a known limit change (option claude_accounts, limitChanges) or its samples name
-// another plan than the newest window's. When the latest 3 or more counting windows, opened after the date of the figure in force, all lie on
-// one side of it, outside its interval and more than 5% away, `--apply` writes the MEDIAN of the latest 3 (interval: their lowest and highest)
-// and keeps the old entry under `previous` (last 5; readers ignore it); `windowsFrom` marks where those windows begin. This replaces a hand-set
-// figure too. A hand-set figure (status not "measured") is never replaced by the tighter-interval way. An entry with `windowsFrom` is touched
-// by the tighter-interval way only once 3 further windows have opened after its date, and that fit uses the windows from `windowsFrom` on.
-// --days <n> (default 60; 0 = all) skips transcripts not modified in n days. Default: print the fit. --apply writes <state root>/config/plan-weights.json (or updates the old top-level <state root>/plan-weights.json when only that exists; the per-user file read by
-// hooks/lib/plan-allowance.mjs), only for figures whose interval is TIGHTER than the one now in force (shipped plus user file).
+// account has its own plan. Only when TWO OR MORE accounts have tagged samples is the units per 1% fitted PER ACCOUNT over that account's
+// readings and the requests made while it was signed in (the account history), with the model weights in force held fixed. Only windows that
+// opened after the history begins are used. A window that holds a span whose switch time is unknown is left out and counted as unattributed.
+// What --apply does (fix/weights-propose):
+//   Model weights: written by --apply itself, only when the range comes from whole weekly windows (at least MIN_RANGE_WINDOWS), it leaves
+//   out the weight in force, the model has at least MIN_USE_SHARE of a window's units in at least MIN_USE_WINDOWS windows, no transcript
+//   was left unread, and the weight is above zero.
+//   Units per 1% (the default and each account's): --apply only stores a proposal (<state root>/state/plan-weights-proposal.json);
+//   --accept <figures> puts exactly the stored values in force. It refuses, writing nothing, with no proposal, for a figure not in it,
+//   when the value in force or a model weight changed since, or after 14 days. A run that changes a weight stores no limit proposal.
+// Lasting change (0.36.21): for when the limit itself changed. Each weekly window gets a figure of its own. It counts with MIN_WINDOW_READINGS
+// readings and the meter at MIN_WINDOW_PCT, and not if it opened before a known limit change (option claude_accounts, limitChanges) or its
+// samples name another plan than the newest window's. When the latest 3 or more counting windows, opened after the date of the figure in
+// force, all lie on one side of it, outside its interval and more than 5% away, the MEDIAN of the latest 3 is PROPOSED (interval: their lowest
+// and highest); accepting it keeps the old entry under `previous`. A hand-set figure is replaced only this way.
+// Output: one line per model and account: kept, changed or proposed, with the reason in one sentence; the same in --json.
+// --days <n> (default 60; 0 = all) skips transcripts not modified in n days. Default: print the fit and what --apply would do.
+// --apply writes changed model weights to <state root>/config/plan-weights.json (or the old top-level <state root>/plan-weights.json when only that
+// exists; the per-user file read by hooks/lib/plan-allowance.mjs). --accept <figures> (default, account:<first 8 characters>; comma list) puts stored limits in force. --help prints this usage.
 
 import { readFileSync, writeFileSync, readdirSync, renameSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
 import { join, relative, basename, dirname } from 'node:path';
@@ -989,7 +989,16 @@ function acceptMain(argv) {
   return r.ok ? 0 : 2;
 }
 
+const HELP = `usage: node calibrate-weights.mjs [--apply] [--json] [--projects <dir>] [--samples <file>] [--since <ISO date>] [--days <n>] [--boot <n>]
+       node calibrate-weights.mjs --accept <default|account:xxxxxxxx>[,...] [--json]
+\nWithout a flag: prints the fit and what --apply would do; writes nothing.
+--apply  writes a model weight only when a range from at least 5 whole weekly windows leaves out the value in force, the model has enough use and no transcript was left unread.
+         Units per 1% (default and per account) is only stored as a proposal; a run that changes a weight stores none.
+--accept puts exactly the stored limits in force. It refuses, writing nothing, when there is no proposal, the figure is not in it, the value in force or a model weight changed since, or the proposal is older than 14 days.
+--days   skip transcripts not modified in n days (default 60; 0 = all).`;
+
 export function main(argv = process.argv.slice(2), opts = {}) {
+  if (argv.includes('--help') || argv.includes('-h')) { console.log(HELP); return 0; }
   if (argv.includes('--accept')) return acceptMain(argv);
   const projects = argOf(argv, '--projects') || join(claudeDir(), 'projects');
   const samplesFile = argOf(argv, '--samples') || join(stateRootPath(), 'state', 'plan-meter-samples.jsonl'); // a read: never creates the state root

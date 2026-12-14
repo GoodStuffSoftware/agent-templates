@@ -65,7 +65,7 @@ export function unitsPerPercent() { return num(planWeights().unitsPerPercent?.va
 
 // Units per 1% for one account (0.31.59). Each claude.ai account has its own weekly limit, so on a smaller plan the same tokens are
 // a larger percent. plan-weights.json (shipped, plus the user file, merged one level deep) may hold
-//   unitsPerPercentByAccount: { "<account id>": { value, interval?, status?, date?, source? } | <number> }   (calibrate-weights.mjs writes these)
+//   unitsPerPercentByAccount: { "<account id>": { value, interval?, status?, date?, source? } | <number> }   (calibrate-weights.mjs --accept writes these)
 //   unitsPerPercentByPlan:    { "<plan name, e.g. Max>": same shapes }                                         (by hand)
 // Order: the account's entry, else the plan's entry, else `unitsPerPercent` (the shipped default, with its own date and source).
 // Returns { value, basis: 'account' | 'plan' | 'default', key, status, date, interval, source }.
