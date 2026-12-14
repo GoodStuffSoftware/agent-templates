@@ -58,7 +58,7 @@
     "python_stdin_guard": {
       "type": "string",
       "title": "Refuse Python reading its program from an empty stdin (Windows)",
-      "description": "On Windows, Python 3.14 started with no program argument (python3 -, bare python3) while stdin is the NUL device (< /dev/null, an empty heredoc, or the Bash tool background stdin) takes NUL for a terminal, starts the REPL and spins at about 1 MB/s of stderr forever. \"deny\" (default): refuse such a Bash command; the message names the safe forms (-c, -m, a script file, a heredoc with a body, a pipe). \"warn\": allow it with a note. \"off\": silent. Append # guard-ack: python-stdin to a single command to override. Windows and the Bash tool only.",
+      "description": "On Windows, Python 3.14 started with no program argument (python3 -, bare python3) while stdin is the NUL device (< /dev/null, an empty heredoc, or the Bash tool background stdin) takes NUL for a terminal, starts the REPL and spins at about 1 MB/s of stderr forever. \"deny\" (default): an empty heredoc alone on python3 - is rewritten to python3 -c '' and runs at once; any other such Bash command is refused; the message names the safe forms (-c, -m, a script file, a heredoc with a body, a pipe). \"warn\": allow it with a note. \"off\": silent. Append # guard-ack: python-stdin to a single command to override. Windows and the Bash tool only.",
       "default": "deny"
     },
     "kill_by_name_guard": {

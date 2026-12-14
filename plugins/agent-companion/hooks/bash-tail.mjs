@@ -60,6 +60,7 @@ import {
 import { diffCapTarget, diffCapWrap } from './lib/diff-cap.mjs';
 import { worktreeRemoveDecision } from './lib/worktree-remove.mjs';
 import { nodeSwitchRewrite } from './lib/node-switch.mjs';
+import { pythonStdinRewriteFor } from './lib/python-stdin.mjs';
 import { busyLoopMode, waitLoopDeny, timerWaitDeny } from './lib/busy-loop.mjs';
 import { loopDenyReason, followDenyReason, timerDenyReason } from './lib/loop-alternatives.mjs';
 import { followWaitDeny } from './lib/follow-wait.mjs';
@@ -186,6 +187,7 @@ function gateRow(p, extra) {
 let input = null;
 let gateCommand = null; // the command after step 1, when the gate rewrote it
 let origCommand = null; // the caller's command, when step 0 rewrote it (steps 1 and 2 then see the rewritten text)
+let pyCommand = null; // the command after step 0-py, when it rewrote one (a safety rewrite: the final size guard keeps it)
 let bgRewrite = false; // step 0a made the call a background command (the worker one-wait rewrite)
 let callerCommand = null; // the command exactly as the caller wrote it (the fallback of the final size guard)
 let hookPayload = {};
@@ -233,11 +235,12 @@ function finish(command, extra = {}) {
   // Final size guard: the cap applies to what is actually sent, after every rewriter has run, so chained rewrites cannot
   // stack past it. Over the cap the call runs as the caller wrote it. A caller command that was already over the cap is left to the
   // rewriters, as on 0.36.10 (the step 0 safety rewrite of `git worktree remove` must still apply).
-  if (cmd && finalCap && cmd.length > finalCap && callerCommand !== null && callerCommand.length <= finalCap && cmd !== callerCommand) {
+  if (cmd && finalCap && cmd.length > finalCap && callerCommand !== null && callerCommand.length <= finalCap && cmd !== (pyCommand ?? callerCommand)) {
     row(hookPayload, { event: 'skipped', reason: 'size-cap', step: 'final', wrapped_chars: cmd.length });
-    cmd = callerCommand;
-    input = { ...input, command: callerCommand };
-    origCommand = null;
+    // The python correction is a safety rewrite (the original would hang): over the cap the call keeps it, without the later wraps.
+    cmd = pyCommand ?? callerCommand;
+    input = { ...input, command: cmd };
+    origCommand = pyCommand ? callerCommand : null;
   }
   if (cmd && input && cmd !== (origCommand ?? input.command)) out.updatedInput = { ...input, command: cmd };
   if (floorCmd && cmd === floorCmd && out.updatedInput) { try { ghFloorRow(ghCtx.p); } catch { /* telemetry never blocks */ } }
@@ -306,6 +309,24 @@ if (IS_MAIN) try {
       }
     }
   } catch { /* fails open: the command runs as written */ }
+
+  // ---- step 0-py: an empty heredoc on `python3 -` (hooks/lib/python-stdin.mjs) ---------------------------------------------
+  // Python 3.14 on Windows hangs on a NUL stdin, and an empty heredoc is one. Instead of refusing the call (poll-guard.mjs stands
+  // down for the same commands: one predicate), the `-` becomes `-c ''` and the call runs at once, meaning the same. Bash on win32,
+  // option python_stdin_guard = deny only; a deny/ask rule that could match either text, or any command less plain than one
+  // heredoc on the launcher, keeps poll-guard's refusal. The row is its own outcome ('rewrite') in denials.jsonl. Steps 0a on see the new text.
+  try {
+    if (!isPs && /<</.test(input.command) && /py/i.test(input.command)) {
+      const r = pythonStdinRewriteFor(p, { mode: String(opt('python_stdin_guard', 'deny')), hit: permissionHit, cap: capChars });
+      if (r) {
+        gateRow(p, { event: 'python-stdin-rewritten', tool: p.tool_name, command_chars: input.command.length, count: r.count });
+        try { recordDenial('python-stdin', p, 'empty heredoc on python -: rewritten to -c \'\': ' + input.command, 'rewrite'); } catch { /* telemetry never blocks */ }
+        origCommand = origCommand ?? input.command;
+        input = { ...input, command: r.command };
+        pyCommand = input.command;
+      }
+    }
+  } catch { /* fails open: poll-guard's refusal applies instead */ }
 
   // ---- step 0a: worker one-wait rewrite (0.31.79) ------------------------------------------
   // A subagent's REPEAT foreground sleep / poll / watch loop (same window and session rule as poll-guard.mjs's deny-repeat) runs as
