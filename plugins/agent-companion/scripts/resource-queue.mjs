@@ -620,6 +620,19 @@ export async function runUnderQueue({
     await waitForControl(control, { exit: io.controlExit ?? ((c) => process.exit(c)) });
     if (control?.gaveUp) { const note = giveUpNote(control.left); if (note) err(note); }
   };
+  // At an orderly end (Windows): take kill-on-close off the job Node made for the wrapper's children, so programs the reaper
+  // spared (and what they run) outlive this wrapper. Never throws, waits at most 2 s, changes no exit code. Tests `sampler.job`,
+  // not `.on`: after failed reads `on` is false but the processes are still members. Stand-in helpers may lack keepMembers.
+  const keepSurvivors = async () => {
+    if (!sampler.job) return;
+    let timer = null;
+    try {
+      await Promise.race([
+        Promise.resolve(sampler.helper?.keepMembers?.()),
+        new Promise((resolve) => { timer = setTimeout(resolve, 2000); timer.unref?.(); }),
+      ]);
+    } catch { /* as before: the members end with the wrapper */ } finally { clearTimeout(timer); }
+  };
   const controlEnd = () => { // the very end: the files the control and its requests left (the ledger removes them too; either is enough)
     try { control?.stop(); } catch { /* best effort */ }
     for (const f of sideFiles()) { try { unlinkSync(f); } catch { /* gone */ } }
@@ -678,6 +691,7 @@ export async function runUnderQueue({
     err(`resource-queue: cannot start "${cmd[0]}": ${e.message}`);
     return e.code === 'EACCES' ? 126 : 127;
   }
+  let childEnded = false; // a throw while the command still runs must not let it outlive its lease
   try {
     // The probe tick, shared by both drivers below. With the native sampler its table is the wrapper's shared
     // snapshot (one per tick), else sampleTree's own default (PowerShell). Windows parent links from msys stay
@@ -749,6 +763,7 @@ export async function runUnderQueue({
       });
       child.on('exit', (c, sig) => done(c ?? (sig ? 128 + signalNumber(sig) : 1)));
     });
+    childEnded = true;
     clearInterval(probeTimer);
     stopped = true;
     clearTimeout(reapTimer);
@@ -766,7 +781,8 @@ export async function runUnderQueue({
     await readSpared(); // the last reading that still works: the helper closes next
     sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
     if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the job's processes may live on: neither limit stays
-    sampler.job = null; // the job handle lives in the helper: closing it ends it, and the job (no kill limit) just stops being watched
+    await keepSurvivors(); // orderly end: the spared programs must outlive this wrapper
+    sampler.job = null; // the job handle lives in the helper: closing it ends it, and the lease job (no limits of its own) just stops being watched
     sampler.helper?.close();
     clearTimeout(abort.timer);
     for (const [s, h] of handlers) process.off(s, h);
@@ -782,6 +798,7 @@ export async function runUnderQueue({
     await readSpared();
     writeCancelRecord(); // a throw after a cancel: the ledger's exit hook releases the lease later, so the record goes first
     if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the Slow down limit does not outlive the wrapper
+    if (childEnded) await keepSurvivors(); // still running: it ends with this wrapper, as before
     controlEnd();
     throw e;
   }

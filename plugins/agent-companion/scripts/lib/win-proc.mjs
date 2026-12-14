@@ -241,6 +241,7 @@ static class AcProc
 
     // ---- lease job (leg B): one Job Object per wrapper, created with no limits at all (no kill on close, no breakaway
     // flags), holding the wrapper itself, so every process the wrapper starts, detached or orphaned or not, is a member.
+    // It nests below the job Node makes for its children, which DOES kill on close: see keepmembers, called at an orderly end.
     static IntPtr job = IntPtr.Zero;
 
     static string Fail(string what, int err)
@@ -364,6 +365,57 @@ static class AcProc
         return JobQuery(true);
     }
 
+    // ---- keepmembers: at an orderly end, take kill-on-close off the job Node (libuv) made for its children. The wrapper
+    // sits in that job (it is the first non-detached spawn's job) and the lease job nests below it, so every lease member
+    // is also a member of it and would die when the wrapper ends and the job closes. Only a job that has libuv's flags
+    // AND holds the wrapper is touched. Reads the wrapper's handle table by value (about 200 handles, 0 to 1 ms).
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DuplicateHandle(IntPtr srcProc, IntPtr src, IntPtr dstProc, out IntPtr dst, int access, bool inherit, int options);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetProcessHandleCount(IntPtr p, out int count);
+    const int PROCESS_DUP_HANDLE = 0x0040;
+    const int JOB_OBJECT_SET_ATTRIBUTES = 0x0002;
+    const int JOB_EXTENDED_LIMIT_CLASS = 9;
+    const int EXT_LIMIT_BYTES = 144; // JOBOBJECT_EXTENDED_LIMIT_INFORMATION, x64
+    const int JOB_LIMIT_KILL_ON_CLOSE = 0x2000;
+    const int LIBUV_JOB_FLAGS = 0x3000; // kill on close + silent breakaway: the job Node makes for its children
+    const int MAX_HANDLE_VALUE = 0x100000;
+    static string KeepMembers(int pid)
+    {
+        IntPtr p = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (p == IntPtr.Zero) return Fail("OpenProcess on the wrapper", Marshal.GetLastWin32Error());
+        IntPtr buf = Marshal.AllocHGlobal(EXT_LIMIT_BYTES);
+        try
+        {
+            int open, seen = 0, cleared = 0;
+            if (!GetProcessHandleCount(p, out open)) return Fail("GetProcessHandleCount", Marshal.GetLastWin32Error());
+            for (int v = 4; v < MAX_HANDLE_VALUE && seen < open; v += 4)
+            {
+                IntPtr h;
+                if (!DuplicateHandle(p, new IntPtr(v), new IntPtr(-1), out h, JOB_OBJECT_QUERY | JOB_OBJECT_SET_ATTRIBUTES, false, 0))
+                {
+                    if (Marshal.GetLastWin32Error() != 6) seen++; // 6 = no handle with this value
+                    continue;
+                }
+                seen++;
+                try
+                {
+                    int ret; bool member;
+                    if (!QueryInformationJobObject(h, JOB_EXTENDED_LIMIT_CLASS, buf, EXT_LIMIT_BYTES, out ret)) continue; // not a job
+                    int flags = Marshal.ReadInt32(buf, 16); // BasicLimitInformation.LimitFlags
+                    if ((flags & LIBUV_JOB_FLAGS) != LIBUV_JOB_FLAGS) continue;
+                    if (!IsProcessInJob(p, h, out member) || !member) continue;
+                    Marshal.WriteInt32(buf, 16, flags & ~JOB_LIMIT_KILL_ON_CLOSE);
+                    if (!SetInformationJobObject(h, JOB_EXTENDED_LIMIT_CLASS, buf, EXT_LIMIT_BYTES)) return Fail("SetInformationJobObject (kill on close)", Marshal.GetLastWin32Error());
+                    cleared++;
+                }
+                finally { CloseHandle(h); }
+            }
+            return "{\"ok\":true,\"cleared\":" + cleared + "}";
+        }
+        finally { Marshal.FreeHGlobal(buf); CloseHandle(p); }
+    }
+
     // Read-only: open a job by name (any process in the session can, for the Local\ namespace) and list its members.
     static string JobPidsByName(string name)
     {
@@ -467,6 +519,7 @@ static class AcProc
         if (a[0] == "ports") return Ports();
         if (a[0] == "self") return Self();
         if (a[0] == "jobcreate" && a.Length == 3) return JobCreate(a[1], int.Parse(a[2]));
+        if (a[0] == "keepmembers" && a.Length == 2) return KeepMembers(int.Parse(a[1]));
         if (a[0] == "jobquery") return JobQuery(false);
         if (a[0] == "jobrate" && a.Length == 3) return JobRate(a[1], int.Parse(a[2]));
         if (a[0] == "jobpids" && a.Length == 2) return JobPidsByName(a[1]);
@@ -833,6 +886,9 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
     // Leg B: the lease job. Replies are values, never errors: {ok:false, reason} says why the job is not in use.
     jobCreate: async ({ name, pid }) => (JOB_NAME_RE.test(String(name)) && Number.isInteger(pid) && pid > 0 ? request(`jobcreate ${name} ${pid}`) : null),
     jobQuery: async () => request('jobquery'),
+    // At an orderly end: take kill-on-close off the wrapper's own Node job so programs the reaper spared keep running.
+    // Reply {ok, cleared} or {ok:false, reason}; null for a bad pid or no answer.
+    keepMembers: async (pid = process.pid) => (Number.isInteger(pid) && pid > 0 ? request(`keepmembers ${pid}`) : null),
     // CPU rate of the lease job: mode weight (1..9) | cap (1..10000) | off. Reply {ok, reason}; null for a bad request or no answer.
     jobRate: async (mode, value) => (['weight', 'cap', 'off'].includes(mode) && Number.isInteger(value) ? request(`jobrate ${mode} ${value}`) : null),
     // Read-only: members of a named job (see jobPidsOnce for the reply shapes). null for a bad name or no answer.

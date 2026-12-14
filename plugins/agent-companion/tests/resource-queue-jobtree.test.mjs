@@ -186,7 +186,7 @@ test('startHelper.jobCreate sends the request only for a plain, Local\\-prefixed
 
 // ---------------------------------------------------------------- the wrapper
 
-const wrapperRun = async ({ rules, helper, probe, ledger, rulesCpu, order }) => {
+const wrapperRun = async ({ rules, helper, probe, ledger, rulesCpu, order, spawn }) => {
   let ctx = null; let child = null; let ticks = 0;
   const lease = {
     id: 'lease1', dir: '', trackable: true, bound: false, off: false, cleared: false, released: false,
@@ -198,7 +198,7 @@ const wrapperRun = async ({ rules, helper, probe, ledger, rulesCpu, order }) => 
     env: { RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, err: () => {}, platform: 'win32', rules: { cpu: rulesCpu ?? {}, rules: [{ id: 'idle', sampleMs: 15 }], ...(rules ?? {}) },
     startHelper: () => helper, snapTtlMs: 15, probeMs: 15,
     acquire: async (c) => { ctx = c; return lease; },
-    spawn: () => { order?.push('spawn'); const c = new EventEmitter(); c.pid = 5; c.kill = () => {}; child = c; setTimeout(() => c.emit('exit', 0, null), 5000); return c; },
+    spawn: spawn ?? (() => { order?.push('spawn'); const c = new EventEmitter(); c.pid = 5; c.kill = () => {}; child = c; setTimeout(() => c.emit('exit', 0, null), 5000); return c; }),
     ledger: { reap: { policy: 'on', firstTickMs: 10, trackMs: 20 }, ...(ledger ?? {}) },
     probe,
   };
@@ -251,6 +251,47 @@ test('wrapper: cpu.jobTree false never asks for a job and says so', async () => 
   assert.deepEqual(asked, [], 'the helper is never asked for a job');
   assert.match(lease.notes[0], /cpu\.jobTree is false/);
   assert.equal(ctx.jobReap, false);
+});
+
+test('wrapper: at the orderly end keepMembers is asked once, before the helper closes; with cpu.jobTree false it is never asked', async () => {
+  const order = [];
+  const mk = () => baseHelper({
+    jobCreate: async () => ({ ok: true, q: { cpuMs: 0, total: 1, active: 1, pids: [process.pid] } }),
+    jobQuery: async () => ({ ok: true, cpuMs: 0, total: 1, active: 1, pids: [process.pid] }),
+    keepMembers: async () => { order.push('keep'); return { ok: true, cleared: 1 }; },
+    close() { order.push('close'); },
+  });
+  const a = await wrapperRun({ helper: mk(), probe: () => null });
+  assert.equal(a.code, 0);
+  assert.deepEqual(order, ['keep', 'close']);
+  order.length = 0;
+  const b = await wrapperRun({ helper: mk(), rulesCpu: { jobTree: false }, probe: () => null });
+  assert.equal(b.code, 0);
+  assert.deepEqual(order, ['close'], 'no job: no request');
+});
+
+test('wrapper: a keepMembers that rejects, throws, answers null or is missing leaves the exit code as it is; one that never answers is waited for about 2 s', async () => {
+  const job = { jobCreate: async () => ({ ok: true, q: { cpuMs: 0, total: 1, active: 1, pids: [process.pid] } }), jobQuery: async () => ({ ok: true, cpuMs: 0, total: 1, active: 1, pids: [process.pid] }) };
+  for (const [what, keepMembers] of [['rejects', async () => { throw new Error('boom'); }], ['throws', () => { throw new Error('boom'); }], ['returns null', async () => null], ['is missing', undefined]]) {
+    const { code } = await wrapperRun({ helper: baseHelper({ ...job, ...(keepMembers ? { keepMembers } : {}) }), probe: () => null });
+    assert.equal(code, 0, `keepMembers ${what}`);
+  }
+  const t0 = Date.now();
+  const { code } = await wrapperRun({ helper: baseHelper({ ...job, keepMembers: () => new Promise(() => {}) }), probe: () => null });
+  assert.equal(code, 0, 'a keepMembers that never answers');
+  assert.ok(Date.now() - t0 < 9000, 'the wait for it is capped');
+});
+
+test('wrapper: a throw while the command still runs never asks keepMembers: the command must end with its wrapper', async () => {
+  let asked = 0;
+  const helper = baseHelper({
+    jobCreate: async () => ({ ok: true, q: { cpuMs: 0, total: 1, active: 1, pids: [process.pid] } }),
+    jobQuery: async () => ({ ok: true, cpuMs: 0, total: 1, active: 1, pids: [process.pid] }),
+    keepMembers: async () => { asked += 1; return { ok: true, cleared: 1 }; },
+  });
+  const spawn = () => ({ pid: 5, kill() {}, on() { throw new Error('broken child'); } });
+  await assert.rejects(wrapperRun({ helper, probe: () => null, spawn, ledger: { reap: { policy: 'on', firstTickMs: 60_000, trackMs: 60_000 } } }), /broken child/); // no tick after the throw
+  assert.equal(asked, 0);
 });
 
 test('wrapper: cpu.jobReap is passed to the ledger only when it is exactly true', async () => {
