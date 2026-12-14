@@ -18,6 +18,7 @@ import { makeRateGate, CANCEL_EXIT, waitForControl, giveUpNote, runUnderQueue } 
 import { ensureHelper } from '../scripts/lib/win-proc.mjs';
 import { slowCapOf } from '../scripts/lib/resource-rules.mjs';
 import { cancelFile, slowFile, ctlFile } from '../scripts/lib/run-control.mjs';
+import { recentCancels } from '../scripts/ci-budget.mjs';
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'resource-queue.mjs');
 const NODE = process.execPath;
@@ -178,6 +179,8 @@ function rig() {
     return r.exited;
   };
   r.leaseId = async () => waitFor(() => { const n = readdirSync(ledger).find((x) => /^lease-[0-9a-z]+\.json$/.test(x)); return n ? n.slice(6, -5) : null; }, 'the lease');
+  r.cancels = () => recentCancels(ledger, { now: Date.now() });
+  r.leaseStartedAt = (id) => readJson(join(ledger, `lease-${id}.json`))?.startedAt ?? null;
   r.leaseFiles = () => readdirSync(ledger).filter((x) => x.startsWith('lease-'));
   r.pidOf = (n) => { try { const p = Number(readFileSync(r.scripts.pidFile(n), 'utf8')); if (p > 0) r.pids.add(p); return p > 0 ? p : null; } catch { return null; } };
   r.entries = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
@@ -198,6 +201,8 @@ test('cancel: a shell with a child and a grandchild ends before its next step st
     const ctl = await waitFor(() => { const c = readJson(ctlFile(r.ledger, id)); return c?.can?.cancel ? c : null; }, 'the .ctl sign that cancel works');
     assert.equal(ctl.state, 'running');
     const pids = ['shell', 'kid', 'grand'].map(r.pidOf);
+    const leaseStart = r.leaseStartedAt(id);
+    assert.ok(leaseStart > 0);
     // The invariant that matters: while any process of the job lives, the lease file is there.
     let violated = null; let lastAlive = 0;
     const watch = setInterval(() => {
@@ -216,6 +221,16 @@ test('cancel: a shell with a child and a grandchild ends before its next step st
     assert.equal(existsSync(r.file('next-step.txt')), false, 'the shell never started its next step');
     for (const p of pids) assert.equal(isAlive(p), false, `process ${p} is gone`);
     assert.deepEqual(r.leaseFiles(), [], 'lease and every side file are gone');
+    const rec = r.cancels();
+    assert.equal(rec.length, 1, 'the cancel is on record once the lease is gone');
+    assert.equal(rec[0].id, id);
+    assert.equal(rec[0].kind, 'run');
+    assert.equal(rec[0].startedAt, leaseStart, 'the start time is the lease file\'s');
+    assert.equal(rec[0].queuedAt, null);
+    assert.equal(rec[0].how, 'ended');
+    assert.deepEqual(rec[0].left, []);
+    assert.ok(Array.isArray(rec[0].spared));
+    assert.ok(rec[0].at >= t0 && rec[0].at <= at, 'written between the request and the end');
     assert.ok(at - t0 < 10_000, `from the request to the end took ${at - t0} ms`);
   } finally { r.done(); }
 });
@@ -229,6 +244,11 @@ test('cancel written right before the command starts: the command never starts, 
     assert.equal(existsSync(r.file('started.txt')), false, 'the command did not start');
     assert.deepEqual(r.leaseFiles(), []);
     assert.deepEqual(readdirSync(r.ledger).filter((x) => /^(lease|ticket)-/.test(x)), []);
+    const rec = r.cancels();
+    assert.equal(rec.length, 1, 'a cancel before the command started is on record too');
+    assert.equal(rec[0].kind, 'run');
+    assert.equal(rec[0].how, 'ended');
+    assert.ok(rec[0].startedAt > 0);
   } finally { r.done(); }
 });
 
@@ -278,6 +298,7 @@ test('a run nobody touches: .ctl written once, the two request files only looked
     assert.equal(by(/\.ctl/).some((x) => ['readFileSync', 'existsSync', 'statSync', 'readdirSync'].includes(x.op)), false);
     assert.equal(by(/\.ctl\.tmp$/).filter((x) => x.op === 'writeFileSync').length, 1);
     assert.deepEqual(r.leaseFiles(), []);
+    assert.equal(existsSync(join(r.ledger, 'cancels.jsonl')), false, 'a normal finish writes no cancel record');
   } finally { r.done(); }
 });
 
@@ -298,6 +319,8 @@ test('a run without a job object writes .ctl with can false, refuses a cancel an
     assert.equal(code, 0, 'the command\'s own exit code');
     assert.doesNotMatch(r.stderr, /cancelled by the operator/);
     assert.deepEqual(r.leaseFiles(), []);
+    assert.deepEqual(r.cancels(), [], 'a refused cancel leaves no record');
+    assert.equal(existsSync(join(r.ledger, 'cancels.jsonl')), false);
   } finally { r.done(); }
 });
 

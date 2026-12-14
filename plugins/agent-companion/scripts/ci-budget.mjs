@@ -68,7 +68,7 @@
 //   (90 s). Stale entries are removed by whoever notices.
 
 import {
-  mkdirSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync,
+  mkdirSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync, openSync, readSync, closeSync,
 } from 'node:fs';
 import {
   BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, appendRotatingJsonl, recentClears, appendGrant, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable, nativeSamplerOn,
@@ -1102,6 +1102,62 @@ const placeAmong = (list, mine) => list.filter((q) => placeCmp(q, mine) <= 0).le
 // "Aged or front", decided in one place: a head that waited past the aging limit, or that the operator put at the front. Aging off
 // (ageMs 0) still honours the front.
 const agedOrFront = (e, now, ageMs) => Boolean(e.front) || (ageMs > 0 && now - num(e.createdAt) >= ageMs);
+
+// ---------------------------------------------------------------- cancel record
+// How each cancel ended, for the queue page (it reads every 2 s; a normal cancel is over before its next reading). One line per cancel
+// in cancels.jsonl, written BEFORE the lease or the ticket goes away, so a reader that sees the job gone always finds the line.
+
+export const CANCEL_NAMES_MAX = 5;
+const CANCEL_NAME_LEN = 80; const CANCEL_LABEL_LEN = 200; const CANCEL_READ_MAX = 64 * 1024; export const CANCEL_RECENT_MS = 60_000;
+export const cancelsFile = (dir) => join(dir, 'cancels.jsonl');
+
+/** Up to 5 names (cut to 80 characters) and how many more there were. */
+export function capNames(list) {
+  const all = (Array.isArray(list) ? list : []).map((n) => String(n ?? '').slice(0, CANCEL_NAME_LEN)).filter(Boolean);
+  return { names: all.slice(0, CANCEL_NAMES_MAX), more: Math.max(0, all.length - CANCEL_NAMES_MAX) };
+}
+
+/** Append one cancel record to cancels.jsonl in the queue folder. Never throws. */
+export function appendCancelRecord(dir, rec) {
+  try { appendRotatingJsonl(cancelsFile(dir), rec); } catch { /* a log failure never blocks the queue */ }
+}
+
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+const nameList = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+/** The cancels of the last `sinceMs` (default 60 s), oldest first (file order). Reads at most the last 64 KB. Never throws. */
+export function recentCancels(dir, { now = Date.now(), sinceMs = CANCEL_RECENT_MS } = {}) {
+  let raw = '';
+  try {
+    const fd = openSync(cancelsFile(dir), 'r');
+    try {
+      const size = statSync(cancelsFile(dir)).size;
+      const len = Math.min(size, CANCEL_READ_MAX); const start = size - len;
+      const buf = Buffer.alloc(len);
+      let got = 0;
+      while (got < len) { const n = readSync(fd, buf, got, len - got, start + got); if (n <= 0) break; got += n; }
+      raw = buf.subarray(0, got).toString('utf8');
+      if (start > 0) { const nl = raw.indexOf('\n'); raw = nl < 0 ? '' : raw.slice(nl + 1); } // the first line may be cut in half
+    } finally { closeSync(fd); }
+  } catch { return []; }
+  const out = [];
+  for (const line of raw.split('\n')) {
+    if (!line) continue;
+    let r;
+    try { r = JSON.parse(line); } catch { continue; }
+    if (!r || typeof r !== 'object') continue;
+    if (typeof r.id !== 'string' || (r.kind !== 'run' && r.kind !== 'wait') || typeof r.label !== 'string' || !isNum(r.at)) continue;
+    if (r.how !== 'ended' && r.how !== 'left') continue;
+    if (!(r.startedAt === null || isNum(r.startedAt)) || !(r.queuedAt === null || isNum(r.queuedAt))) continue;
+    if (!nameList(r.spared) || !nameList(r.left) || !isNum(r.sparedMore) || !isNum(r.leftMore)) continue;
+    if (r.at < now - sinceMs) continue;
+    out.push({
+      id: r.id.slice(0, CANCEL_NAME_LEN), kind: r.kind, startedAt: r.startedAt, queuedAt: r.queuedAt, label: r.label.slice(0, CANCEL_LABEL_LEN), at: r.at, how: r.how,
+      spared: r.spared.slice(0, CANCEL_NAMES_MAX).map((n) => n.slice(0, CANCEL_NAME_LEN)), sparedMore: r.sparedMore,
+      left: r.left.slice(0, CANCEL_NAMES_MAX).map((n) => n.slice(0, CANCEL_NAME_LEN)), leftMore: r.leftMore,
+    });
+  }
+  return out;
+}
 
 function cancelOf(d) {
   if (!d || typeof d !== 'object') return null;
@@ -3264,6 +3320,11 @@ export async function acquireResources(opts = {}) {
       await ctx.delay(pollDelay);
     }
   } catch (err) {
+    if (err.code === 'ECANCELLED') { // the record first: the finally below drops the ticket
+      appendCancelRecord(ctx.dir, {
+        id, kind: 'wait', startedAt: null, queuedAt: begin, label, at: ctx.now(), how: 'ended', spared: [], sparedMore: 0, left: [], leftMore: 0,
+      });
+    }
     if (err.code === 'EBUDGETTIMEOUT' || err.code === 'ECANCELLED') throw err; // a cancel never takes the way that runs the command
     return failOpen('poll', err, err.retriedMs ?? 0);
   } finally {
@@ -3464,7 +3525,7 @@ export function resourceStatus(opts = {}) {
         outsideCores: busyCores === null ? null : Math.round(Math.max(0, busyCores - our.ours) * 10) / 10,
         liveCapacity: liveOn(ctx),
       },
-      resources, queue, alerts, reservations, holds, recentClears: recentClears(ctx.dir, { now }), legacyLocks, strays,
+      resources, queue, alerts, reservations, holds, recentClears: recentClears(ctx.dir, { now }), cancels: recentCancels(ctx.dir, { now }), legacyLocks, strays,
       foreign: foreignSummary(state), stop: state.stop ? {
         at: state.stop.at, until: state.stop.until,
         // waiting jobs the stop may not hold: no marker (a wrapper from an older version; a current full run and a current run obey it) and either a full run or a request for named slots only (the box reservation covers the rest)
@@ -3474,7 +3535,7 @@ export function resourceStatus(opts = {}) {
   } catch (err) {
     return {
       ...base, ok: false, error: String(err && err.message || err), dir: null, machine: null,
-      resources: [], queue: [], alerts: [], reservations: [], holds: [], recentClears: [], legacyLocks: [], strays: null,
+      resources: [], queue: [], alerts: [], reservations: [], holds: [], recentClears: [], cancels: [], legacyLocks: [], strays: null,
       foreign: { count: 0, dirs: [] }, stop: null,
     };
   }

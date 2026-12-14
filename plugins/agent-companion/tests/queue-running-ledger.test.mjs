@@ -11,7 +11,8 @@ import { spawn } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import './isolate.mjs';
 import {
-  acquire, resourceStatus, sweepLedger, releaseLease, setLeaseCancel, setLeaseSlow, clearLeaseSlow, defaultReapTable,
+  acquire, acquireResources, resourceStatus, sweepLedger, releaseLease, setLeaseCancel, setLeaseSlow, clearLeaseSlow, defaultReapTable,
+  setTicketCancel, appendCancelRecord, recentCancels,
 } from '../scripts/ci-budget.mjs';
 import { writeTree } from '../scripts/lib/reaper.mjs';
 
@@ -484,4 +485,122 @@ test('a signal while the wrapper waits for a cancelled job keeps the lease and i
     w.t += 31_000;
     assert.equal(counted(w, id), false, 'none alive: cleared');
   } finally { waiter.kill(); wrapper?.kill(); rmSync(scriptDir, { recursive: true, force: true }); w.done(); }
+});
+
+// ---------------------------------------------------------------- the cancel record (cancels.jsonl)
+
+const cancelRow = (w, o = {}) => ({
+  id: 'job1', kind: 'run', startedAt: w.t - 5000, queuedAt: null, label: 'build', at: w.t - 1000, how: 'ended',
+  spared: [], sparedMore: 0, left: [], leftMore: 0, ...o,
+});
+const cancelsPath = (w) => join(w.dir, 'cancels.jsonl');
+
+test('cancels: no file is an empty list, and a status carries the list on the good return and on the error return', () => {
+  const w = world();
+  try {
+    assert.deepEqual(recentCancels(w.dir, { now: w.t }), []);
+    assert.deepEqual(w.status().cancels, []);
+    appendCancelRecord(w.dir, cancelRow(w));
+    assert.equal(w.status().cancels.length, 1);
+    const bad = resourceStatus({ dir: join(w.dir, 'a-file'), now: w.now, rules: { version: 1, get resources() { throw new Error('boom'); } } });
+    assert.equal(bad.ok, false);
+    assert.deepEqual(bad.cancels, []);
+  } finally { w.done(); }
+});
+
+test('cancels: oldest first, only the last 60 s, a record writes whole lines and the writer never throws', () => {
+  const w = world();
+  try {
+    appendCancelRecord(w.dir, cancelRow(w, { id: 'old', at: w.t - 61_000 }));
+    appendCancelRecord(w.dir, cancelRow(w, { id: 'a', at: w.t - 30_000 }));
+    appendCancelRecord(w.dir, cancelRow(w, { id: 'b', at: w.t - 10_000, how: 'left', left: ['x.exe'], leftMore: 0 }));
+    const got = recentCancels(w.dir, { now: w.t, sinceMs: 60_000 });
+    assert.deepEqual(got.map((c) => c.id), ['a', 'b']);
+    assert.equal(got[1].how, 'left');
+    assert.doesNotThrow(() => appendCancelRecord(join(w.dir, 'no', 'such', 'folder'), cancelRow(w)));
+    assert.doesNotThrow(() => appendCancelRecord(null, cancelRow(w)));
+  } finally { w.done(); }
+});
+
+test('cancels: half a line, damaged lines and entries with a wrong type are skipped', () => {
+  const w = world();
+  try {
+    const good = JSON.stringify(cancelRow(w, { id: 'good' }));
+    const lines = [
+      '{"id":"half","kind":"run","start', // a torn line in the middle
+      'not json at all',
+      JSON.stringify(cancelRow(w, { id: 5 })),
+      JSON.stringify(cancelRow(w, { kind: 'other' })),
+      JSON.stringify(cancelRow(w, { at: 'now' })),
+      JSON.stringify(cancelRow(w, { how: 'gone' })),
+      JSON.stringify(cancelRow(w, { spared: 'x' })),
+      JSON.stringify(cancelRow(w, { left: [1, 2] })),
+      JSON.stringify(cancelRow(w, { leftMore: '2' })),
+      JSON.stringify(cancelRow(w, { startedAt: 'x' })),
+      JSON.stringify([1, 2]), 'null', '',
+      good,
+    ];
+    writeFileSync(cancelsPath(w), `${lines.join('\n')}\n{"id":"torn-at-the-end","kind":"ru`);
+    assert.deepEqual(recentCancels(w.dir, { now: w.t }).map((c) => c.id), ['good']);
+  } finally { w.done(); }
+});
+
+test('cancels: reads only the last 64 KB and drops a first line that is cut', () => {
+  const w = world();
+  try {
+    const filler = JSON.stringify(cancelRow(w, { id: 'filler', label: 'x'.repeat(150) }));
+    const n = Math.ceil((70 * 1024) / (filler.length + 1));
+    const head = JSON.stringify(cancelRow(w, { id: 'too-early' }));
+    writeFileSync(cancelsPath(w), `${head}\n${Array(n).fill(filler).join('\n')}\n${JSON.stringify(cancelRow(w, { id: 'last' }))}\n`);
+    const got = recentCancels(w.dir, { now: w.t });
+    assert.ok(got.length > 100 && got.length < n, `read a part of the file (${got.length} of ${n})`);
+    assert.equal(got.at(-1).id, 'last');
+    assert.equal(got.some((c) => c.id === 'too-early'), false);
+    assert.equal(got.every((c) => c.id === 'filler' || c.id === 'last'), true, 'no cut line came through');
+  } finally { w.done(); }
+});
+
+test('cancels: more than 5 names are cut to 5, long names and labels are cut', () => {
+  const w = world();
+  try {
+    const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+    appendCancelRecord(w.dir, cancelRow(w, { spared: names, sparedMore: 3, left: [...names, 'h'], leftMore: 4, label: 'L'.repeat(500) }));
+    appendCancelRecord(w.dir, cancelRow(w, { id: 'long', spared: ['n'.repeat(400)] }));
+    const [a, b] = recentCancels(w.dir, { now: w.t });
+    assert.deepEqual(a.spared, ['a', 'b', 'c', 'd', 'e']);
+    assert.equal(a.sparedMore, 3);
+    assert.equal(a.left.length, 5);
+    assert.equal(a.leftMore, 4);
+    assert.ok(a.label.length <= 200);
+    assert.ok(b.spared[0].length <= 80);
+  } finally { w.done(); }
+});
+
+test('cancels: a cancelled waiting ticket has its record once the ticket is gone', async () => {
+  const w = world();
+  const gates = [];
+  try {
+    const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 1 }));
+    const wait = acquireResources(w.opts({ resources: { r: 1 }, pid: 2, label: 'waits', delay: () => new Promise((r) => { gates.push(r); }) }))
+      .then(() => null, (e) => e);
+    for (let i = 0; i < 5 && !w.files(/^ticket-[0-9a-f]+\.json$/).length; i += 1) await new Promise((r) => { setImmediate(r); });
+    const tname = w.files(/^ticket-[0-9a-f]+\.json$/)[0];
+    const tid = tname.slice(7, -5);
+    const created = w.read(tname).createdAt;
+    assert.equal(setTicketCancel(w.opts(), tid).ok, true);
+    w.t += 2000;
+    for (const g of gates.splice(0)) g();
+    const e = await wait;
+    assert.equal(e.code, 'ECANCELLED');
+    assert.deepEqual(w.files(/^ticket-/), [], 'the ticket is gone');
+    const [c] = recentCancels(w.dir, { now: w.t });
+    assert.equal(c.id, tid);
+    assert.equal(c.kind, 'wait');
+    assert.equal(c.queuedAt, created);
+    assert.equal(c.startedAt, null);
+    assert.equal(c.label, 'waits');
+    assert.equal(c.how, 'ended');
+    assert.deepEqual([c.spared, c.left, c.sparedMore, c.leftMore], [[], [], 0, 0]);
+    holder.release();
+  } finally { w.done(); }
 });

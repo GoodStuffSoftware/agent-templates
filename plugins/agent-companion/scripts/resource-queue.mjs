@@ -31,13 +31,14 @@ import { constants as osConstants, cpus } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, holdLeases, REENTRY_ENV, BOX_ENV, reapSettings, makeTickSchedule, reapPlan, defaultReapTable,
+  appendCancelRecord, capNames,
   reserveResource, unreserveResource, holdMine, resumeMine, releaseLease, setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop,
 } from './ci-budget.mjs';
 import {
   BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, slowCapOf, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
 } from './lib/resource-rules.mjs';
 import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason, endProcessesOnce } from './lib/win-proc.mjs';
-import { createRunControl, cancelMessage, CONTROL_SIDE_EXTS, CANCEL_WAIT_MAX_MS } from './lib/run-control.mjs';
+import { createRunControl, cancelMessage, ctlFile, CONTROL_SIDE_EXTS, CANCEL_WAIT_MAX_MS } from './lib/run-control.mjs';
 import { collectJobsReport, formatJobs, JOB_ROWS_DEFAULT } from './lib/lease-jobs.mjs';
 import { readTree } from './lib/reaper.mjs';
 import { opt } from '../hooks/lib/context.mjs';
@@ -595,14 +596,18 @@ export async function runUnderQueue({
     return Array.isArray(rows) ? rows : defaultReapTable();
   };
   let control = null;
+  let leaseStartedAt = 0; let leaseLabel = label;
   const sideFiles = () => (leased && lease.dir && lease.id ? CONTROL_SIDE_EXTS.flatMap((x) => [join(lease.dir, `lease-${lease.id}${x}`), join(lease.dir, `lease-${lease.id}${x}.tmp`)]) : []);
   if (leased && !lease.bound && lease.dir && lease.id) {
     try {
       const jobOn = Boolean(sampler.job?.on && sampler.helper);
-      let startedAt = 0;
-      try { startedAt = Number(JSON.parse(readFileSync(lease.file, 'utf8')).startedAt) || 0; } catch { startedAt = 0; }
+      try {
+        const rec = JSON.parse(readFileSync(lease.file, 'utf8'));
+        leaseStartedAt = Number(rec.startedAt) || 0;
+        if (typeof rec.label === 'string') leaseLabel = rec.label;
+      } catch { leaseStartedAt = 0; }
       control = createRunControl({
-        dir: lease.dir, id: lease.id, startedAt,
+        dir: lease.dir, id: lease.id, startedAt: leaseStartedAt,
         helper: jobOn ? sampler.helper : null, job: jobOn ? { name: `Local\\ac-lease-${lease.id}` } : null,
         snapshot: io.controlSnapshot ?? controlSnapshot, endProcesses: io.endProcesses ?? endProcessesOnce,
         setSlow: jobOn ? rateGate.setSlow : null, slowCores: slow.cores, never: reapSettings(ledger).never, platform: io.platform ?? process.platform,
@@ -619,10 +624,31 @@ export async function runUnderQueue({
     try { control?.stop(); } catch { /* best effort */ }
     for (const f of sideFiles()) { try { unlinkSync(f); } catch { /* gone */ } }
   };
+  // How a cancelled job ended, written to the queue folder BEFORE the lease goes (the page reads the lease gone, then looks for this).
+  // Only for a cancel that stands (a refused one is not cancelled). Once per run; a failure here never stops the release.
+  let cancelWritten = false;
+  const writeCancelRecord = () => {
+    if (cancelWritten || !control?.cancelled || !leased || !lease?.dir || !lease?.id) return;
+    cancelWritten = true;
+    try {
+      let sparedAll = [];
+      try {
+        const ctl = JSON.parse(readFileSync(ctlFile(lease.dir, lease.id), 'utf8'));
+        if (Array.isArray(ctl?.spared)) sparedAll = ctl.spared.map((s) => (typeof s === 'string' ? s : s?.name)).filter((n) => typeof n === 'string' && n);
+      } catch { sparedAll = []; }
+      const sp = capNames(sparedAll);
+      const lf = capNames(control.left.map((l) => l?.name || 'process'));
+      appendCancelRecord(lease.dir, {
+        id: lease.id, kind: 'run', startedAt: leaseStartedAt, queuedAt: null, label: String(leaseLabel ?? ''), at: Date.now(),
+        how: lf.names.length ? 'left' : 'ended', spared: sp.names, sparedMore: sp.more, left: lf.names, leftMore: lf.more,
+      });
+    } catch { /* best effort */ }
+  };
   if (control?.checkBeforeSpawn()) { // a cancel was waiting: the command never starts, nothing ran, nothing is left to wait for
     await controlDone();
     sampler.helper?.close();
     const capCancel = tmpCapture(null);
+    writeCancelRecord();
     lease?.release();
     tmpFinish(capCancel);
     const at = control.cancelAt;
@@ -736,13 +762,15 @@ export async function runUnderQueue({
     clearTimeout(abort.timer);
     for (const [s, h] of handlers) process.off(s, h);
     const cap = tmpCapture(jobPids);
+    const wasCancelled = Boolean(control?.cancelled); const cancelAt = control?.cancelAt ?? null;
+    writeCancelRecord();
     if (!lease?.bound) lease?.release();
     tmpFinish(cap);
-    const wasCancelled = Boolean(control?.cancelled); const cancelAt = control?.cancelAt ?? null;
     controlEnd();
     return wasCancelled ? cancelRunExit(cancelAt, err) : code;
   } catch (e) { // a throw: the same rule as every other way out; the lease stays until a cancelled job's processes are gone
     await controlDone();
+    writeCancelRecord(); // a throw after a cancel: the ledger's exit hook releases the lease later, so the record goes first
     if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the Slow down limit does not outlive the wrapper
     controlEnd();
     throw e;
