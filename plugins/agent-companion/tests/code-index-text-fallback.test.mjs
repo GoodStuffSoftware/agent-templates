@@ -6,7 +6,7 @@ import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -162,6 +162,9 @@ test('state: still being built, wait over: the reason and a text search of the n
     const j = JSON.parse((await cli(['search', 'onlyInThisWorktree', '--json'], wt, WAIT)).stdout);
     assert.equal(j.textSearch.state, 'building');
     assert.equal(j.textSearch.hits[0].path, 'src/only-here.js');
+    // the telemetry row says the index did not answer (from: none), not "main-copy"
+    const rows = readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((x) => x.action === 'query');
+    assert.equal(rows.at(-1).from, 'none', JSON.stringify(rows.at(-1)));
   } finally { release(); }
 });
 

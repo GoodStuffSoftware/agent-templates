@@ -382,7 +382,7 @@ async function cmdSearch({ flags, pos: posIn }) {
     }
     if (!text) text = flags.json ? JSON.stringify(result) : formatSearch(result, { budgetTokens: budget }).text;
     out(text);
-    row('query', { ...provenance({ agent: flags['agent-id'], cwd, fr, kick0, answer: result }), kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, ...(result.nameFallback ? { name_fallback: result.nameFallback.found ? 'answered' : 'empty', names: result.nameFallback.names.length } : {}), out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    row('query', { ...provenance({ agent: flags['agent-id'], cwd, fr, kick0, answer: tf?.ok ? null : result }), kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, ...(result.nameFallback ? { name_fallback: result.nameFallback.found ? 'answered' : 'empty', names: result.nameFallback.names.length } : {}), out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
   } finally { closeDb(db); }
   return 0;
 }
