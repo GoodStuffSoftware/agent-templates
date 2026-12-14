@@ -80,7 +80,7 @@ test('a repo in code_index_projects gets the code index and no code-graph output
     // The same repo gets the code index: its one-line spawn addition is on.
     for (const k of keys) process.env[k] = s.env[k];
     const { codeIndexBriefAddition } = await import('../hooks/lib/sg-brief.mjs');
-    assert.match(codeIndexBriefAddition({ cwd: s.repo, session_id: 'sess-guard' }, { isCanary: true }), /^\n\n\[code-index\] Search code first/);
+    assert.match(codeIndexBriefAddition({ cwd: s.repo, session_id: 'sess-guard' }, { isCanary: true }), /^\n\n\[code-index\] Search first/);
   } finally {
     for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
     s.fx.cleanup();

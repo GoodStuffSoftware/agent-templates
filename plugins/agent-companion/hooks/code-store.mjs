@@ -32,8 +32,8 @@ const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 /** The session-start line. `--kind transcript` is advertised only while the transcript store is on (it is off by default, and a query there finds nothing). */
 export function sessionLine({ transcripts = gateOn('transcript_store') } = {}) {
   const script = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'code-index.mjs').split(sep).join('/');
-  return '[code-index] Search code with `node "' + script + '" search <name or words>` first (definitions, text, memory lessons' + (transcripts ? '; `--kind transcript` for earlier sessions' : '') + '). '
-    + 'Fall back to grep after an empty or ambiguous answer, and for logs, config and files created this session.';
+  return '[code-index] Search code with `node "' + script + '" search <one name>` first (function, class, file or exact string; sentence only as fallback' + (transcripts ? '; `--kind transcript` for earlier sessions' : '') + '). '
+    + 'Grep after an empty or ambiguous answer, and for logs, config, new files.';
 }
 
 /** Plain folder (no .git at or above it): is a listed repo within two levels below? Bounded scan, dot folders and node_modules skipped. */
