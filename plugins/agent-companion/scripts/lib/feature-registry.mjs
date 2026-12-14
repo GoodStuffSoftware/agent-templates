@@ -81,7 +81,7 @@ export const REGISTRY = [
   { id: 'runaway', class: T, options: ['runaway_*', 'session_budget_units'], hooks: ['runaway-check.mjs', 'runaway-notice.mjs'], guards: [],
     cost: 'inject', saving: none('runaway sessions stopped'), benefit: null, proposed: 'merge:plan_allowance' },
   { id: 'notice_hold', class: T, options: ['notice_hold'], hooks: [], guards: [], cost: 'inject',
-    saving: est('lead context not re-read for held paused-worker notices (cache-read price) minus the handed-over text', 'notice_hold'), benefit: null },
+    saving: est('lead context not re-read for held paused-worker notices (cache-read price) minus the handed-over text. Notes about side sessions (those that name a merge, landing, deploy, release or go-live) are left out of the hold: the only harmless rule saved 0.06% and 0.13% of a week of usage in the two recorded periods, below the 0.3% that would justify it, and a broader rule held notes the lead acted on', 'notice_hold'), benefit: null },
   { id: 'step_budget', class: T, options: ['step_budget*'], hooks: [], guards: ['step-budget'], cost: 'inject+deny',
     saving: none('worker steps capped'), benefit: obs('workers stopped at the step budget') },
   { id: 'spawn_guard', class: T, options: ['spawn_telemetry', 'premium_*', 'type_line_required', 'project_*', 'opus_writer_policy', 'routing_profile'],

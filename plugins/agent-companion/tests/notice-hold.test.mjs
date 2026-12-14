@@ -283,3 +283,28 @@ test('the judge returns the notices it split, the result whole even when it quot
   const two = judge(notice({ id: 'aaa111', result: 'ONE' }) + '\n' + notice({ id: 'bbb222', name: 'Other', result: 'TWO' }), filesFor(['aaa111', 'bbb222']));
   assert.deepEqual(two.notices.map((n) => [n.id, n.name, n.result]), [['aaa111', 'Job', 'ONE'], ['bbb222', 'Other', 'TWO']]);
 });
+
+test('landing words let the notice through, done, planned or negated; push, paths and code spans do not count', () => {
+  const files = filesFor(['aaa111']);
+  const through = [
+    'merge', 'It merges after tests', 'Merged to the branch', 'merging soon', 'land', 'it lands', 'landed', 'landing next',
+    'deploy', 'deploys at noon', 'deployed', 'deploying', 'release', 'releases', 'released', 'releasing',
+    'go live', 'it goes live', 'going live', 'went live', 'go-live tomorrow', 'live on the site', 'MERGED',
+    'Nothing is deployed yet', 'Will merge once green.', 'waiting (merged)',
+  ];
+  for (const r of through) {
+    const j = judge(notice({ result: `WAITING FOR JOB, ${r}` }), files);
+    assert.equal(j.hold, false, r);
+    assert.equal(j.why, 'landing-words', r);
+  }
+  const held = [
+    'pushed', 'push to origin', 'pushing', 'file release/1.2 is checked', 'job pre-merge-tests runs', 'see deploy.sh',
+    'merge_base is set', '`merged` and `deploy now` in code', 'src/land/x.mjs', 'C:\\proj\\release\\1.2', 'olive', 'delivered', 'relive', 'unmerged',
+  ];
+  for (const r of held) {
+    const j = judge(notice({ result: `WAITING FOR JOB, ${r}` }), files);
+    assert.equal(j.hold, true, r);
+  }
+  // a contract tag keeps its own reason
+  assert.equal(judge(notice({ result: 'BLOCKED: merged' }), files).why, 'contract-tag');
+});
