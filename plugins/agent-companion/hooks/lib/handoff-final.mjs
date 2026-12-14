@@ -185,7 +185,7 @@ export function createEvidence() {
   const events = []; // one per assistant tool call, in order: { id, names (.md files it writes), work, file (a Write/Edit tool, so a failed result means it did nothing), shell (a failed shell call may still have written) }
   const failed = new Map(); // tool_use id of a call that ended in an error -> its error text
   const notices = new Set(); // names of records the plugin named as the worker's own
-  const touched = new Set(); // names of plugin auto records (…-auto-handoff.md) that a work call of the worker mentions (a script or program of its own may have appended to one)
+  const touched = new Set(); // lowercase .md file names that a work call of the worker (a program, a script it wrote, a write that is not a plain look) mentions
   let briefNames = new Set();
   // A failed Write/Edit did nothing at all. A failed shell call may still have written: a heredoc into the handoff followed by a failing command ends in an error
   // too, so it keeps its file names (and its work flag) unless the error text names one of them or says the write itself failed.
@@ -218,7 +218,7 @@ export function createEvidence() {
           else if (b.name === 'PowerShell' && b.input) names = psMdNames(b.input.command);
           else if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(b.name)) file = true;
           const work = isWorkCall(b.name, b.input);
-          if (work && b.input && typeof b.input.command === 'string') for (const m of b.input.command.matchAll(/[^\s"'`\\/]*-auto-handoff\.md/gi)) touched.add(m[0].toLowerCase());
+          if (work) for (const n of mdTokens(b.input)) touched.add(n);
           events.push({ id: b.id || null, names, file, shell: b.name === 'Bash' || b.name === 'PowerShell', work });
         } else if (b.type === 'tool_result' && b.is_error === true && b.tool_use_id) failed.set(b.tool_use_id, resultText(b.content));
       }
@@ -285,11 +285,22 @@ export function plannedHandoff(msg, { own = new Set(), brief = new Set(), exists
   return best ? { path: best, form: 'named' } : null;
 }
 
-// Stored file proof (names found changed during the run) that may be used for this worker. The plugin's own automatic record is rewritten during a run for reasons that
-// are not the worker's, so its modified time proves a write only when a work call of the worker (a program, a script) also mentions that record.
+// Every .md file name (lowercase) in the text values of a tool input: a path with any slashes, a name built from a variable or after a cd, a name inside a script the
+// worker wrote. Matching on the name alone is enough for this check.
+const MD_TOKEN_RE = /[^\s"'`\\/:<>|;,()=*?[\]{}]+\.md(?![\w-])/gi;
+function mdTokens(input) {
+  const out = []; const walk = (v, d) => {
+    if (typeof v === 'string') { for (const m of v.matchAll(MD_TOKEN_RE)) out.push(m[0].toLowerCase()); } else if (d < 4 && v && typeof v === 'object') for (const x of Object.values(v)) walk(x, d + 1);
+  };
+  walk(input, 0); return out;
+}
+
+// Stored file proof (names the SubagentStop hook found changed during the run) that may be used for this worker. A modified time alone proves nothing: another
+// worker, a hook or the plugin itself may change the same file during the run. It counts only for a file that at least one work call of the worker's own names
+// (isWorkCall: a program, a script, a write that is not a plain look; a Read, cat, tail or ls is not). One rule for every declared handoff file.
 export function usableProof(proven, ev) {
   if (!proven || !proven.size) return new Set();
-  return new Set([...proven].filter((n) => !/-auto-handoff\.md$/.test(n) || (ev && ev.touched && ev.touched.has(n))));
+  return new Set([...proven].filter((n) => ev && ev.touched && ev.touched.has(n)));
 }
 
 // The path a final message DECLARES as its handoff (0.36.21): the exact "DONE: partial, handoff at <path>" words or a "Handoff:" / "Handoff at" label (forms 1 and 2),

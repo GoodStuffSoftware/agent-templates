@@ -25,15 +25,16 @@ const W = await import('../scripts/release-watch.mjs');
 
 const ts = (min) => new Date(T + HOUR + min * 60e3).toISOString();
 // One worker: an optional shell command (tool: 'Bash' | 'PowerShell'), then a final report.
-function put(id, { cmd = null, tool = 'Bash', report }) {
+function put(id, { cmd = null, tool = 'Bash', calls = null, report }) {
   const sd = join(claude, 'projects', 'C--hf', 'sess', 'subagents'); mkdirSync(sd, { recursive: true });
   const L = [{ type: 'user', timestamp: ts(0), message: { role: 'user', content: 'Do the invented task.' } }];
   let i = 0;
-  if (cmd) {
-    L.push({ type: 'assistant', timestamp: ts(1), requestId: `${id}-a`, message: { role: 'assistant', model: 'claude-sonnet', usage: { input_tokens: 1000, output_tokens: 10 }, content: [{ type: 'tool_use', id: `${id}-t`, name: tool, input: { command: cmd } }] } });
-    L.push({ type: 'user', timestamp: ts(2), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `${id}-t`, content: 'ok' }] } });
+  const list = calls || (cmd ? [{ name: tool, input: { command: cmd } }] : []);
+  list.forEach((c, k) => {
+    L.push({ type: 'assistant', timestamp: ts(1), requestId: `${id}-a${k}`, message: { role: 'assistant', model: 'claude-sonnet', usage: { input_tokens: 1000, output_tokens: 10 }, content: [{ type: 'tool_use', id: `${id}-t${k}`, name: c.name, input: c.input }] } });
+    L.push({ type: 'user', timestamp: ts(2), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `${id}-t${k}`, content: 'ok' }] } });
     i = 1;
-  }
+  });
   L.push({ type: 'assistant', timestamp: ts(5), requestId: `${id}-b`, message: { role: 'assistant', model: 'claude-sonnet', usage: { input_tokens: 1000 + i, output_tokens: 10 }, content: [{ type: 'text', text: report }] } });
   writeFileSync(join(sd, `agent-${id}.jsonl`), L.map((l) => JSON.stringify(l)).join('\n'));
   writeFileSync(join(sd, `agent-${id}.meta.json`), JSON.stringify({ agentType: 'agent-companion:ac-sonnet-high', finished: true }));
@@ -51,7 +52,7 @@ test('written by an inline Python program: partial before, planned once the stop
 });
 
 test('written by a script of its own: the stored proof counts', () => {
-  put('sc', { cmd: 'node make-handoff.mjs', report: `STATUS: partial\nDONE: partial, handoff at ${H}` });
+  put('sc', { calls: [{ name: 'Write', input: { file_path: '/w/tmp/make.mjs', content: `import fs from 'fs'; fs.appendFileSync(process.argv[2] + '/task-handoff.md', 'state')` } }, { name: 'Bash', input: { command: 'node /w/tmp/make.mjs /w/tmp' } }], report: `STATUS: partial\nDONE: partial, handoff at ${H}` });
   proofRow('sc');
   assert.equal(run().plannedHandoffs, 1);
 });
@@ -132,11 +133,17 @@ test('the plugin\'s own automatic record proves nothing until the file is change
   assert.equal(changedDuringRun(f, now - 60e3, now + 60e3).changed, true, 'the worker appended later');
 });
 
-test('the plugin\'s own record in a report: the stored proof counts only when a program of the worker mentions that record', () => {
-  const A = '/w/tmp/job-worker-auto-handoff.md';
-  const rep = `STATUS: partial\nHandoff: ${A}`;
-  put('au1', { cmd: `python -c "p='${A}'; open(p,'a').write('next')"`, report: rep }); proofRow('au1', { path: A });
-  put('au2', { cmd: 'tail -n 5 ' + A, report: rep }); proofRow('au2', { path: A });
-  put('au3', { cmd: 'ls', report: rep }); proofRow('au3', { path: A });
-  assert.equal(run().plannedHandoffs, 1, 'only the worker that ran a program on the record');
+test('the same rule for every declared file: a stored proof counts only when a work call of the worker names the file', () => {
+  for (const [name, A] of [['plain', H], ['auto', '/w/tmp/job-worker-auto-handoff.md']]) {
+    const rep = `STATUS: partial\nHandoff: ${A}`;
+    const base = A.split('/').pop();
+    put(`${name}-py`, { cmd: `python -c "open('${A}','a').write('next')"`, report: rep });
+    put(`${name}-node`, { cmd: `node -e "require('fs').appendFileSync('${base}','x')"`, report: rep });
+    put(`${name}-win`, { cmd: `cd /w/tmp && python -c "open(r'C:\\w\\tmp\\${base}','a')"`, report: rep });
+    put(`${name}-look`, { cmd: `tail -n 5 ${A}; cat ${A}; ls -l ${A}; grep x ${A}; stat ${A}; wc -l ${A}; test -f ${A}; sed -n 1,5p ${A}`, report: rep });
+    put(`${name}-read`, { calls: [{ name: 'Read', input: { file_path: A } }], report: rep });
+    put(`${name}-other`, { cmd: 'ls', report: rep }); // another worker changed the shared file during the run
+    for (const k of ['py', 'node', 'win', 'look', 'read', 'other']) proofRow(`${name}-${k}`, { path: A });
+  }
+  assert.equal(run().plannedHandoffs, 6, 'python, node and the other spelling, for both kinds of file');
 });
