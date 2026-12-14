@@ -124,21 +124,21 @@ test('hook entry: main thread gets output, a subagent and a task notification do
   } finally { fx.cleanup(); }
 });
 
-test('LESSON: lines are extracted and harvested into the lesson log, never into knowledge.json', () => {
+test('LESSON: lines are extracted and harvested into the lesson log, never into knowledge.json', async () => {
   const fx = makeFixture();
   try {
     assert.deepEqual(extractLessons('STATUS: done\nLESSON: always run the lint step before the push\nnot LESSON: x'), ['always run the lint step before the push']);
     assert.deepEqual(extractLessons('no lesson here'), []);
     const p = { session_id: 's4', cwd: fx.dir, last_assistant_message: 'done.\nLESSON: run the lint step before the push to catch style errors early' };
-    const a = harvestLessons(p);
+    const a = await harvestLessons(p);
     assert.equal(a.length, 1);
-    assert.deepEqual(Object.keys(a[0]).sort(), ['agent_id', 'agent_type', 'at', 'project', 'role', 'session', 'text']);
+    assert.deepEqual(Object.keys(a[0]).sort(), ['agent_id', 'agent_type', 'at', 'project', 'session', 'text']);
     assert.equal(live().length, 0);
     assert.ok(!existsSync(knowledgePath()));
     assert.equal(readLessons().length, 1);
-    harvestLessons({ ...p, session_id: 's5' });
+    await harvestLessons({ ...p, session_id: 's5' });
     assert.equal(readLessons().length, 2);
-    assert.equal(harvestLessons({ session_id: 's4', last_assistant_message: 'nothing' }).length, 0);
+    assert.equal((await harvestLessons({ session_id: 's4', last_assistant_message: 'nothing' })).length, 0);
   } finally { fx.cleanup(); }
 });
 
@@ -152,12 +152,34 @@ test('hook entry stop: a LESSON line becomes one log row through the real proces
   } finally { fx.cleanup(); }
 });
 
-test('a broken knowledge file does not stop a lesson from being logged and is left untouched', () => {
+// A SubagentStop payload as Claude Code sends it: no prompt and no brief, only the path of the worker's transcript.
+const stopPayload = (fx, id, brief) => {
+  const file = join(fx.dir, `agent-${id}.jsonl`);
+  if (brief !== undefined) writeFileSync(file, [{ type: 'user', message: { role: 'user', content: brief } }, { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'ROLE: lander' }] } }].map((r) => JSON.stringify(r)).join('\n'));
+  return { hook_event_name: 'SubagentStop', session_id: 's8', agent_id: id, agent_type: 'general-purpose', cwd: fx.dir, agent_transcript_path: file, last_assistant_message: 'LESSON: check the lock file before editing shared state' };
+};
+
+test('the role of a lesson comes from the ROLE: line of the brief in the worker transcript, and is left out when there is none', async () => {
+  const fx = makeFixture();
+  try {
+    const stop = (id, brief) => assert.equal(runHook(HOOK, stopPayload(fx, id, brief), { args: ['--event', 'stop'] }).status, 0);
+    stop('w1', 'TYPE: bounded-feature\nROLE: Writer\nAdd a flag to the sample tool.');
+    stop('w2', 'TYPE: bounded-feature\nAdd a flag to the sample tool. The role: anyone.');
+    stop('w3'); // no transcript on disk
+    const byId = Object.fromEntries(readLessons().map((r) => [r.agent_id, r]));
+    assert.deepEqual(Object.keys(byId).sort(), ['w1', 'w2', 'w3']);
+    assert.equal(byId.w1.role, 'writer');
+    assert.ok(!('role' in byId.w2));
+    assert.ok(!('role' in byId.w3));
+  } finally { fx.cleanup(); }
+});
+
+test('a broken knowledge file does not stop a lesson from being logged and is left untouched', async () => {
   const fx = makeFixture();
   try {
     mkdirSync(dirname(knowledgePath()), { recursive: true });
     writeFileSync(knowledgePath(), '{ not json');
-    assert.equal(harvestLessons({ session_id: 's7', last_assistant_message: 'LESSON: this goes to the log and nowhere else' }).length, 1);
+    assert.equal((await harvestLessons({ session_id: 's7', last_assistant_message: 'LESSON: this goes to the log and nowhere else' })).length, 1);
     assert.equal(readFileSync(knowledgePath(), 'utf8'), '{ not json');
   } finally { fx.cleanup(); }
 });

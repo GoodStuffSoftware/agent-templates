@@ -959,7 +959,7 @@ In `state/`:
 | `ledger/repeats-<date>.json` | the weekly background run, before the feature ledger | the repeat list of that week: at most ten problems that two or more lead sessions reported, with counts, cost and a suggested fix ([KNOWLEDGE.md](KNOWLEDGE.md#the-repeat-list)) |
 | `knowledge-drops-seen.json` | the store | which dropped records were already logged, so `knowledge-drops.jsonl` gets one row per record |
 
-Beside `knowledge.json` in `config/`: `knowledge-lessons.jsonl`, one row per `LESSON:` line of a worker (`at`, `session`, `agent_id`, `agent_type`, `role`, `project`, `text`, and `record` for a moved old record), and `knowledge-fixes.jsonl`, one row per fix recorded with `knowledge.mjs repeats --fixed`. No hook reads them back.
+Beside `knowledge.json` in `config/`: `knowledge-lessons.jsonl`, one row per `LESSON:` line of a worker (`at`, `session`, `agent_id`, `agent_type`, `project`, `text`, `role` when the worker's brief has a `ROLE:` line, and `record` for a moved old record), and `knowledge-fixes.jsonl`, one row per fix recorded with `knowledge.mjs repeats --fixed`. No hook reads them back.
 
 ### `unknown-agent-types.jsonl`: harness drift signal
 
