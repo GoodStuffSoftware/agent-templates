@@ -224,3 +224,53 @@ test('no spawn telemetry in the window: reports cleanly, no throw', async () => 
     cleanup();
   }
 });
+
+test('no default file or byte limit: more pairs than the old 3000-file limit are all checked (a limit once hid 20 of 21 mismatches)', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const now = new Date('2026-09-23T12:15:00.000Z');
+    const n = 3010; // more than the old default file limit
+    const rows = [];
+    for (let i = 0; i < n; i++) {
+      const sid = `sess-many-${i}`;
+      rows.push(spawnRow('2026-09-23T12:00:00.000Z', sid, 'sonnet'));
+      subagentTranscript(dir, sid, 'agent-a.jsonl', {
+        headTs: '2026-09-23T12:00:02.000Z', version: '2.1.290',
+        tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-5',
+      });
+    }
+    appendFileSync(join(telemetryDir(), 'spawns.jsonl'), `${rows.join('\n')}\n`);
+    const result = await scanModelMismatches({ now, transcriptsRoot: join(dir, 'proj') });
+    assert.equal(result.truncated, false);
+    assert.equal(result.scope.sentence, '');
+    assert.equal(result.checked, n);
+    assert.equal(result.mismatches.length, n);
+  } finally {
+    cleanup();
+  }
+});
+
+test('an injected file limit is reported in the result with what was left out', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const now = new Date('2026-09-23T12:15:00.000Z');
+    const rows = [];
+    for (let i = 0; i < 4; i++) {
+      const sid = `sess-cap-${i}`;
+      rows.push(spawnRow('2026-09-23T12:00:00.000Z', sid, 'sonnet'));
+      subagentTranscript(dir, sid, 'agent-a.jsonl', {
+        headTs: '2026-09-23T12:00:02.000Z', version: '2.1.290',
+        tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-5',
+      });
+    }
+    appendFileSync(join(telemetryDir(), 'spawns.jsonl'), `${rows.join('\n')}\n`);
+    const result = await scanModelMismatches({ now, transcriptsRoot: join(dir, 'proj'), maxFiles: 1 });
+    assert.equal(result.truncated, true);
+    assert.equal(result.scope.leftOutFiles, 3);
+    assert.equal(result.scope.newestFirst, true);
+    assert.match(result.scope.sentence, /, the newest files; 3 older files left out$/);
+    assert.equal(result.mismatches.length, 1);
+  } finally {
+    cleanup();
+  }
+});

@@ -1493,7 +1493,8 @@ const modelResolutionMismatch = {
         `"${m.actual}" (${m.supersededBy}) — session build ${m.buildVersion || 'unknown'}` +
         `${m.belowFloor ? ' (below the alias-resolution floor: expected, but confirms the hazard is live)' : ' (at/above the floor: this should NOT still be happening)'} — ${m.file}`));
     findings.push(`${result.matched} spawn/transcript pair(s) correlated, ${result.unmatched} spawn row(s) had no matching transcript within tolerance`);
-    if (result.truncated) findings.push('scan was truncated by the file/byte/time cap — some recent activity may be uncounted');
+    if (result.scope?.sentence) findings.push(`scan ${result.scope.sentence}: some recent activity may be uncounted`);
+    if (result.timeCut) findings.push('scan stopped at the time limit: some recent activity may be uncounted');
     return { status: result.mismatches.length ? 'warn' : 'ok', findings, data: result };
   },
 };
