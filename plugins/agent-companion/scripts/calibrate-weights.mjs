@@ -426,11 +426,11 @@ export function fitRate(rows, { boot = 400 } = {}) {
 // --- One figure per weekly window, and the lasting-change rule ---------------------------------------------------------------
 
 // A window can carry a figure only with enough readings and enough of the meter used. Measured on the 10 windows of two accounts that reached
-// 50% and did not straddle a limit change (2026-12-14): a window's figure is carried by its highest readings, because the meter is a whole
+// 50% and did not straddle a limit change (2026-12-14, files over 512 MB included): a window's figure is carried by its highest readings, because the meter is a whole
 // number of points, so a reading at 10% is off by up to 5% of itself and one at 50% by 1%. Cut at 30% of the meter, a window's figure strays
-// up to 6% from its full value; at 40% up to 4.7% (median 3.2%); at 50% median 2.1%, up to 4.5%. MIN_WINDOW_PCT is the highest reading a
-// window must reach. Once it does, the number of readings hardly matters: 2 readings, the highest one included, stay within 1.9% of the
-// full figure (random picks, 300 each); the first 12 readings of a window, all at the low end, do not (median 4.6%). MIN_WINDOW_READINGS = 3
+// up to 7.1% from its full value (median 3.6%); at 40% up to 4.8% (median 2.4%); at 50% median 1.8%, up to 4.8%. MIN_WINDOW_PCT is the highest reading a
+// window must reach. Once it does, the number of readings hardly matters: 2 readings, the highest one included, stay within 1.5% of the
+// full figure (random picks, 300 each); the first 12 readings of a window, all at the low end, do not (median 3.3%, up to 5.8%). MIN_WINDOW_READINGS = 3
 // is the smallest count that leaves a second reading to check the highest one against. (An earlier guess of 8 was wrong: the windows
 // that gave 10.5 and 10.8 with 6 and 7 readings opened before the account's limit change of 2026-11-26, which is why they were low.)
 export const MIN_WINDOW_READINGS = 3;
@@ -441,7 +441,7 @@ export const MIN_LASTING_WINDOWS = 3;
 // A window disagrees with the figure in force only when it lies outside its interval AND more than this far from it (as a share of the figure).
 // An interval is a bootstrap over readings and says how well the figure fits the weeks it came from, not how far one ordinary week strays
 // from it: the shipped figure's interval is 0.7% wide, so an ordinary week already lies outside it. Real weeks do scatter: one account's six
-// windows before its latest change gave 24.5 to 29.7 (2026-12-14 data), so the margin only removes the smallest differences and the rule's
+// windows before its latest change gave 26.8 to 30.7 (2026-12-14 data, large transcripts included), so the margin only removes the smallest differences and the rule's
 // protection is the run of 3 windows that must all lie on one side.
 export const MIN_DISAGREEMENT = 0.05;
 export const KEEP_PREVIOUS = 5;
