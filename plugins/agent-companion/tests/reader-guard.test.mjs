@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import './isolate.mjs';
 import { scanSource } from './fixtures/reader-guard/scan.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import './isolate.mjs';
 import { loadEventSources } from '../scripts/lib/usage/events.mjs';
 import { readRows } from '../scripts/lib/usage/telemetry.mjs';
 

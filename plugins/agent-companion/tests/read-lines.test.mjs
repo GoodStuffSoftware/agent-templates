@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, appendFileSync, mkdtempSync, rmSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import './isolate.mjs';
 import { readLines } from '../scripts/lib/read-lines.mjs';
 
 function withDir(fn) {
