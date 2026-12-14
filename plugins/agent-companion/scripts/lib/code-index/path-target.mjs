@@ -46,7 +46,7 @@ function sameFolder(a, b) {
 /** A `.` or `..` segment after any leading `./`: the part the prefix filter cannot read when it is not at the start. */
 const hasDotSegment = (t) => /(^|\/)\.\.?(\/|$)/.test(t.replace(/\\/g, '/').replace(/^(\.\/)+/, ''));
 /** `./x` and a plain `x` are read from the checkout's top, so a dot segment in them is resolved from there, not from the working folder. */
-const fromTop = (t) => { const u = t.replace(/\\/g, '/'); return !/^(~|\.\.|[A-Za-z]:|\/)/.test(u) && !/^\.$/.test(u) && hasDotSegment(u); };
+const fromTop = (t) => { const u = t.replace(/\\/g, '/').replace(/^(\.\/)+/, ''); return !/^(~|\.\.(\/|$)|[A-Za-z]:|\/)/.test(u) && !/^\.$/.test(u) && hasDotSegment(u); };
 
 const isUp = (rel) => rel === '..' || rel.startsWith('../') || isAbsolute(rel);
 

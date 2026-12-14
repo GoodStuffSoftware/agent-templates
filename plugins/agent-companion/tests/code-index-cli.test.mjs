@@ -589,7 +589,7 @@ let pc;
 function pathCo() {
   if (pc) return pc;
   const base = join(tmp, 'extra', 'pathco');
-  const main = mkRepo(join(base, 'prepo'), { 'src/deep/core.js': 'export function mainCoreFn() { return 1; }\n', 'top.js': 'export function mainTopFn() { return 2; }\n' });
+  const main = mkRepo(join(base, 'prepo'), { 'src/deep/core.js': 'export function mainCoreFn() { return 1; }\n', 'top.js': 'export function mainTopFn() { return 2; }\n', '..foo/bar/dots.js': 'export function dotsFn() { return 9; }\n' });
   appendFileSync(join(main, '.git', 'info', 'exclude'), '.claude/\n');
   const sib = join(base, 'prepo-sib');
   const nested = join(main, '.claude', 'worktrees', 'nest');
@@ -862,7 +862,7 @@ T('search --path with a . or .. segment in the middle or at the end reads it ins
 });
 
 T('search --path that leaves the checkout through .. is not a filter for the whole checkout', () => {
-  const { main, base } = pathCo();
+  const { main } = pathCo();
   for (const p of ['src/../../zzzgone', './src/../../zzzgone']) {
     const out = sr('mainTopFn', p, main);
     assert.ok(!topDef(out), `${p}\n${out}`);
@@ -871,7 +871,6 @@ T('search --path that leaves the checkout through .. is not a filter for the who
   assert.match(sib.split('\n')[0], NOTE, sib);
   assert.match(sib, /sibonly\.js:1-1/, sib);
   assert.ok(!topDef(sr('mainTopFn', `${slashed(main)}/../zzzgone`, main)));
-  assert.ok(base);
 });
 
 T('outline reads a . or .. segment in a file path inside this checkout', () => {
@@ -883,4 +882,23 @@ T('outline reads a . or .. segment in a file path inside this checkout', () => {
   }
   assert.match(o('./src/../src/deep/core.js', deep), /function mainCoreFn 1-1/, 'read from the top, also in a subfolder');
   assert.match(o('src/../top.js', deep), /function mainTopFn 1-1/);
+});
+
+T('search --path: ./.. and ./../x read from the working folder like .. and ../x; a name that starts with two dots is a plain name', () => {
+  const { main } = pathCo();
+  const deep = join(main, 'src', 'deep');
+  assert.ok(hasDef(sr('mainCoreFn', './..', deep)), './.. from src/deep is src');
+  assert.ok(hasDef(sr('mainCoreFn', './../deep', deep)), './../x is read from the working folder');
+  assert.ok(topDef(sr('mainTopFn', './../..', deep)));
+  assert.match(sr('dotsFn', '..foo/./bar', deep), /dots\.js:1-1/, 'a name that starts with two dots is read from the top');
+});
+
+T('search --path with a . or .. segment: another drive-letter case, a missing folder after resolving', () => {
+  const { main } = pathCo();
+  const m = slashed(main);
+  const flip = m.replace(/^([A-Za-z]):/, (_, l) => (l === l.toLowerCase() ? l.toUpperCase() : l.toLowerCase()) + ':');
+  if (flip !== m) assert.ok(hasDef(sr('mainCoreFn', `${flip}/src/../src/deep`, main)), flip);
+  const out = sr('mainCoreFn', 'src/../nonexistentdir', main);
+  assert.match(out, /no indexed file under --path/, out);
+  assert.ok(!hasDef(out));
 });
