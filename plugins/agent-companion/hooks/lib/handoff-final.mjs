@@ -10,7 +10,7 @@
 //      form 1 "exact": the words "DONE: partial, handoff at <path>" on a line, after an optional "STATUS: partial." prefix;
 //      form 2 "declared": a "Handoff:" or "Handoff at" label on a line (also after that prefix) followed by the path;
 //      form 3 "named": a path whose FILE NAME contains "handoff" and ends .md, anywhere in the text;
-//   3. the file is the worker's own. The worker wrote it (Write, Edit, MultiEdit or a shell redirect that did not fail) or the plugin named it as the
+//   3. the file is the worker's own. The worker wrote it (Write, Edit, MultiEdit or a shell redirect; a failed shell call still counts unless its error is about the write) or the plugin named it as the
 //      worker's record in a notice the worker received. That proof is what lets a DECLARED file (form 1 or 2) have any name: "DONE: partial, handoff at
 //      notes/state.md" counts when the worker wrote state.md itself. A state, detail or notes file only mentioned in prose, a file the worker did not
 //      write, and form 3 with no proof stay partial. Form 1 with a file name that contains "handoff" needs no proof, except that it must not be the
@@ -44,9 +44,13 @@ function varMap(cmd) {
   for (const m of cmd.matchAll(VAR_ASSIGN_G)) vars.set(m[1], m[2] ?? m[3] ?? m[4] ?? '');
   return vars;
 }
+const EXPAND_MAX = 200000;
 function expandVars(cmd, vars) {
   let t = cmd;
-  if (vars.size) for (let k = 0; k < 3; k++) t = t.replace(/\$\{(\w+)\}|\$(\w+)/g, (all, a, b) => (vars.has(a || b) ? vars.get(a || b) : all));
+  if (vars.size) for (let k = 0; k < 3; k++) {
+    t = t.replace(/\$\{(\w+)\}|\$(\w+)/g, (all, a, b) => (vars.has(a || b) ? vars.get(a || b) : all));
+    if (t.length > EXPAND_MAX) return cmd; // a variable that quotes itself must not grow without limit
+  }
   return t;
 }
 export function bashMdNames(cmd) {
@@ -173,14 +177,24 @@ export function isWorkCall(name, input) {
   return true;
 }
 
+// What a shell says when a write did not happen (bash, and PowerShell: cannot find path, access denied, could not find a part of the path).
+const WRITE_FAILED_RE = /no such file or directory|permission denied|cannot create|cannot find (?:path|drive)|could not find (?:a part of the path|file|path)|access to the path|access is denied|is a directory|read-only file system|not a directory/;
+const resultText = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => (x && typeof x.text === 'string' ? x.text : '')).join('\n') : '').slice(0, 4000);
 // The worker's own evidence, fed with transcript records (parsed JSON objects) in order. Cheap per record: no stringify, no disk.
 export function createEvidence() {
-  const events = []; // one per assistant tool call, in order: { id, names (.md files it writes), work, file (a Write/Edit tool, so a failed result means it did nothing) }
-  const failed = new Set();
+  const events = []; // one per assistant tool call, in order: { id, names (.md files it writes), work, file (a Write/Edit tool, so a failed result means it did nothing), shell (a failed shell call may still have written) }
+  const failed = new Map(); // tool_use id of a call that ended in an error -> its error text
   const notices = new Set(); // names of records the plugin named as the worker's own
   let briefNames = new Set();
-  // A failed call wrote nothing (a failed Write/Edit did nothing at all; a failed Bash may still have run something, so its work flag stays).
-  const settled = () => events.map((e) => (e.id && failed.has(e.id) ? { ...e, names: [], work: e.file ? false : e.work } : e));
+  // A failed Write/Edit did nothing at all. A failed shell call may still have written: a heredoc into the handoff followed by a failing command ends in an error
+  // too, so it keeps its file names (and its work flag) unless the error text names one of them or says the write itself failed.
+  const settled = () => events.map((e) => {
+    if (!e.id || !failed.has(e.id)) return e;
+    if (e.file) return { ...e, names: [], work: false };
+    if (!e.shell || !e.names.length) return { ...e, names: [] };
+    const msg = failed.get(e.id).toLowerCase();
+    return WRITE_FAILED_RE.test(msg) || e.names.some((n) => msg.includes(n)) ? { ...e, names: [] } : e;
+  });
   const nameSet = (a) => (a instanceof Set ? a : new Set(a));
   return {
     setBrief(text) { briefNames = handoffNamesIn(text); },
@@ -202,8 +216,8 @@ export function createEvidence() {
           else if (b.name === 'Bash' && b.input) names = bashMdNames(b.input.command);
           else if (b.name === 'PowerShell' && b.input) names = psMdNames(b.input.command);
           else if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(b.name)) file = true;
-          events.push({ id: b.id || null, names, file, work: isWorkCall(b.name, b.input) });
-        } else if (b.type === 'tool_result' && b.is_error === true && b.tool_use_id) failed.add(b.tool_use_id);
+          events.push({ id: b.id || null, names, file, shell: b.name === 'Bash' || b.name === 'PowerShell', work: isWorkCall(b.name, b.input) });
+        } else if (b.type === 'tool_result' && b.is_error === true && b.tool_use_id) failed.set(b.tool_use_id, resultText(b.content));
       }
     },
     // Settled view: a write whose tool_result is an error is not a write.
@@ -273,7 +287,7 @@ export function plannedHandoff(msg, { own = new Set(), brief = new Set(), exists
 //      after that report, or a later report that is longer or carries a new status; a short reply to a stale wake-up with no further work does not.
 //   B. The last report does not declare it, but the worker met a soft, hard or end-block handoff limit itself (hitLimit) and wrote a handoff-named file: planned only
 //      when no work follows its last write to that file (and no later long report, as in A).
-//   C. Either way the worker wrote or extended the file itself (ev.writtenMd: its own Write, Edit or shell or PowerShell write that did not fail; the plugin's automatic
+//   C. Either way the worker wrote or extended the file itself (ev.writtenMd: its own Write, Edit or shell or PowerShell write; a failed shell call still counts unless its error names the file or says the write failed; the plugin's automatic
 //      record alone, or a file it only names, is not enough).
 // status: the worker's final status. reports: [{ len, st, pl, seq }] in order: pl = plannedHandoff(text, { own: ev.writtenMd, brief, needOwn: true }) at that time,
 // seq = ev.length at that time (the calls made before the report; calls with an index of seq or more came after it).
@@ -288,8 +302,12 @@ export function plannedFinal({ status, reports, hitLimit, ev }) {
     if (!hitLimit || ev.written.size === 0) return false;
     const w = ev.lastWrite([...ev.written]);
     if (w < 0 || ev.workAfter(w) > 0) return false;
-    ci = reports.findIndex((r) => r.seq > w);
-    if (ci < 0) return true; // no report after the write: the handoff is the last thing it did
+    // The reference is the first real report after the write: one with a status or a handoff reading (the declared words or its file name), not an interim line
+    // such as "waiting for the tests". With no real report, the first text after the write.
+    const after = reports.map((r, i) => i).filter((i) => reports[i].seq > w);
+    if (!after.length) return true; // no report after the write: the handoff is the last thing it did
+    ci = after.find((i) => reports[i].st || reports[i].pl);
+    if (ci === undefined) ci = after[0];
   }
   return reports.slice(ci + 1).every((r) => r.len <= reports[ci].len && (!r.st || r.st === 'partial'));
 }

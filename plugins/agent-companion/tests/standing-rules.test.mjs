@@ -1460,7 +1460,7 @@ test('B1: sessionStartBudget names the dropped rule for a lead and not for a wor
       assert.deepEqual(lead.dropped, [], 'the lead block still fits at 4200 here');
       writeFileSync(rulesPath(), JSON.stringify([BIG_RULE, { id: 'big-two', scope: 'session-start', then: `C${'y'.repeat(900)}` }]));
       const over = sessionStartBudget('lead');
-      assert.deepEqual(over.dropped, ['big-two']);
+      assert.ok(over.dropped.length > 0 && !over.dropped.includes('big-two') && !over.dropped.includes('big-user-rule'), 'the operator rules keep their place, a built-in rule is dropped');
       assert.ok(over.wanted > over.cap);
       assert.ok(over.rules.find((r) => r.id === 'big-user-rule').chars > 2400);
       assert.deepEqual(sessionStartBudget('subagent').dropped, [], 'a worker has fewer rules, so it fits');
@@ -1482,7 +1482,8 @@ test('B1: rules.mjs add, enable and disable warn about a dropped rule after the 
     assert.equal(add.status, 0, 'the edit is not refused');
     assert.match(add.stdout, /added "fill-two"/);
     assert.match(add.stderr, /WARNING: the session-start block is over its budget/);
-    assert.match(add.stderr, /lead: 1 rule would drop \(fill-two\); the block needs \d+ chars, the cap is 4200/);
+    assert.match(add.stderr, /lead: \d+ rules? would drop \([^)]*\); the block needs \d+ chars, the cap is 4200/);
+    assert.doesNotMatch(add.stderr, /would drop \([^)]*fill-two/, 'the operator rule is kept, a built-in rule drops');
     assert.match(add.stderr, /lead-child: /);
     assert.doesNotMatch(add.stderr, /subagent: /, 'the worker block still fits');
     assert.match(add.stderr, /shorten a rule and keep its long form in a spec or doc file[^\n]*raise the standing_rules_max_chars option/);
@@ -1492,7 +1493,7 @@ test('B1: rules.mjs add, enable and disable warn about a dropped rule after the 
     assert.doesNotMatch(off.stderr, /WARNING/, 'disabling the rule clears the overflow');
     const on = runScript('scripts/rules.mjs', ['enable', 'fill-two'], { env });
     assert.equal(on.status, 0, on.stderr);
-    assert.match(on.stderr, /WARNING[\s\S]*fill-two/);
+    assert.match(on.stderr, /WARNING/);
     const raised = runScript('scripts/rules.mjs', ['enable', 'fill-two'], { env: { ...env, CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: '6000' } });
     assert.doesNotMatch(raised.stderr, /WARNING/, 'a raised cap fits it');
   } finally { cleanup(); }
@@ -1510,12 +1511,13 @@ test('B1: rules.mjs budget prints both audiences with each rule\'s length, and a
     const before = readRules().rules.length;
     writeFileSync(rulesPath(), JSON.stringify([BIG_RULE, { id: 'big-two', scope: 'session-start', then: `C${'y'.repeat(900)}` }]));
     r = runScript('scripts/rules.mjs', ['budget'], { env });
-    assert.match(r.stdout, /big-two\s+\(DROPPED\)/);
+    assert.match(r.stdout, /\(DROPPED\)/);
+    assert.doesNotMatch(r.stdout, /big-two\s+\(DROPPED\)/);
     assert.match(r.stdout, /OVER by \d+/);
     const j = runScript('scripts/rules.mjs', ['budget', '--json'], { env });
     const parsed = JSON.parse(j.stdout);
     assert.deepEqual(parsed.audiences.map((a) => a.audience), ['lead', 'lead-child', 'subagent']);
-    assert.deepEqual(parsed.audiences[0].dropped, ['big-two']);
+    assert.ok(parsed.audiences[0].dropped.length > 0 && !parsed.audiences[0].dropped.includes('big-two'));
     assert.equal(readRules().rules.length, before + 2, 'budget wrote nothing');
   } finally { cleanup(); }
 });
@@ -1535,7 +1537,8 @@ test('B2: the scout raises standing_rules_overflow when the config drops a rule,
     const hit = run(env);
     assert.equal(hit.length, 1);
     assert.equal(hit[0].dispatch, 'manual-check');
-    assert.match(hit[0].detail, /lead: 1 rule would drop \(big-two\)/);
+    assert.match(hit[0].detail, /lead: \d+ rules? would drop \(/);
+    assert.doesNotMatch(hit[0].detail, /lead: [^;]*would drop \([^)]*big-two/);
     assert.match(hit[0].detail, /the cap is 4200/);
     assert.match(hit[0].detail, /rules\.mjs budget/);
     assert.equal(run({ CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: '6000' }).length, 0, 'a raised cap clears it');
@@ -1990,4 +1993,119 @@ test('fire log: nothing injected writes no row; the option turns the log off', (
     runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-3', prompt: 'a zebra', cwd: fx.dir }, { args: ['--event', 'user-prompt'] });
     assert.equal(mine(fx).length, 1, 'default on');
   } finally { fx.cleanup(); }
+});
+
+// ---- the operator's own rules keep their place first when the block is too long ------------------------------------
+import { logRuleFires, isOperatorRule } from '../hooks/lib/rules.mjs';
+
+const own = (id, n) => ({ id, builtin: false, then: id.slice(0, 1).repeat(n) });
+const shipped = (id, n) => ({ id, builtin: true, then: id.slice(0, 1).repeat(n) });
+const HEAD = renderRules([{ then: '' }], { maxChars: 100000 }).length - 3; // header length (an empty rule adds the 3-char bullet)
+const LINE = 43; // a 40-char rule
+
+test('too long, operator rules listed last: they all stay, built-in rules are dropped and named, order unchanged (prompt and spawn text)', () => {
+  const list = [shipped('bb-one', 40), shipped('cc-two', 40), shipped('dd-three', 40), own('oo-mine', 40), own('pp-mine', 40)];
+  const out = renderRules(list, { maxChars: HEAD + 2 * LINE });
+  assert.ok(out.includes('o'.repeat(40)) && out.includes('p'.repeat(40)), 'an operator rule was lost');
+  assert.ok(out.indexOf('o'.repeat(40)) < out.indexOf('p'.repeat(40)));
+  for (const c of 'bcd') assert.ok(!out.includes(c.repeat(40)));
+  assert.match(out, /\(3 more rules dropped: over the \d+-char limit: bb-one, cc-two, dd-three\)$/);
+});
+
+test('too long: the kept rules stay in list order, built-ins fill what is left', () => {
+  const list = [shipped('bb-one', 40), own('oo-mine', 40), shipped('cc-two', 40), own('pp-mine', 40)];
+  const out = renderRules(list, { maxChars: HEAD + 3 * LINE });
+  assert.deepEqual(['b', 'o', 'p'].map((c) => out.indexOf(c.repeat(40)) >= 0), [true, true, true]);
+  assert.ok(out.indexOf('b'.repeat(40)) < out.indexOf('o'.repeat(40)) && out.indexOf('o'.repeat(40)) < out.indexOf('p'.repeat(40)));
+  assert.ok(!out.includes('c'.repeat(40)));
+  assert.match(out, /\(1 more rule dropped: over the \d+-char limit: cc-two\)$/);
+});
+
+test('operator rules alone over the limit: kept in order as far as they fit, the rest reported', () => {
+  const list = [shipped('bb-one', 40), own('oo-mine', 40), own('pp-mine', 40), own('qq-mine', 40)];
+  const out = renderRules(list, { maxChars: HEAD + 2 * LINE });
+  assert.ok(out.includes('o'.repeat(40)) && out.includes('p'.repeat(40)));
+  assert.ok(!out.includes('q'.repeat(40)) && !out.includes('b'.repeat(40)));
+  assert.match(out, /\(2 more rules dropped: over the \d+-char limit: bb-one, qq-mine\)$/);
+});
+
+test('everything fits: the same text as the plain in-order layout, no note', () => {
+  const list = [shipped('bb-one', 40), own('oo-mine', 40), shipped('cc-two', 40)];
+  const out = renderRules(list, { maxChars: 100000 });
+  assert.equal(out, '\n\n[agent-companion: standing rules]' + list.map((r) => `\n- ${r.then}`).join(''));
+});
+
+test('session start: the operator rule stays, the warning names the built-in rule that was dropped', () => {
+  const cap = sessionStartMaxChars();
+  const big = Math.floor(cap * 0.6);
+  const mid = Math.floor(cap * 0.4);
+  const list = [shipped('bb-one', big), own('oo-mine', mid), shipped('cc-two', 100)];
+  const res = renderSessionStart(list);
+  assert.deepEqual(res.dropped, ['bb-one']);
+  assert.ok(res.text.includes('o'.repeat(mid)) && res.text.includes('c'.repeat(100)) && !res.text.includes('b'.repeat(big)));
+  assert.match(res.text, /WARNING, standing rules lost: 1 session-start rule dropped: over the \d+-char limit: bb-one\./);
+});
+
+test('an operator rewrite of a built-in rule counts as the operator\'s', () => {
+  assert.equal(isOperatorRule({ builtin: true, operatorText: true }), true);
+  assert.equal(isOperatorRule({ builtin: true }), false);
+  assert.equal(isOperatorRule({ builtin: false }), true);
+  assert.equal(isOperatorRule({ then: 'x' }), false);
+});
+
+test('the fire log drops the same rules as the text and says whose they are', () => {
+  const fx = makeFixture();
+  const cleanup = fx.cleanup;
+  try {
+    const cap = sessionStartMaxChars();
+    const list = [shipped('bb-one', Math.floor(cap * 0.6)), own('oo-mine', Math.floor(cap * 0.4)), shipped('cc-two', 100)];
+    const res = renderSessionStart(list);
+    logRuleFires({ rules: list, scope: 'session-start', cap: res.cap, sessionId: 's-first' });
+    const rows = readJsonl(firesFile(fx)).filter((r) => r.session_id === 's-first');
+    assert.deepEqual(rows.filter((r) => r.dropped).map((r) => r.id), res.dropped);
+    assert.equal(rows.find((r) => r.id === 'oo-mine').operator, true);
+    assert.equal(rows.find((r) => r.id === 'bb-one').operator, false);
+  } finally {
+    cleanup();
+  }
+});
+
+// A scheduled run arrives as one <scheduled-task name="..." file="..."> block holding the task's own text. That text
+// is not the user's words for user-prompt rules; words typed outside the block still are.
+const SCHED_OPEN = '<scheduled-task name="nightly-demo" file="C:\\demo\\tasks\\nightly-demo\\SKILL.md">';
+const SCHED_BODY = 'write me a prompt for a reviewer';
+const SCHED_BLOCK = `${SCHED_OPEN}\n${SCHED_BODY}\n</scheduled-task>`;
+const fireIds = (text) => matchRules({ scope: 'user-prompt', text }).map((r) => r.id);
+
+test('a scheduled run fires no user-prompt rule by its body; the same words typed by a user still fire', () => {
+  const { cleanup } = makeFixture();
+  try {
+    assert.deepEqual(fireIds(SCHED_BLOCK), []);
+    assert.deepEqual(fireIds(SCHED_BODY), ['copyable-prompt']);
+    assert.equal(userOwnText(SCHED_BLOCK).trim(), '');
+  } finally { cleanup(); }
+});
+
+test('words typed next to a scheduled-task block still count, before or after it', () => {
+  const { cleanup } = makeFixture();
+  try {
+    assert.deepEqual(fireIds(`${SCHED_BLOCK}\nwrite me a prompt for a builder`), ['copyable-prompt']);
+    assert.deepEqual(fireIds(`write me a prompt for a builder\n${SCHED_BLOCK}`), ['copyable-prompt']);
+    assert.equal(userOwnText(`before ${SCHED_BLOCK} after`).replace(/\s+/g, ' ').trim(), 'before after');
+  } finally { cleanup(); }
+});
+
+test('a scheduled-task block with no closing tag swallows the rest; a stray closing tag is dropped', () => {
+  const { cleanup } = makeFixture();
+  try {
+    assert.deepEqual(fireIds(`${SCHED_OPEN}\n${SCHED_BODY}`), []);
+    assert.equal(userOwnText(`typed words first\n${SCHED_OPEN}\n${SCHED_BODY}`).trim(), 'typed words first');
+    assert.equal(userOwnText('</scheduled-task> fix the bug').trim(), 'fix the bug');
+    assert.match(userOwnText(`${SCHED_OPEN}\n${SCHED_BODY}`, { strict: true }), /write me a prompt/);
+  } finally { cleanup(); }
+});
+
+test('isEventTurn: a scheduled-task block beside a complete event block is an event turn; alone it is not', () => {
+  assert.equal(isEventTurn(`${SCHED_BLOCK}\n<task-notification>done</task-notification>`), true);
+  assert.equal(isEventTurn(SCHED_BLOCK), false);
 });

@@ -926,7 +926,8 @@ Written by `hooks/standing-rules.mjs` (session-start, user-prompt) and the spawn
 | `id` | string | the rule |
 | `scope` | string | `session-start`, `always`, `user-prompt`, `event-turn` or `spawn` |
 | `chars` | number | characters the rule added (its `"\n- "` line); 0 when dropped |
-| `dropped` | boolean | true when the character cap (`standing_rules_max_chars`, or the session-start cap) cut the rule |
+| `dropped` | boolean | true when the character cap (`standing_rules_max_chars`, or the session-start cap) cut the rule. The operator's own rules are placed before built-in ones, so a built-in rule is cut first |
+| `operator` | boolean | true when the rule or its wording is the operator's own (rows before 0.36.21 lack it) |
 
 ### Knowledge records: files written (0.31.92)
 
@@ -1278,7 +1279,7 @@ At SessionStart, once per session and eligible feature, one row is appended: `{v
 
 What the ledger counts of a session. The row's `at` is the moment the session was put in its arm: the first row ever for that feature and session, even when a resume row falls inside the window and the first one does not. A session counts from `at` if it began then (its first call ever is not earlier than `at`, give or take two minutes; again the first call of the whole transcript, not the first inside the window). A session that was already running carries the feature's rules in its context, in the held-out arm too, so it counts only from its first compaction after `at`, the main session and its workers alike. Usage, corrections, denies, outcome counters and review rows before that moment are dropped. A session with no such moment (running, never compacted since; no transcript; no activity after the moment) is left out, and each trial lists how many were left out and why (`left_out` in the ledger, and in the status reason). The ledger reads a session's holdout rows only when it has one inside the window, plus its first row ever.
 
-Both groups need the minimum. Only sessions from projects that have sessions in both groups count (the interval uses no others), and the held-out group and the normal group each need 30 of them (`paired` in the ledger holds the two counts). Below that the status is `unproven`, as for too few held-out sessions, and the reason shows both counts (`30 held-out and 2 normal sessions, 30 of each needed`). Without this, 30 held-out sessions against 2 normal ones, with no real effect, read "loses" 9% of the time and "wins" 24% of the time.
+Both groups need the minimum. Only sessions from projects that have sessions in both groups count (the interval uses no others), and the held-out group and the normal group each need 30 of them (`paired` in the ledger holds the two counts). A trial decided by a rate, such as review fixes per review, counts the reviewed sessions of projects that have reviewed sessions in both groups; the minimum, the reason, the status line, the page and the interval all use that one set, and so does its count of sessions with an event (at least 5 are needed). Below that the status is `unproven`, as for too few held-out sessions, and the reason shows both counts (`30 held-out and 2 normal sessions, 30 of each needed`). Without this, 30 held-out sessions against 2 normal ones, with no real effect, read "loses" 9% of the time and "wins" 24% of the time.
 
 The code index and lesson recall trials do not use the rules above yet: they count a session whole, from its first call, and do not tally sessions left out. Until they do, they say `cant-tell` with that reason and are never mature, whatever the sample.
 

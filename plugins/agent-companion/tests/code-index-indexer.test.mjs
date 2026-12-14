@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { sqliteAvailable, openCodeDb, closeDb, withWriteLock, LockBusyError, touchLock, lockHolder, takeLock, breakStale, dropLock, LOCK_STALE_MS, getMeta, setMeta, viewTokenizerStale, tokenizerStoreStale, tokenizerSweepDelay, retokBackingOff, settleTokenizerMark, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
 import { sweepViews } from '../scripts/lib/code-index/sweep.mjs';
 import { discoverRepos } from '../scripts/lib/code-index/repos.mjs';
-import { reindexView, reindexPaths, reindexRoots, listedFirst, checkAnchors, gcOrphanContent } from '../scripts/lib/code-index/indexer.mjs';
+import { reindexView, reindexPaths, reindexRoots, listedFirst, checkAnchors, gcOrphanContent, repoEntryGone } from '../scripts/lib/code-index/indexer.mjs';
 import { storeFrontmatterAnchors, hash8 } from '../scripts/lib/code-index/anchors.mjs';
 import { runJob, planWorker } from '../scripts/lib/code-index/index-worker.mjs';
 
@@ -699,6 +699,21 @@ test('tokenizer state: only ENOENT on .git retires a view; an unparsable .git fi
     await reindexView(db, repo, { parser: fakeParser });
     assert.equal(views(), 0, 'ENOENT retires the view');
   } finally { closeDb(db); }
+});
+
+test('repoEntryGone: only ENOENT on the folder\'s .git entry counts; a checkout, a worktree (.git file) and any other lstat error do not', { skip }, () => {
+  const repo = makeRepo('gone-helper', { 'a.js': 'function goneHelper() {}\n' });
+  assert.equal(repoEntryGone(repo), false, 'a normal checkout (.git folder)');
+  const wt = join(root, 'gone-helper-wt');
+  git(repo, 'worktree', 'add', '-q', '-b', 'gone-helper-b', wt);
+  assert.equal(readFileSync(join(wt, '.git'), 'utf8').startsWith('gitdir:'), true);
+  assert.equal(repoEntryGone(wt), false, 'a worktree (.git file)');
+  const empty = join(root, 'gone-helper-empty');
+  mkdirSync(empty, { recursive: true });
+  assert.equal(repoEntryGone(empty), true, 'an existing folder with no .git entry');
+  const fail = (code) => () => { throw Object.assign(new Error(code), { code }); };
+  for (const code of ['EACCES', 'EPERM', 'EBUSY', 'EIO', 'ENOTDIR']) assert.equal(repoEntryGone(repo, fail(code)), false, `${code} keeps the view`);
+  assert.equal(repoEntryGone(repo, fail('ENOENT')), true);
 });
 
 // ---- 0.36.0: a view is marked re-tokenized only when every content row it references is on the current tokenizer ----

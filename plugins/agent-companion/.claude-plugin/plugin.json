@@ -802,7 +802,7 @@
     "standing_rules_max_chars": {
       "type": "number",
       "title": "Standing rules budget (characters)",
-      "description": "Ceiling on the rendered rule block per injection. Rules past the ceiling are dropped and the count is stated, so a budget overrun is visible rather than silent.",
+      "description": "Ceiling on the rendered rule block per injection. Rules past the ceiling are dropped and the count is stated, so a budget overrun is visible rather than silent. Your own rules keep their place first; built-in rules fill what is left.",
       "default": 3000
     },
     "standing_rules_session_start_max_chars": {
@@ -814,7 +814,7 @@
     "standing_rules_fire_log": {
       "type": "boolean",
       "title": "Standing rules fire log",
-      "description": "Default on. Every time the standing-rules hook injects a rule (session start, prompt, spawn), one row per rule is appended to telemetry/standing-rules-fires.jsonl (ts, session_id, agent_id, id, scope, chars, dropped), so how often each rule fires and what it costs can be measured. Append-only, no reads, a failed write is ignored. Off writes nothing. Env override: CLAUDE_PLUGIN_OPTION_STANDING_RULES_FIRE_LOG=0.",
+      "description": "Default on. Every time the standing-rules hook injects a rule (session start, prompt, spawn), one row per rule is appended to telemetry/standing-rules-fires.jsonl (ts, session_id, agent_id, id, scope, chars, dropped, operator), so how often each rule fires and what it costs can be measured. Append-only, no reads, a failed write is ignored. Off writes nothing. Env override: CLAUDE_PLUGIN_OPTION_STANDING_RULES_FIRE_LOG=0.",
       "default": true
     },
     "knowledge_check": {
