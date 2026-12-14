@@ -52,6 +52,7 @@ import {
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { join, dirname, relative } from 'node:path';
+import { readLines } from './read-lines.mjs';
 import { fileURLToPath } from 'node:url';
 import { stateFile, telemetryDir, stateRootPath, opt, rolloutTable, canonicalTaskType } from '../../hooks/lib/context.mjs';
 import { briefDeclarations, declarationValue, BRIEF_ROLES } from '../../hooks/lib/brief-directives.mjs';
@@ -901,8 +902,8 @@ export function spawnRowIndex() {
   const out = { fit: {}, type: {} };
   try {
     const file = join(telemetryDir(), 'spawns.jsonl');
-    if (statSync(file).size > 64 * 1024 * 1024) return out;
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (!existsSync(file)) return out;
+    for (const line of readLines(file)) { // no size limit (0.36.21: it returned nothing over 64 MB)
       if (!line.includes('"tool_use_id"') || !(line.includes('"fit"') || line.includes('"declared_type'))) continue;
       try {
         const r = JSON.parse(line);

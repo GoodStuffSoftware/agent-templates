@@ -21,16 +21,16 @@
 // loadEventSources(root) wires the file-backed ones, reading only below `root`.
 
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { floorHour } from './days.mjs';
 import { settingInstant, readJournal, JOURNAL_FILE } from '../../../hooks/lib/settings-journal.mjs';
 import { configFilePath } from '../../../hooks/lib/context.mjs';
 import { gitClean } from '../git-env.mjs';
+import { readLines } from '../read-lines.mjs';
 
 export const CONFIG_JOURNAL_FILE = 'usage-config-digests.jsonl';
 export const EVENT_KINDS = ['rollout', 'decision', 'release', 'cli', 'setting', 'tag', 'config'];
-const MAX_JSONL_BYTES = 32 * 1024 * 1024;
 
 const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?Z)?$/;
 const val = (x) => (typeof x === 'function' ? x() : x);
@@ -207,10 +207,13 @@ export function configChangeMs(rows, scenario) {
 
 function readJsonl(file) {
   try {
-    if (statSync(file).size > MAX_JSONL_BYTES) return [];
-    return readFileSync(file, 'utf8').split('\n').filter((l) => l[0] === '{').flatMap((l) => {
-      try { return [JSON.parse(l)]; } catch { return []; }
-    });
+    // 0.36.21: no size limit (spawns.jsonl passed the old 32 MiB cap and was read as empty); line by line, so a big file costs no big string.
+    const out = [];
+    for (const l of readLines(file)) {
+      if (l[0] !== '{') continue;
+      try { out.push(JSON.parse(l)); } catch { /* torn or corrupt line */ }
+    }
+    return out;
   } catch { return []; }
 }
 

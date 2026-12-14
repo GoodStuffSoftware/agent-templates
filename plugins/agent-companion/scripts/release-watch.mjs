@@ -13,6 +13,7 @@
 // newest installed agent-companion copy. After sleep, every due check is covered by ONE run and marked done.
 // Hold: option release_watch_hold_minutes (default 30; 0 = notify only).
 
+import { readLines } from './lib/read-lines.mjs';
 import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -203,6 +204,7 @@ export function findOutages({ telTimes = [], calls = [], startFails = [], from, 
 // each file also gives its last row before `from` (the anchor for a gap that began before the window).
 // 0.31.91: only the files a tool hook writes on every call count as proof the hooks ran. Rows from the session-level hooks (hook-timing.jsonl: every prompt and
 // session start) and the denial/review logs keep arriving while tool hooks are dead, so they hid the 12-04 outage.
+export const UNREADABLE_NAMED = 5; // how many unreadable worker transcripts are named in a result (all are counted)
 export const OUTAGE_TELEMETRY_FILES = new Set(['bash-exit.jsonl', 'spawns.jsonl', 'subagent-starts.jsonl']);
 export function telemetryTimes(telDir, from) {
   const out = [];
@@ -215,9 +217,12 @@ export function telemetryTimes(telDir, from) {
       fd = openSync(fp, 'r');
       for (let chunk = 4 << 20; ; chunk *= 4) {
         const len = Math.min(chunk, st.size); const buf = Buffer.alloc(len); readSync(fd, buf, 0, len, st.size - len);
-        let lines = buf.toString('utf8').split('\n'); if (len < st.size) lines = lines.slice(1);
+        // 0.36.21: the lines are cut from the BYTES and decoded one by one, so a tail of up to 1 GiB never becomes one string (a string over about 512 MB cannot be made).
         const t = []; let oldest = Infinity;
-        for (const l of lines) {
+        for (let a = 0; a < len;) {
+          let e = buf.indexOf(10, a); if (e < 0) e = len;
+          const partial = a === 0 && len < st.size; // the first line of a tail that starts mid-file is cut
+          const l = partial ? '' : buf.toString('utf8', a, e); a = e + 1;
           if (!l || l.includes('"session_id":"live-check"')) continue;
           const m = /"(?:at|ts)":\s*(?:"([^"]+)"|(\d+))/.exec(l); if (!m) continue;
           const v = m[2] ? Number(m[2]) : Date.parse(m[1]); if (!(v > 0)) continue;
@@ -440,15 +445,18 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   }
   // 0.36.20: the last change of the handoff limits (see limitChange); the context and units baselines start after it.
   const limChange = limitChange(rd('handoff-limit'), nowMs);
+  const unreadableWorkers = [];
   for (const fp of pick) {
     const proven = fileProof.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]) || new Set();
-    let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
+    // 0.36.21: read line by line, whatever the size. A file that cannot be read is counted and named (unreadableWorkers), never skipped without a word.
+    const lineIt = readLines(fp); let readErr = null; const addedSeen = []; const callsBefore = calls.length; const startFailsBefore = startFails.length; let li = -1;
+    const nextLine = () => { try { return lineIt.next(); } catch (e) { readErr = e; return { done: true }; } };
     let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let planned = false; const reps = []; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
     // The state at the start of this check's window (W0): was a status already given, was the last action a background job, when was the last record. A worker not final then is counted by the check it ends in.
     let stBefore = false; let snapped = false; let tailBgBefore = false; let lastBefore = 0; let tailEnd = false; let endedBefore = false;
     const bgOpen = new Set(); const bgDone = new Set(); const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = []; const hdSeen = new Set();
-    for (let li = 0; li < L.length; li++) {
-      const l = L[li];
+    for (let step = nextLine(); !step.done; step = nextLine()) {
+      const l = step.value; li++;
       if (!l) continue; let o; try { o = JSON.parse(l); } catch { continue; }
       if (o.timestamp && !first) first = Date.parse(o.timestamp);
       const tm = o.timestamp ? Date.parse(o.timestamp) : 0; if (tm > lastT) lastT = tm;
@@ -462,7 +470,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       if (o.type === 'assistant' && o.message?.usage && o.message.model !== '<synthetic>') {
         const k = o.requestId || o.message.id || o.uuid;
         if (!seen.has(k)) {
-          seen.add(k); const us = o.message.usage; u += units(us, o.message.model || '');
+          seen.add(k); addedSeen.push(k); const us = o.message.usage; u += units(us, o.message.model || '');
           peak = Math.max(peak, (us.input_tokens || 0) + (us.cache_read_input_tokens || 0) + (us.cache_creation_input_tokens || 0));
         }
       }
@@ -516,6 +524,11 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         }
       }
     }
+    if (readErr) {
+      // Whatever this file added to the counters shared across files is taken back: a file that fails halfway leaves nothing behind.
+      for (const k of addedSeen) seen.delete(k);
+      calls.length = callsBefore; startFails.length = startFailsBefore;
+      unreadableWorkers.push(fp.replace(/^.*[\\/]/, '')); continue; }
     if (hdByAgent.size) { const e = hdByAgent.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]); if (e) { hookTo += e.timeout; hook += e.error; } }
     if (!first || first < B0 || first > nowMs) continue;
     let w = first >= W0 ? 'since' : first < BT ? 'base' : null;
@@ -744,6 +757,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   };
   const out = build(null);
   if (outages) out.outages = outages;
+  if (unreadableWorkers.length) out.unreadableWorkers = { n: unreadableWorkers.length, files: unreadableWorkers.slice(0, UNREADABLE_NAMED) };
   // 0.36.4: every failing handler row of the dispatcher in the two windows, whether or not a worker could be told for it (leads' own calls are rows too); info only.
   if (hdRows.since.timeout + hdRows.since.error + hdRows.base.timeout + hdRows.base.error) out.dispatchHookRows = hdRows;
   if (noSpawnRow) { out.noSpawnRow = noSpawnRow; out.spawnRowGap = spawnRowGap; }
@@ -1071,6 +1085,7 @@ function checkRow({ at, rs, newest, lead, last, due, late, verdict, flags, evald
     releases: due.map((d) => ({ version: d.r.version, covered: d.idx.map((i) => i + 1) })), window: { from: iso(Math.max(winFrom, newest.T)), to: iso(at) } };
   if (byVersion) row.byVersion = byVersion;
   if (metrics && metrics.outages) row.outages = { intervals: metrics.outages.intervals, excluded: metrics.outages.excluded };
+  if (metrics && metrics.unreadableWorkers) row.unreadableWorkers = metrics.unreadableWorkers;
   if (metrics && metrics.spawnRowGap) row.spawnRowGap = metrics.spawnRowGap;
   if (evald) row.metrics = evald.metrics.map(mrow);
   if (metrics && metrics.spawns) {
@@ -1449,6 +1464,7 @@ const metricLine = (x) => {
   return `       ${String(x.name).padEnd(20)} ${f1(x.value)}${x.unit && x.unit !== 'flag' ? ' ' + x.unit : ''}  limit ${f1(x.limit)}  base ${f1(x.base)}  n=${x.n} ev=${x.events}${x.p != null ? `  p=${x.p < 0.001 ? x.p.toExponential(1) : x.p}` : ''}  ${why}${x.note ? `  [${x.note}]` : ''}`;
 };
 // "hooks down 04:44Z-05:36Z, 5 workers excluded": the outage as its own fact (it never flags or holds).
+export const unreadableText = (u) => `${u.n} worker transcript${u.n === 1 ? '' : 's'} could not be read and ${u.n === 1 ? 'is' : 'are'} not counted${u.files && u.files.length ? `: ${u.files.join(', ')}${u.n > u.files.length ? ` and ${u.n - u.files.length} more` : ''}` : ''}`;
 export const outageText = (o) => `hooks down ${o.intervals.map((v) => `${hhmm(Date.parse(v.from))}–${hhmm(Date.parse(v.to))}`).join(' and ')}, ${o.excluded} worker${o.excluded === 1 ? '' : 's'} excluded`;
 // "no spawn row for 9 of 12 workers (window), 0 of 20 (baseline): left out": the spawn-row exclusion as its own fact, next to the outage text.
 export const spawnGapText = (g) => `no spawn row for ${g.since.missing} of ${g.since.of} workers (window), ${g.base.missing} of ${g.base.of} (baseline): left out of the worker metrics`;
@@ -1494,6 +1510,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
       const us = u ? `  usage ${f1(u.pctPerHour.since)} %/h (base ${f1(u.pctPerHour.base)}), ${(+u.pctWindow).toFixed(2)} % window` : '';
       lines.push(`  ${r.label || `+${CHECK_HOURS[r.check - 1] ?? '?'}h`}  ${hhmm(Date.parse(r.at))}  ${verdictWord(r).padEnd(12)} spawns ${s.spawns ?? '-'}  workers ${s.workers ?? '-'}  bash ${s.bash ?? '-'}${us}${r.late ? '  (late)' : ''}${Array.isArray(r.flags) && r.flags.some((x) => x && x.confirmed === false) ? `  unconfirmed: ${r.flags.filter((x) => x && x.confirmed === false).map((x) => x.name).join(', ')}` : ''}`);
       if (r.outages && Array.isArray(r.outages.intervals)) lines.push(`       ${outageText(r.outages)}`);
+      if (r.unreadableWorkers && r.unreadableWorkers.n) lines.push(`       ${unreadableText(r.unreadableWorkers)}`);
       if (r.spawnRowGap && r.spawnRowGap.since && r.spawnRowGap.base) lines.push(`       ${spawnGapText(r.spawnRowGap)}`);
       // A v1 check row carries `metrics` as the old analysis object, not the v2 metric rows: it has no rows to print.
       for (const x of (Array.isArray(r.metrics) ? r.metrics : []).filter((y) => all || y.status !== 'ok' || y.events > 0 || y.note)) lines.push(metricLine(x));

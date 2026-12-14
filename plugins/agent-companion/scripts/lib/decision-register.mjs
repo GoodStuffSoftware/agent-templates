@@ -31,6 +31,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, openSync, readSync, closeSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { readLines } from './read-lines.mjs';
 import { createHash } from 'node:crypto';
 import { configDir, stateFile as stateFilePath, telemetryDir, stateRootPath, rolloutTable, rolloutStartMs, compareVersions, writeTextAtomic } from '../../hooks/lib/context.mjs';
 import { METRIC_CATALOG, LEAD_LEVEL_METRICS, metricDayStat, buildLeadIndex } from './usage/metrics/index.mjs';
@@ -49,7 +50,6 @@ export const OPEN_FLAG_DAYS = 30; // E: a flag older than this drops out of the 
 export const LINE_MAX = 300;
 export const ITEM_CHARS = 300;
 export const DETAIL_ROWS = 5;
-export const SPAWNS_MAX_BYTES = 32 * 1024 * 1024;
 export { SURFACE_MAX_AGE_MS, nowMs };
 
 export const TRIGGER_KINDS = ['changelog', 'metric', 'exercise', 'signal', 'date', 'scenario'];
@@ -1141,23 +1141,12 @@ export function markFlagsSurfaced(keys, stateFile = statePath()) {
 
 // --- 9. the entry point the daily checkup calls ----------------------------------------------
 
-// Rows of spawns.jsonl; corrupt lines are skipped; a file over SPAWNS_MAX_BYTES is read from
-// its tail.
+// Rows of spawns.jsonl; corrupt lines are skipped. The file is read whole, line by line, whatever its size
+// (0.36.21: it was cut to its last 32 MB, which dropped the oldest rows once the file passed that).
 export function readSpawnRows(file = spawnsPath(), { foldVerdicts = true } = {}) {
   try {
-    const size = statSync(file).size;
-    let text;
-    if (size <= SPAWNS_MAX_BYTES) text = readFileSync(file, 'utf8');
-    else {
-      const fd = openSync(file, 'r');
-      try {
-        const buf = Buffer.alloc(SPAWNS_MAX_BYTES);
-        readSync(fd, buf, 0, SPAWNS_MAX_BYTES, size - SPAWNS_MAX_BYTES);
-        text = buf.toString('utf8').split('\n').slice(1).join('\n');
-      } finally { closeSync(fd); }
-    }
     const rows = [];
-    for (const line of text.split('\n')) {
+    for (const line of readLines(file)) {
       if (!line.trim()) continue;
       try { const j = JSON.parse(line); if (isObj(j) && !j.denied) rows.push(j); } catch { /* corrupt row: skipped */ } // 0.31.91: a review-round denial row (denied: true) is not a spawn
     }
