@@ -505,7 +505,12 @@ test('view.cancels is always an array: empty when the queue sends none, on a fai
 
 test('a good cancel record is passed on, oldest first as sent', () => {
   const wait = { ...REC, id: 'job-b', kind: 'wait', startedAt: null, queuedAt: NOW - 9000, how: 'left', left: ['node'], leftMore: 2, spared: ['gradle'], sparedMore: 1 };
-  assert.deepEqual(cancelsOf([REC, wait]), [REC, wait]);
+  assert.deepEqual(cancelsOf([REC, wait]), [{ ...REC, leftCount: null }, { ...wait, leftCount: null }], 'a record without leftCount (older writer) gives null');
+});
+
+test('leftCount is passed on when it is a whole number above 0, else null', () => {
+  const got = [4, 1, 0, -2, 2.5, '3', null].map((leftCount) => cancelsOf([{ ...REC, how: 'left', left: ['node.exe'], leftCount }])[0].leftCount);
+  assert.deepEqual(got, [4, 1, null, null, null, null, null]);
 });
 
 test('malformed cancel records are dropped, good ones around them stay', () => {
@@ -514,7 +519,7 @@ test('malformed cancel records are dropped, good ones around them stay', () => {
     { ...REC, startedAt: 'soon' }, { ...REC, startedAt: null }, { ...REC, kind: 'wait', startedAt: null, queuedAt: null },
     { ...REC, at: 'now' }, { ...REC, spared: 'gradle' }, { ...REC, left: {} },
   ];
-  assert.deepEqual(cancelsOf([...bad, REC]), [REC]);
+  assert.deepEqual(cancelsOf([...bad, REC]), [{ ...REC, leftCount: null }]);
 });
 
 test('names and label are cleaned and cut like the other names; at most 5 names, the rest counted', () => {

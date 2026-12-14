@@ -640,7 +640,7 @@ export async function runUnderQueue({
       const lf = capNames(control.left.map((l) => l?.name || 'process'));
       appendCancelRecord(lease.dir, {
         id: lease.id, kind: 'run', startedAt: leaseStartedAt, queuedAt: null, label: String(leaseLabel ?? ''), at: Date.now(),
-        how: lf.names.length ? 'left' : 'ended', spared: sp.names, sparedMore: sp.more, left: lf.names, leftMore: lf.more,
+        how: lf.names.length ? 'left' : 'ended', spared: sp.names, sparedMore: sp.more, left: lf.names, leftMore: lf.more, leftCount: control.left.length,
       });
     } catch { /* best effort */ }
   };

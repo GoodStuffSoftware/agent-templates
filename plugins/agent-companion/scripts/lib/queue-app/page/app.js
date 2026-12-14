@@ -1077,7 +1077,7 @@ if (typeof document !== 'undefined') (() => {
   const isResultRow = (n) => Boolean(n) && typeof n.dataset.key === 'string' && n.dataset.key.startsWith(RESULT_PREFIX);
   const andMore = (names, more) => (more > 0 ? [...names, `${more} more`] : names);
   const nameList = (names) => (names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0] || '');
-  const cleanNames = (x) => (Array.isArray(x) ? x.filter((n) => typeof n === 'string' && n) : []);
+  const cleanNames = (x) => (Array.isArray(x) ? [...new Set(x.filter((n) => typeof n === 'string' && n))] : []);
 
   function startResult(id, e) {
     const rs = { id, kind: e.kind, label: e.label, at: e.at, startedAt: e.startedAt, queuedAt: e.queuedAt, text: '', ok: false, recorded: false, timer: 0 };
@@ -1104,7 +1104,8 @@ if (typeof document !== 'undefined') (() => {
       : '';
     if (rs.kind === 'waiting') { rs.text = `${rs.label} was cancelled. Its command was not run.`; rs.ok = true; return; }
     if (rec.how === 'left' && left.length + leftMore > 0) {
-      rs.text = `${rs.label} was cancelled, but ${left.length + leftMore} of its programs could not be ended and still run: ${nameList(andMore(left, leftMore))}.${sparedText ? ` ${sparedText}` : ''}`;
+      const count = Number.isInteger(rec.leftCount) && rec.leftCount > 0 ? rec.leftCount : left.length + leftMore;
+      rs.text = `${rs.label} was cancelled, but ${count} of its programs could not be ended and ${count === 1 ? 'still runs' : 'still run'}: ${nameList(andMore(left, leftMore))}.${sparedText ? ` ${sparedText}` : ''}`;
       rs.ok = false;
       return;
     }

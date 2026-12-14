@@ -1111,9 +1111,9 @@ export const CANCEL_NAMES_MAX = 5;
 const CANCEL_NAME_LEN = 80; const CANCEL_LABEL_LEN = 200; const CANCEL_READ_MAX = 64 * 1024; export const CANCEL_RECENT_MS = 60_000;
 export const cancelsFile = (dir) => join(dir, 'cancels.jsonl');
 
-/** Up to 5 names (cut to 80 characters) and how many more there were. */
+/** Up to 5 DIFFERENT names (cut to 80 characters) and how many more different names there were. */
 export function capNames(list) {
-  const all = (Array.isArray(list) ? list : []).map((n) => String(n ?? '').slice(0, CANCEL_NAME_LEN)).filter(Boolean);
+  const all = [...new Set((Array.isArray(list) ? list : []).map((n) => String(n ?? '').slice(0, CANCEL_NAME_LEN)).filter(Boolean))];
   return { names: all.slice(0, CANCEL_NAMES_MAX), more: Math.max(0, all.length - CANCEL_NAMES_MAX) };
 }
 
@@ -1154,6 +1154,7 @@ export function recentCancels(dir, { now = Date.now(), sinceMs = CANCEL_RECENT_M
       id: r.id.slice(0, CANCEL_NAME_LEN), kind: r.kind, startedAt: r.startedAt, queuedAt: r.queuedAt, label: r.label.slice(0, CANCEL_LABEL_LEN), at: r.at, how: r.how,
       spared: r.spared.slice(0, CANCEL_NAMES_MAX).map((n) => n.slice(0, CANCEL_NAME_LEN)), sparedMore: r.sparedMore,
       left: r.left.slice(0, CANCEL_NAMES_MAX).map((n) => n.slice(0, CANCEL_NAME_LEN)), leftMore: r.leftMore,
+      leftCount: Number.isInteger(r.leftCount) && r.leftCount > 0 ? r.leftCount : null, // how many programs still run in all; an older writer has none
     });
   }
   return out;

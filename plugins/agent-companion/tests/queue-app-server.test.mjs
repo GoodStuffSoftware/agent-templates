@@ -803,3 +803,27 @@ test('a never-end list that becomes unreadable while the page is open: the next 
     assert.deepEqual(killed, [930001]);
   } finally { await srv.close(); rmSync(ledger, { recursive: true, force: true }); }
 });
+
+test('a never-end list that turns unreadable while the process list is being read: that End ends nothing', async () => {
+  const ledger = tmp('qa-neverrace-');
+  const T = 1_700_000_000_000;
+  let problems = []; let armed = false;
+  const rows = async () => {
+    if (armed) problems = [{ key: null, kind: 'unreadable', message: 'x' }]; // the list goes bad during the slow reading
+    return [{ pid: 940001, ppid: 1, name: 'zz-race.exe', exe: '', cmd: 'zz-race.exe', creationTime: T, memMb: 10, cpuMs: 0 }];
+  };
+  const killed = [];
+  const env = { CI_BUDGET_DIR: ledger, CI_LOCAL_LOCK_DIR: join(ledger, 'legacy-none') };
+  const srv = await startWired({
+    env, startHelper: () => null, settingsProblems: () => problems,
+    outsideSeams: { snapshot: rows, primeMs: 5, exitHook: false, minSpanMs: 0 },
+    enderSeams: { kill: (t) => { killed.push(t.pid); return { ok: true }; } },
+  });
+  try {
+    armed = true;
+    const r = await postJson(srv, { action: 'end', items: [{ pid: 940001, start: T }] });
+    assert.equal(r.json.code, 'end-off');
+    assert.equal(r.json.message, NEVER_OFF);
+    assert.deepEqual(killed, []);
+  } finally { await srv.close(); rmSync(ledger, { recursive: true, force: true }); }
+});

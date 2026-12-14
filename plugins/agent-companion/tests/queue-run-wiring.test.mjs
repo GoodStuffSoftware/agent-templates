@@ -229,6 +229,8 @@ test('cancel: a shell with a child and a grandchild ends before its next step st
     assert.equal(rec[0].queuedAt, null);
     assert.equal(rec[0].how, 'ended');
     assert.deepEqual(rec[0].left, []);
+    const raw = JSON.parse(readFileSync(join(r.ledger, 'cancels.jsonl'), 'utf8').trim().split('\n').pop());
+    assert.equal(raw.leftCount, 0, 'the record says how many programs still run in all');
     assert.ok(Array.isArray(rec[0].spared));
     assert.ok(rec[0].at >= t0 && rec[0].at <= at, 'written between the request and the end');
     assert.ok(at - t0 < 10_000, `from the request to the end took ${at - t0} ms`);
