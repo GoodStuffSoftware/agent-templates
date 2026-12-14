@@ -36,6 +36,11 @@ const MAX_RESULTS = 200; // hits kept for paging
 const MAX_AMBIGUOUS = 5;
 const SNIPPET_CHARS = 200;
 const SIG_CHARS = 160;
+const REFS_TEXT_FALLBACK = 8; // text lines shown when a one-name --kind refs search found no reference and the text search answers instead
+const NAME_TEXT_LINES = 4; // text lines of the names found in a sentence kept in an "any" search (definitions and files are all kept)
+const NAME_AMBIGUOUS = 3; // candidates listed for an ambiguous name found in a sentence (the cursor lists the rest)
+const NAME_SIG_CHARS = 70; // signature length in that list
+const TEXT_AFTER_NAMES = 3; // text lines of the whole sentence kept after the name results of a several-word search
 
 // ---------- open ----------
 
@@ -579,8 +584,30 @@ function searchNames(db, q, kind, ctx) {
     for (const h of dedupe(otherFiles, key)) if (!have.has(key(h))) all.push(h);
     all = all.concat(dedupe(mem, (m) => `${m.memory}\u0000${m.path}\u0000${m.symbol}`));
   }
-  if (wantDef && uniqDefs.length && !exactFiles.length) ambiguous = ambiguityOf(uniqDefs.filter((d) => d.name === uniqDefs[0].name));
+  if (wantDef && uniqDefs.length && !exactFiles.length) {
+    ambiguous = ambiguityOf(uniqDefs.filter((d) => d.name === uniqDefs[0].name));
+    // A name found inside a sentence lists fewer candidates with shorter signatures; the cursor gives the rest.
+    if (ambiguous) {
+      ambiguous.candidates = ambiguous.candidates.slice(0, NAME_AMBIGUOUS).map((c) => ({ ...c, sig: c.sig && c.sig.length > NAME_SIG_CHARS ? c.sig.slice(0, NAME_SIG_CHARS - 3) + '...' : c.sig }));
+      ambiguous.fromNames = true;
+    }
+  }
   return { all, ambiguous, names: tried };
+}
+
+/**
+ * Did the search of the whole query already answer it? Only then does a several-word search skip the name search. A direct hit is:
+ *  - a definition: every word of the query matched the symbol's own name or qualified name (not its file text), or
+ *  - a file whose base name contains the whole query, or
+ *  - for a query written in quotes ("exact phrase"): any text match, because the caller asked for that string.
+ * Plain words that all occur somewhere in a file (README lines, comments, imports) are NOT a direct hit: a sentence matches scattered
+ * text far more often than it names the thing asked about.
+ */
+function hasDirectHit(q, kind, defs, all, ambiguous) {
+  if (defs.length || ambiguous) return true;
+  if (all.some((h) => h.type === 'file' && h.tier <= 2)) return true;
+  const quoted = /^(["'`]).+\1$/.test(q) && kind !== 'def' && kind !== 'refs';
+  return quoted && all.some((h) => h.type === 'text');
 }
 
 // ---------- main entry ----------
@@ -656,10 +683,39 @@ export function search(db, query, opts = {}) {
       all = all.concat(findFiles(db, q, ctx).filter((h) => !seen.has(`${h.repo}\u0000${h.path}`)));
     }
     if (kind === 'memory' || kind === 'any') all = all.concat(findMemory(db, q, ctx));
-    // Several words that found nothing: look for the names inside them (opt-in: only the search command asks).
-    if (!all.length && opts.nameFallback && words(q).length > 1 && kind !== 'memory') {
-      const nf = searchNames(db, q, kind, ctx);
-      if (nf) { all = nf.all; res.ambiguous = nf.ambiguous; res.nameFallback = { names: nf.names, found: nf.all.length > 0 }; }
+    // Several words (opt-in: only the search command asks): look for the names inside them.
+    //  - found nothing at all: the name search runs for every kind (0.36.21).
+    //  - kind any, found something but no direct hit: the name search runs too and its results come first; of the text matches of the
+    //    whole sentence only the first TEXT_AFTER_NAMES stay, the rest are counted (the notice says how to see them: --kind text).
+    //    Plain words matching scattered text (README lines, comments) are not a direct hit; that is what buried the names before.
+    if (opts.nameFallback && words(q).length > 1 && kind !== 'memory') {
+      const direct = hasDirectHit(q, kind, defs, all, res.ambiguous);
+      if (!all.length || (kind === 'any' && !direct)) {
+        const nf = searchNames(db, q, kind, ctx);
+        // Of the names' own text lines only NAME_TEXT_LINES stay (kind any): definitions and files are never cut, and the text lines that
+        // stay are the first ones, which is where the right answer is when the names matched at all.
+        let cut = 0;
+        if (nf && kind === 'any') {
+          let n = 0;
+          nf.all = nf.all.filter((h) => h.type !== 'text' || (++n <= NAME_TEXT_LINES ? true : (cut++, false)));
+        }
+        if (nf && !all.length) { all = nf.all; res.ambiguous = nf.ambiguous; res.nameFallback = { names: nf.names, found: nf.all.length > 0, ...(cut ? { cut } : {}) }; }
+        else if (nf && nf.all.length) {
+          const at = (h) => `${h.repo}\u0000${h.path}`;
+          const have = new Set(nf.all.map(at));
+          const keep = all.filter((h) => h.type === 'text' && !have.has(at(h))).slice(0, TEXT_AFTER_NAMES);
+          const shown = new Set([...have, ...keep.map(at)]);
+          res.nameFallback = { names: nf.names, found: true, hadFull: true, hidden: all.filter((h) => !shown.has(at(h))).length, ...(cut ? { cut } : {}) };
+          all = nf.all.concat(keep);
+          res.ambiguous = nf.ambiguous;
+        }
+      }
+    }
+    // One name asked for with --kind refs and no reference indexed (a property key, a name only used through another object, a language
+    // without reference data): the text search of the same name answers it, in one extra query. Only an empty reply changes.
+    if (opts.nameFallback && kind === 'refs' && !all.length && words(q).length === 1) {
+      const t = findText(db, q, ctx);
+      if (t.hits.length) { toks = t.tokens; all = t.hits.slice(0, REFS_TEXT_FALLBACK); res.refsFallback = { shown: all.length, total: t.hits.length }; }
     }
   }
   all = all.slice(0, MAX_RESULTS);
@@ -761,11 +817,18 @@ export function formatSearch(result, opts = {}) {
   const nf = result.nameFallback;
   const nameList = nf ? nf.names.join(', ') : '';
   // The notice comes before every result: the ambiguity list too, for every kind and on every page.
-  if (nf && !result.empty) lines.push(`the full search found nothing; searched the names in it instead: ${nameList}. Next time send one name (function, class, file or exact string).`);
+  if (nf && !result.empty) {
+    const cutNote = nf.cut > 0 ? ` ${nf.cut} more text line${nf.cut === 1 ? '' : 's'} of the names not shown; one name with --kind text lists them.` : '';
+    if (nf.hadFull) {
+      const left = nf.hidden > 0 ? ` ${nf.hidden} more match${nf.hidden === 1 ? '' : 'es'} of the whole sentence not shown; see them with --kind text.` : '';
+      lines.push(`searched the names in it first: ${nameList}.${left}${cutNote} Send one name next time.`);
+    } else lines.push(`the full search found nothing; searched the names in it instead: ${nameList}.${cutNote} Next time send one name (function, class, file or exact string).`);
+  }
+  if (result.refsFallback && !result.empty) lines.push(`no reference to ${result.query} is indexed; the text search of the name answered (${result.refsFallback.shown}${result.refsFallback.total > result.refsFallback.shown ? ` of ${result.refsFallback.total}` : ''} lines):`);
   if (result.ambiguous && result.offset === 0) {
     const a = result.ambiguous;
     const cut = a.count > a.candidates.length;
-    lines.push(`ambiguous: ${a.count} definitions of ${a.name}${cut ? ` (${a.candidates.length} shown)` : ''}`);
+    lines.push(`ambiguous: ${a.count} definitions of ${a.name}${cut ? ` (${a.candidates.length} shown${a.fromNames ? `, ${a.count - a.candidates.length} more via the cursor` : ''})` : ''}`);
     for (const c of a.candidates) {
       lines.push(`  ${result.multiRepo ? c.repo + ':' : ''}${c.path}:${c.line} ${c.kind}${c.sig ? ' sig: ' + c.sig : ''}`);
     }

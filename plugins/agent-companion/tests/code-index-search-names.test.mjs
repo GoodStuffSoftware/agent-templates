@@ -80,9 +80,9 @@ function seed(fx) {
     const cid = id(ins.content.run(`oid-${n++}`, lang, src.length, 'ok', 'fake', now));
     ins.vf.run(view, rel, cid, Math.floor(st.mtimeMs), st.size);
     ins.cFts.run(cid, tokenString(src));
-    syms.forEach(([name, kind, s, e], ord) => {
-      const sid = id(ins.sym.run(cid, ord, null, internName(db, name), name, kind, `${kind} ${name}`, 'sh', 'bh', s, e));
-      ins.symFts.run(sid, symbolFtsText(name), symbolFtsText(name), tokenString(`${kind} ${name}`));
+    syms.forEach(([name, kind, s, e, sig = `${kind} ${name}`], ord) => {
+      const sid = id(ins.sym.run(cid, ord, null, internName(db, name), name, kind, sig, 'sh', 'bh', s, e));
+      ins.symFts.run(sid, symbolFtsText(name), symbolFtsText(name), tokenString(sig));
     });
     calls.forEach(([name, line]) => ins.xref.run(cid, line, internName(db, name), 'call', null));
     return cid;
@@ -96,6 +96,11 @@ function seed(fx) {
   file('py/mod.py', 'python', 'def parseFooBar():\n    pass\n', [['parseFooBar', 'function', 1, 2]]);
   file('src/tok.js', 'javascript', 'function tokenizer() {}\nfunction where() {}\n', [['tokenizer', 'function', 1, 1], ['where', 'function', 2, 2]]);
   for (let i = 0; i < 30; i++) file(`gen/part${i}.js`, 'javascript', `export const bulkItem${i} = 1; // genericName\n`, [[`genericName`, 'const', 1, 1]]);
+  file('src/widget.js', 'javascript', 'export function planWidget() {}\n', [['planWidget', 'function', 1, 1]]);
+  for (let i = 0; i < 9; i++) file(`docs/ck${i}.md`, 'markdown', `Section ${i} uses cacheKey in prose.\n`, []);
+  for (let i = 0; i < 6; i++) file(`notes/w${i}.md`, 'markdown', `Note ${i}: see the planning notes about the tokenizer.\n`, []);
+  const longSig = `function wideName(${Array.from({ length: 30 }, (_, i) => `argument${i}`).join(', ')})`;
+  for (let i = 0; i < 5; i++) file(`wide/w${i}.js`, 'javascript', `export function wideName() {}\n`, [['wideName', 'function', 1, 1, longSig]]);
   closeDb(db);
   return { dir };
 }
@@ -140,6 +145,7 @@ test('fallback: one name or a several-word search that hits is not touched by th
       const a = search(s.db, q, { cwd: s.dir, kind });
       const b = search(s.db, q, { cwd: s.dir, kind, nameFallback: true });
       if (a.empty) continue; // only an answer that has hits today must stay as it is
+      if (q === 'parseFooBar prose' && kind === 'any') continue; // scattered text, no direct hit: the names come first (tests below)
       hit++;
       assert.deepEqual(b, a, `${q} / ${kind}`);
     }
@@ -333,4 +339,136 @@ test('fallback: the notice comes before the ambiguity list and the hits, for eve
     const i = t.findIndex((l) => notice.test(l) || /^the full search found nothing/.test(l));
     if (i >= 0) assert.equal(i, 1, `${kind}: notice right after the index line`);
   }
+}));
+
+// ---- names first (0.36.21): no direct hit means the name search runs even when plain words matched text ----
+
+test('names first: scattered text is not a direct hit, the names come first and the notice is true', { skip }, () => withStore((s) => {
+  const q3 = 'parseFooBar appears in prose';
+  const before = search(s.db, q3, { cwd: s.dir });
+  assert.ok(before.hits.length && before.hits.every((h) => h.type === 'text' || h.type === 'file'), 'today: text only');
+  const r = nf(s, q3);
+  assert.equal(r.hits[0].type, 'def');
+  assert.equal(r.hits[0].name, 'parseFooBar');
+  assert.equal(r.nameFallback.found, true);
+  assert.equal(r.nameFallback.hadFull, true);
+  const out = formatSearch(r).text;
+  assert.match(out, /^searched the names in it first: parseFooBar\./m);
+  assert.doesNotMatch(out, /found nothing/);
+  const none = nf(s, 'see the planning notes about the thing');
+  assert.equal(none.nameFallback, undefined, 'no name in the sentence: the text matches stand alone');
+}));
+
+test('names first: of the whole sentence only three text lines stay, the rest is counted with the way to see it', { skip }, () => withStore((s) => {
+  const q = 'see the planning notes about the tokenizer';
+  const before = search(s.db, q, { cwd: s.dir });
+  assert.equal(before.total, 6, 'six note files hold every word');
+  const r = nf(s, q);
+  assert.equal(r.hits[0].type, 'def');
+  assert.equal(r.hits[0].name, 'tokenizer');
+  assert.equal(r.hits.filter((h) => h.type === 'text').length, 3);
+  assert.equal(r.nameFallback.hidden, 3);
+  const out = formatSearch(r).text;
+  assert.match(out, /3 more matches of the whole sentence not shown; see them with --kind text/);
+  assert.ok(out.length < formatSearch(before).text.length + 400, 'not longer than the text-only answer by more than the name result');
+  // the way out works: --kind text gives the six lines and no name search
+  const all = nf(s, q, { kind: 'text' });
+  assert.equal(all.total, 6);
+  assert.equal(all.nameFallback, undefined);
+}));
+
+test('names first: a definition, a file name or a quoted phrase is a direct hit and nothing changes', { skip }, () => withStore((s) => {
+  const asIs = (q, o = {}) => { const a = search(s.db, q, { cwd: s.dir, ...o }); const b = nf(s, q, o); assert.ok(!a.empty, q); assert.deepEqual(b, a, q); };
+  asIs('resolve Scope');
+  asIs('"parseFooBar appears in prose"');
+  // the same words unquoted are not direct: the names come first
+  const b = nf(s, 'parseFooBar appears in prose');
+  assert.equal(b.nameFallback.hadFull, true);
+}));
+
+test('names first: the options keep their meaning (--kind, --path, --lang) and one name is untouched', { skip }, () => withStore((s) => {
+  const q = 'parseFooBar appears in prose';
+  for (const kind of ['text', 'file', 'refs', 'def']) {
+    const a = search(s.db, q, { cwd: s.dir, kind });
+    const b = nf(s, q, { kind });
+    if (!a.empty) assert.deepEqual(b, a, `kind ${kind}: only kind any changes`);
+  }
+  const p = nf(s, q, { path: 'py' });
+  assert.ok(p.hits.every((h) => h.path.startsWith('py/') || h.type === 'text' || h.type === 'def'));
+  assert.ok(p.hits.filter((h) => h.type === 'def').every((h) => h.path.startsWith('py/')));
+  for (const one of ['parseFooBar', 'planWidget', 'resolveScope']) {
+    const a = search(s.db, one, { cwd: s.dir });
+    assert.deepEqual(nf(s, one), a, one);
+    assert.equal(formatSearch(nf(s, one)).text, formatSearch(a).text, one);
+  }
+}));
+
+// ---- the names' own text lines are cut (kind any), and an empty one-name --kind refs answer falls back to the text search ----
+
+test('names: of the names own text lines four stay, definitions are never cut, and the notice counts the rest', { skip }, () => withStore((s) => {
+  const r = nf(s, 'where is cacheKey used in the thing');
+  assert.equal(r.nameFallback.found, true);
+  assert.equal(r.hits.filter((h) => h.type === 'text').length, 4);
+  assert.equal(r.nameFallback.cut, 5);
+  const out = formatSearch(r).text;
+  assert.match(out, /5 more text lines of the names not shown; one name with --kind text lists them\./);
+  // a name with definitions keeps them: genericName has thirty
+  const d = nf(s, 'what is genericName doing in the thing');
+  assert.ok(d.hits.filter((h) => h.type === 'def').length >= 20);
+  // kind text is not cut: it is what the notice sends to
+  const t = nf(s, 'where is cacheKey used', { kind: 'text' });
+  assert.ok(t.total >= 9);
+  assert.equal(t.nameFallback?.cut, undefined);
+}));
+
+test('refs fallback: one name with no reference indexed answers from the text search and says so', { skip }, () => withStore((s) => {
+  const plain = search(s.db, 'cacheKey', { cwd: s.dir, kind: 'refs' });
+  assert.equal(plain.empty, true, 'today: empty');
+  const r = nf(s, 'cacheKey', { kind: 'refs' });
+  assert.equal(r.empty, false);
+  assert.ok(r.hits.every((h) => h.type === 'text'));
+  assert.equal(r.hits.length, 8, 'at most eight lines');
+  assert.deepEqual(r.refsFallback, { shown: 8, total: 9 });
+  const out = formatSearch(r).text.split('\n');
+  assert.match(out[1], /^no reference to cacheKey is indexed; the text search of the name answered \(8 of 9 lines\):$/);
+  assert.match(out[2], /^text docs\/ck\d\.md:1 /);
+}));
+
+test('refs fallback: only an empty one-name refs reply changes', { skip }, () => withStore((s) => {
+  // references found: byte for byte the same
+  const a = search(s.db, 'parseFooBar', { cwd: s.dir, kind: 'refs' });
+  assert.equal(a.empty, false);
+  const b = nf(s, 'parseFooBar', { kind: 'refs' });
+  assert.equal(b.refsFallback, undefined);
+  assert.equal(formatSearch(b).text, formatSearch(a).text);
+  // nothing in the text either: the same empty answer
+  const e = search(s.db, 'nowhereToBeFound', { cwd: s.dir, kind: 'refs' });
+  const f = nf(s, 'nowhereToBeFound', { kind: 'refs' });
+  assert.equal(f.refsFallback, undefined);
+  assert.equal(formatSearch(f).text, formatSearch(e).text);
+  // other kinds and the option off: untouched
+  assert.equal(search(s.db, 'cacheKey', { cwd: s.dir, kind: 'refs', nameFallback: false }).empty, true);
+  for (const kind of ['def', 'file']) {
+    const x = search(s.db, 'cacheKey', { cwd: s.dir, kind });
+    assert.equal(nf(s, 'cacheKey', { kind }).refsFallback, undefined);
+    assert.equal(formatSearch(nf(s, 'cacheKey', { kind })).text, formatSearch(x).text, kind);
+  }
+}));
+
+// ---- length limits of a sentence reply ----
+
+test('lengths: an ambiguous name in a sentence lists three candidates with signatures of at most 70 characters, and says how many more', { skip }, () => withStore((s) => {
+  const r = nf(s, 'where is wideName used in the thing');
+  assert.equal(r.ambiguous.count, 5);
+  assert.equal(r.ambiguous.candidates.length, 3);
+  assert.ok(r.ambiguous.candidates.every((c) => c.sig.length <= 70));
+  const out = formatSearch(r).text.split('\n');
+  assert.ok(out.some((l) => /^ambiguous: 5 definitions of wideName \(3 shown, 2 more via the cursor\)$/.test(l)));
+  assert.equal(out.filter((l) => /^ {2}wide\/w\d\.js:1 function sig: /.test(l)).length, 3);
+  assert.ok(out.every((l) => l.length < 230));
+  assert.match(out.at(-1), /^has_more: yes cursor=/);
+  // the same name asked alone keeps five candidates and the full signature
+  const one = search(s.db, 'wideName', { cwd: s.dir });
+  assert.equal(one.ambiguous.candidates.length, 5);
+  assert.ok(one.ambiguous.candidates[0].sig.length > 70);
 }));
