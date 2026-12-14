@@ -171,8 +171,8 @@ const tasksOf = (e) => { const c = currentOf(e); return c && isObj(c.detail) && 
 /**
  * After the scenarios of a day are worked out: stamp each counted entry with its sources, and put the stored entry back where the new reading
  * rests on fewer. Mutates `scenarios` (the array of entries); returns the kept list [{ part, figure, gone, of, storedAt, storedRunner? }].
- * `kinds` maps a scenario id to its metric's source; `same` says the stored day was worked out under the same facts, config and routine folders
- * (a changed scenario or changed facts is a different figure, not a smaller reading); `histPresent` says the checkup history record is there.
+ * `kinds` maps a scenario id to its metric's source; `same` says the stored scenario was worked out under the same scenario definition and environment
+ * (a changed definition is a different figure, not a smaller reading; changed facts of the day are not a reason to give up a stored reading); `histPresent` says the checkup history record is there.
  */
 export function keepScenarios(scenarios, priorRes, { kinds, same, histPresent, nowT, runner } = {}) {
   const out = [];

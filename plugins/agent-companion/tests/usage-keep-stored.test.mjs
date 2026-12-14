@@ -240,3 +240,93 @@ test('the count of each part: landings, opus rows, handoff rows and accounts; fe
   assert.deepEqual(fresh.handoff, { rows: 7 }, 'the other parts refresh');
   assert.equal(keptText(kept), 'landings per repository kept: 2 of 3 source files are gone, stored value of 2026-12-01 (runner version 3)');
 });
+
+// ------------------------------------------------------------------ scenarios that read records beyond the day's facts --
+import { keepScenarios, keptWords } from '../scripts/lib/usage/keep.mjs';
+import { regressionsOf, summaryLines } from '../scripts/lib/usage/report.mjs';
+
+const drift = (value, pinned, extra = {}) => ({
+  id: 'drift', metric: 'routine.modelDrift', severity: 'alert',
+  comparisons: [{ compare: 'trailing', status: value > 10 ? 'regression' : 'ok', current: { value, sample: pinned, detail: { fires: 40, pinnedFires: pinned } }, baseline: { value: 5 } }],
+  ...extra,
+});
+const KINDS = new Map([['drift', 'routines'], ['spawny', 'spawns'], ['hist', 'history']]);
+const run = (fresh, stored, { same = () => true, histPresent = false } = {}) => {
+  const scenarios = [fresh];
+  const kept = keepScenarios(scenarios, { runnerVersion: RUNNER_VERSION, scenarios: stored ? [stored] : [], computedAt: '2026-12-13T09:00:00Z' }, {
+    kinds: KINDS, same, histPresent, nowT: NOW, runner: RUNNER_VERSION,
+  });
+  return { scenarios, kept };
+};
+
+test('scenario: records gone keeps the stored entry whole with its reason, and the same call is made under --force (no force input at all)', () => {
+  const stored = drift(30, 36, { sources: { read: 36, total: 40, at: '2026-12-01' } });
+  const { scenarios, kept } = run(drift(8, 32), stored);
+  assert.equal(scenarios[0], stored);
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].part, 'scenarios[drift]');
+  assert.equal(kept[0].gone, 4);
+  assert.equal(kept[0].of, 36);
+  assert.match(keptWords(kept[0]), /scenario drift kept/);
+});
+
+test('scenario: the day facts changed and the records are fewer: the stored entry still stays', () => {
+  // the caller no longer asks about the facts; only the scenario definition decides
+  const stored = drift(30, 36, { sources: { read: 36, total: 40, at: '2026-12-01' } });
+  const { scenarios, kept } = run(drift(8, 20), stored);
+  assert.equal(scenarios[0], stored);
+  assert.equal(kept[0].gone, 16);
+});
+
+test('scenario: records grown, the new value wins and gets the new count stamp', () => {
+  const stored = drift(30, 20, { sources: { read: 20, total: 40, at: '2026-12-01' } });
+  const { scenarios, kept } = run(drift(12, 31), stored);
+  assert.equal(kept.length, 0);
+  assert.equal(scenarios[0].comparisons[0].current.value, 12);
+  assert.deepEqual({ read: scenarios[0].sources.read, total: scenarios[0].sources.total }, { read: 31, total: 40 });
+});
+
+test('scenario: an old entry without a count is counted from what it holds', () => {
+  const stored = drift(30, 36); // no sources stamp
+  const { scenarios, kept } = run(drift(8, 32), stored);
+  assert.equal(scenarios[0], stored);
+  assert.equal(kept[0].of, 36);
+});
+
+test('scenario: nothing that day (no records) keeps a stored entry that had a value', () => {
+  const stored = drift(30, 36, { sources: { read: 36, total: 40, at: '2026-12-01' } });
+  const empty = { id: 'drift', metric: 'routine.modelDrift', severity: 'alert', comparisons: [{ compare: 'trailing', status: 'no-data', current: { value: null, sample: 0 } }] };
+  const { scenarios, kept } = run(empty, stored);
+  assert.equal(scenarios[0], stored);
+  assert.equal(kept[0].gone, 36);
+  // and with no stored value either, nothing is kept and nothing is stamped
+  const none = run(empty, null);
+  assert.equal(none.kept.length, 0);
+  assert.equal(none.scenarios[0].sources, undefined);
+});
+
+test('scenario: a changed scenario definition replaces the stored entry (another figure)', () => {
+  const stored = drift(30, 36, { sources: { read: 36, total: 40, at: '2026-12-01' } });
+  const { scenarios, kept } = run(drift(8, 32), stored, { same: () => false });
+  assert.equal(kept.length, 0);
+  assert.equal(scenarios[0].comparisons[0].current.value, 8);
+});
+
+test('scenario: the history source keeps a stored entry when the checkup record is gone, not when it is there', () => {
+  const h = (v) => ({ id: 'hist', metric: 'totals.week', severity: 'info', comparisons: [{ compare: 'week', status: 'ok', current: { value: v, sample: 1 } }] });
+  const gone = run(h(null), h(40), { histPresent: false });
+  assert.equal(gone.kept.length, 1);
+  assert.equal(gone.kept[0].part, 'scenarios[hist]');
+  const there = run(h(41), h(40), { histPresent: true });
+  assert.equal(there.kept.length, 0);
+  assert.equal(there.scenarios[0].comparisons[0].current.value, 41);
+});
+
+test('scenario: regressions and the summary are worked out from what is kept', () => {
+  const stored = drift(30, 36, { sources: { read: 36, total: 40, at: '2026-12-01' } }); // a regression at 30
+  const { scenarios } = run(drift(8, 32), stored); // the new reading alone would be ok
+  assert.deepEqual(regressionsOf(scenarios).map((r) => [r.id, r.value]), [['drift', 30]]);
+  const fresh = run(drift(8, 32), null); // nothing stored: the new reading stands, no regression
+  assert.equal(regressionsOf(fresh.scenarios).length, 0);
+  assert.equal(typeof summaryLines({ day: DAY, totals: null, scenarios }), 'object');
+});

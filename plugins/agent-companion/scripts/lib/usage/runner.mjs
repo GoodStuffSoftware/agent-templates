@@ -634,9 +634,9 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   // A scenario that reads scheduled-run records, spawn telemetry or the checkup history keeps its stored entry whole where the new reading rests on fewer of them.
   const scenKinds = new Map();
   for (const sc of list) { const m = ctx.metrics(sc.metric); if (m) scenKinds.set(sc.id, m.source); }
-  const scenSame = (id) => !!prior && isObj(prior.inputs) && stableStringify(prior.inputs.facts || {}, 0) === stableStringify(parts.facts || {}, 0)
-    && prior.inputs.attrs === parts.attrs && prior.inputs.config && prior.inputs.config.environment === parts.config.environment
-    && prior.inputs.config.scenarios && prior.inputs.config.scenarios[id] === parts.config.scenarios[id];
+  // Only a changed scenario definition or environment is another figure; changed facts of the day are not a reason to give up a stored reading that rested on more sources.
+  const scenSame = (id) => !!prior && isObj(prior.inputs) && !!prior.inputs.config && prior.inputs.config.environment === parts.config.environment
+    && !!prior.inputs.config.scenarios && prior.inputs.config.scenarios[id] === parts.config.scenarios[id];
   const keptScenarios = keepScenarios(scenarios, prior, { kinds: scenKinds, same: scenSame, histPresent: !!hist, nowT: ctx.nowT, runner: RUNNER_VERSION });
   const combined = combinedOf(trailInc);
   for (const e of scenarios) {
