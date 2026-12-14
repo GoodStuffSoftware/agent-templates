@@ -44,7 +44,7 @@ function setup(fx) {
   return { root, tdir, writeFacts, put, run };
 }
 
-const strip = (res) => { const c = JSON.parse(JSON.stringify(res)); delete c.incomplete; delete c.valueHistory; delete c.efficiency.compactions; return c; };
+const strip = (res) => { const c = JSON.parse(JSON.stringify(res)); delete c.incomplete; delete c.valueHistory; delete c.efficiency.compactions; c.summary.lines = c.summary.lines.filter((l) => !l.startsWith('data: ')); return c; }; // the data line follows the mark and the correction
 
 test('a retry replaces only the compactions, the mark and the value history: the rest of the stored day stays byte for byte', () => {
   const fx = makeFixture();

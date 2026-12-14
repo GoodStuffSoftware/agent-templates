@@ -57,7 +57,7 @@ import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
 import { computeEfficiency, transcriptLocator, leadCompactionsOf } from './efficiency.mjs';
 import { markOf, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
 import {
-  renderReport, summaryLines, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
+  renderReport, summaryLines, incompleteLine, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
 } from './report.mjs';
 
 export const RUNNER_VERSION = 4; // 4: efficiency sections (landings, lead compactions, Opus share, accounts, setting markers); 3: worker/routine metrics (batch 6b): richer spawn records, slash rung labels, telemetry and routine records; 2: day records, byModel, spawn start and re-spawn keys
@@ -742,8 +742,11 @@ function retryDay(ctx, day, prior, retryWhy) {
   delete res.valueHistory;
   const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: `recomputed: ${retryWhy}` });
   if (history.length) res.valueHistory = history;
-  // the summary lines say what the mark and the correction say; the regression ids stay as stored
-  res.summary = { ...(prior.summary || {}), lines: summaryLines(res) };
+  // only the data line follows the mark and the correction; the other stored summary lines stay as stored
+  if (isObj(prior.summary) && Array.isArray(prior.summary.lines)) {
+    const extra = incompleteLine(res);
+    res.summary = { ...prior.summary, lines: [...prior.summary.lines.filter((l) => !String(l).startsWith('data: ')), ...(extra ? [extra] : [])] };
+  }
   return res;
 }
 
