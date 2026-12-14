@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { runAnalysis, readResult, readLatest, writeStatus, readStatus, resultPath, rerenderReport } from '../scripts/lib/usage/runner.mjs';
 import { summaryLines, renderReport, incompleteLine } from '../scripts/lib/usage/report.mjs';
 import { main } from '../scripts/usage-analysis.mjs';
+import { pendingUsageSummary } from '../scripts/lib/usage/surface.mjs';
 
 const SPEC = { inUsd: 1, outRatio: 5, r: 0.1, w5: 1.25, w1: 2, mult: 1 };
 const OPUS = 'claude-opus-5-5';
@@ -79,7 +80,7 @@ test('summary: a corrected day says was X, now Y once; a corrected complete day 
 });
 
 test('summary: a combined figure names how many incomplete days it uses and which', () => {
-  const res = { ...base, combinedIncomplete: { days: ['2026-12-07', '2026-12-08'], fields: ['efficiency.compactions'], comparisons: 1, scenarios: 1, trailing7: ['2026-12-07'] } };
+  const res = { ...base, combinedIncomplete: { days: ['2026-12-07', '2026-12-08'], fields: ['efficiency.compactions'], trailing7: ['2026-12-07'] } };
   assert.equal(summaryLines(res)[2], 'data: uses 2 incomplete days (2026-12-07, 2026-12-08); lead compaction counts there are too low');
 });
 
@@ -95,12 +96,12 @@ test('report: nothing extra for a complete day; notes for an incomplete, a corre
     incomplete: { fields: ['efficiency.compactions'], files: 1, unread: [{ sid: 'a', proj: 'p', why: 'missing', state: 'missing' }] },
     valueHistory: [{ at: '2026-12-12T10:00:00Z', reason: 'r', version: 2, was: { 'compactions.total': 2 }, now: { 'compactions.total': 5 } }],
     vsTrailing7: { pct: 3, days: 5, incompleteDays: ['2026-12-07'] },
-    combinedIncomplete: { days: ['2026-12-07'], fields: ['efficiency.compactions'], comparisons: 2, scenarios: 1, trailing7: ['2026-12-07'] },
+    combinedIncomplete: { days: ['2026-12-07'], fields: ['efficiency.compactions'], trailing7: ['2026-12-07'] },
   }));
   assert.match(text, /Incomplete day: 1 transcript file not read \(1 missing\): lead compaction counts too low\./);
   assert.match(text, /Corrected values: corrected 2026-12-12: compactions\.total was 2, now 5\./);
   assert.match(text, /Trailing-7 uses 1 incomplete day \(2026-12-07\)/);
-  assert.match(text, /Of these, 2 comparisons in 1 scenarios span days marked incomplete: they use 1 incomplete day \(2026-12-07\)/);
+  assert.doesNotMatch(text, /Of these|comparisons in/, 'scenario comparisons carry no note');
 });
 
 test('through a run: complete day prints nothing extra; unread day shows in latest, report, status and the JSON of main()', async () => {
@@ -122,6 +123,9 @@ test('through a run: complete day prints nothing extra; unread day shows in late
     const latest = readLatest(s.root);
     assert.match(latest.lines.join('\n'), /data: uses 1 incomplete day \(2026-12-06\); lead compaction counts there are too low/);
     assert.equal(latest.incomplete, undefined, 'the latest day itself was read');
+    const shown = pendingUsageSummary({ root: s.root, nowT: Date.parse(`${latest.day}T08:00:00Z`) + 30 * 3600000 });
+    assert.ok(shown, 'the summary is pending for the next session start');
+    assert.ok(!shown.lines.some((l) => l.startsWith('data: ')), 'the unread-files line stays out of the session-start text');
     const st = writeStatus(s.root, { out: { ...r, retried: 2 }, run: { scheduled: true }, nowT: NOW });
     assert.equal(st.days[DAYS[1]].incompleteFiles, 1);
     assert.equal(st.days[DAYS[0]].incompleteFiles, undefined);
@@ -165,6 +169,6 @@ test('through a run: a corrected day says was X, now Y in its summary line and r
 });
 
 test('summary: an incomplete day that also uses incomplete days names the figures once', () => {
-  const res = { ...base, incomplete: { fields: ['efficiency.compactions'], files: 1, unread: [] }, combinedIncomplete: { days: ['2026-12-07'], fields: ['efficiency.compactions'], comparisons: 1, scenarios: 1, trailing7: [] } };
+  const res = { ...base, incomplete: { fields: ['efficiency.compactions'], files: 1, unread: [] }, combinedIncomplete: { days: ['2026-12-07'], fields: ['efficiency.compactions'], trailing7: [] } };
   assert.equal(summaryLines(res)[2], 'data: 1 transcript file not read: lead compaction counts too low; uses 1 incomplete day (2026-12-07)');
 });

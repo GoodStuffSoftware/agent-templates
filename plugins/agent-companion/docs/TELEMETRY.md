@@ -921,7 +921,7 @@ Written by `hooks/lib/regex-safety.mjs` (shared `appendLog`, append-only, a fail
 
 ### Usage analysis day results: unread transcripts
 
-A day result in `state/usage-analysis/` is marked `incomplete` (files, fields, why, the unread files) when a lead transcript could not be read. Only the lead compaction counts are too low then; every other figure reads other files. The summary line, the report, the latest file, the status file and the scheduled run's JSON each add one short note, and nothing when no file is unread. A recompute that changes a headline figure adds an entry to `valueHistory` (`was`, `now`) and the summary says "was X, now Y" once. A figure that combines days (trailing-7, a scenario comparison) names the incomplete days it uses in `combinedIncomplete`. Days stored by older code carry only the count and are reported the same way.
+A day result in `state/usage-analysis/` is marked `incomplete` (files, fields, why, the unread files) when a lead transcript could not be read. Only the lead compaction counts are too low then; every other figure reads other files. The summary line, the report, the latest file, the status file and the scheduled run's JSON each add one short note, and nothing when no file is unread. The note is not part of the text a session gets at its start. A recompute that changes a headline figure adds an entry to `valueHistory` (`was`, `now`) and the summary says "was X, now Y" once. The trailing-7 figure, the only combined figure that reads the lead compaction counts, names the incomplete days it uses in `combinedIncomplete`. Days stored by older code carry only the count and are reported the same way.
 
 ### `standing-rules-fires.jsonl`: every standing rule injected (0.31.93)
 

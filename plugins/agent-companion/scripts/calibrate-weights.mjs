@@ -432,7 +432,7 @@ export function fitRate(rows, { boot = 400 } = {}) {
 // window must reach. Once it does, the number of readings hardly matters: 2 readings, the highest one included, stay within 1.5% of the
 // full figure (random picks, 300 each); the first 12 readings of a window, all at the low end, do not (median 3.3%, up to 5.8%). MIN_WINDOW_READINGS = 3
 // is the smallest count that leaves a second reading to check the highest one against. (An earlier guess of 8 was wrong: the windows
-// that gave 10.5 and 10.8 with 6 and 7 readings opened before the account's limit change of 2026-11-26, which is why they were low.)
+// that gave 11.7 and 11.9 with 6 and 7 readings opened before the account's limit change of 2026-11-26, which is why they were low.)
 export const MIN_WINDOW_READINGS = 3;
 export const MIN_WINDOW_PCT = 50;
 // Windows that must ALL lie on the same side, outside the interval in force, before a lasting change is applied. One or two odd weeks

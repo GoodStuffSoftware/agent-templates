@@ -40,7 +40,7 @@ export function pendingUsageSummary({ root, nowT = Date.now() } = {}) {
     if (!Number.isFinite(startMs) || nowT - (startMs + 24 * 3600000) > SURFACE_MAX_AGE_MS) return null;
     const shown = readJson(surfacedFile(root));
     if (isObj(shown) && shown.key === latest.surfaceKey) return null;
-    return { lines: latest.lines.filter((l) => typeof l === 'string'), key: latest.surfaceKey, day: latest.day };
+    return { lines: latest.lines.filter((l) => typeof l === 'string' && !l.startsWith('data: ')), key: latest.surfaceKey, day: latest.day };
   } catch {
     return null;
   }

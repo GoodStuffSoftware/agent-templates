@@ -306,8 +306,6 @@ export function renderReport(res) {
   L.push('');
   L.push('## Scenarios');
   L.push('');
-  const sci = res.combinedIncomplete && res.combinedIncomplete.comparisons ? combinedText(res.combinedIncomplete) : '';
-  if (sci) { L.push(`Of these, ${res.combinedIncomplete.comparisons} comparisons in ${res.combinedIncomplete.scenarios} scenarios span days marked incomplete: ${sci.replace(/^uses /, 'they use ')}.`); L.push(''); }
   L.push('| scenario | group | comparison | status | value | baseline | delta | change % | n | interval | label | note |');
   L.push('|---|---|---|---|---|---|---|---|---|---|---|---|');
   const skipped = [];

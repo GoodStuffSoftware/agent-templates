@@ -525,30 +525,13 @@ function whyOf(entry) {
 }
 
 /**
- * The comparisons of the day's scenarios (and the trailing-7 figure) that span days marked incomplete: each such comparison gets
- * `incompleteDays` (its other days, dates only); the answer is one block for the day: { days, fields, comparisons, scenarios, trailing7 }, or null.
- * The days stay in every figure; this only says so. The evaluated day's own mark is not repeated here.
+ * The trailing-7 figure is the only combined figure that reads the lead compaction counts; when one of its days is marked incomplete the
+ * answer is { days, fields, trailing7 } (the days stay in the figure; this only says so), else null. Scenario comparisons never read those
+ * counts, so they carry no note. The evaluated day's own mark is not repeated here.
  */
-function combinedOf(scenarios, day, trailInc, markOfDay) {
-  const all = new Set(); const fields = new Set(); const hit = new Set();
-  let comparisons = 0;
-  const visit = (sc, c) => {
-    if (!c || typeof c !== 'object') return;
-    const used = [...((c.current && c.current.days) || []), ...((c.baseline && c.baseline.days) || [])].filter((d) => d !== day);
-    const inc = incompleteAmong(used, markOfDay);
-    if (!inc) return;
-    c.incompleteDays = inc.days;
-    comparisons += 1; hit.add(sc.id);
-    for (const d of inc.days) all.add(d);
-    for (const f of inc.fields) fields.add(f);
-  };
-  for (const sc of scenarios) {
-    for (const c of sc.comparisons || []) visit(sc, c);
-    for (const g of sc.groups || []) for (const c of g.comparisons || []) visit(sc, c);
-  }
-  if (trailInc) { for (const d of trailInc.days) all.add(d); for (const f of trailInc.fields) fields.add(f); }
-  if (!all.size) return null;
-  return { days: [...all].sort(), fields: [...fields], comparisons, scenarios: hit.size, trailing7: trailInc ? trailInc.days : [] };
+function combinedOf(trailInc) {
+  if (!trailInc) return null;
+  return { days: [...trailInc.days].sort(), fields: [...trailInc.fields], trailing7: [...trailInc.days] };
 }
 
 function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {}) {
@@ -643,7 +626,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
     }
     scenarios.push({ ...base, ...r });
   }
-  const combined = combinedOf(scenarios, day, trailInc, markOfDay);
+  const combined = combinedOf(trailInc);
   for (const e of scenarios) {
     if (e.skipped === 'gap' || e.status === 'gap' || e.status === 'no-data') gaps.push({ id: e.id, why: whyOf(e) || 'no value' });
   }
@@ -759,6 +742,8 @@ function retryDay(ctx, day, prior, retryWhy) {
   delete res.valueHistory;
   const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: `recomputed: ${retryWhy}` });
   if (history.length) res.valueHistory = history;
+  // the summary lines say what the mark and the correction say; the regression ids stay as stored
+  res.summary = { ...(prior.summary || {}), lines: summaryLines(res) };
   return res;
 }
 
