@@ -18,7 +18,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { openCodeDb } from './db.mjs';
 import { ftsMatchQuery, queryTokens, tokenBag, splitIdentifier } from './tokens.mjs';
-import { normPath } from './repos.mjs';
+import { normPath, EXCLUDED_EXTS } from './repos.mjs';
 import { checkoutRootOf, viewNeed, mainViewOf, MAIN_COPY_NOTE } from './new-views.mjs';
 import { stackMatches } from './stack.mjs';
 import { anchorsForPath } from './anchors.mjs';
@@ -576,9 +576,23 @@ function weakCandidates(nf, all, toks) {
   }).slice(0, WEAK_SHOWN);
 }
 
-/** The last part of a qualified name (A::b, a.b, A#b, a->b); '' for anything else. */
+// File extensions beyond the archive and media ones the indexer skips: a name ending in one is a file name, not a member of something.
+const SOURCE_EXTS = new Set(['js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'mts', 'cts', 'json', 'jsonc', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'env',
+  'md', 'mdx', 'txt', 'csv', 'xml', 'html', 'htm', 'css', 'scss', 'sass', 'less', 'vue', 'svelte', 'py', 'rb', 'php', 'go', 'rs', 'java', 'kt', 'kts',
+  'swift', 'cs', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'm', 'mm', 'sql', 'sh', 'bash', 'zsh', 'ps1', 'psm1', 'bat', 'cmd', 'lua', 'pl', 'r',
+  'dart', 'scala', 'ex', 'exs', 'erl', 'hs', 'lock', 'log', 'gradle', 'proto', 'graphql', 'gql', 'tf', 'svg']);
+
+/**
+ * The last part of a qualified name (A::b, a.b, A#b, a->b); '' for anything else. A file name that is not indexed (settings.json) and a
+ * version number (1.2.300) have the same shape but no last part to look for: the true "no matches" is the answer. A member that is spelled
+ * like an extension is rare and gets the same answer.
+ */
 function lastPartOf(q) {
-  return /^[\w$]+(?:(?:::|\.|#|->)[\w$]+)+$/.test(q) ? q.split(/::|\.|#|->/).pop() : '';
+  if (!/^[\w$]+(?:(?:::|\.|#|->)[\w$]+)+$/.test(q)) return '';
+  const part = q.split(/::|\.|#|->/).pop();
+  if (/^\d+$/.test(part)) return '';
+  if (SOURCE_EXTS.has(part.toLowerCase()) || EXCLUDED_EXTS.has('.' + part.toLowerCase())) return '';
+  return part;
 }
 
 // ---------- memory anchors ----------

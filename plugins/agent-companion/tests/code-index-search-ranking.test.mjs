@@ -162,6 +162,17 @@ test('one name: a qualified name nothing matches searches its last part and says
   assert.equal(find(s, 'Gizmo.ab').empty, true, 'a last part of two letters is not tried');
 }));
 
+test('one name: a file name that is not indexed and a version number are not qualified names; a real a.b still is', { skip }, () => withStore([{
+  key: 'acme/proj',
+  files: [['src/spin.js', 'javascript', 'function spinUp() {}\nfunction spin() {}\n', [['spinUp', 'function', 1, 1], ['spin', 'function', 2, 2]]],
+    ['src/data.js', 'javascript', 'const mjs = 1;\nconst json = 2;\nconst x300 = 3;\n', [['mjs', 'const', 1, 1], ['json', 'const', 2, 2], ['x300', 'const', 3, 3]]]],
+}], (s) => {
+  assert.equal(find(s, 'settings.json').empty, true, 'a missing file name is no matches, not a search for json');
+  assert.equal(find(s, 'helpers.mjs').empty, true, 'a missing .mjs file is no matches');
+  assert.equal(find(s, '1.2.300').empty, true, 'a version number is no matches');
+  assert.equal(find(s, 'Gizmo.spin').hits[0].name, 'spin', 'a real qualified name still falls back to its last part');
+}));
+
 test('one name: --scope repo accepts the short name when one repository has it, not when two owners have it', { skip }, () => withStore([
   { key: 'acme/gadgets', files: [['a.js', 'javascript', 'function a() {}\n']] },
   { key: 'acme/shared', files: [['b.js', 'javascript', 'function b() {}\n']] },
