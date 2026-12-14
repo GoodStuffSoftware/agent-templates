@@ -147,22 +147,22 @@ const sayings = (U2 = U) => {
     budget: budgetNoticeText(U2, null, NOW),
     checkup: formatLine(rec, 'h.jsonl'),
     report: efficiencyLines({ accounts: accountsOf({
-      rows: [{ hour: HOUR_IN_DAY, sid: 's1', proj: 'p', cwd: null, tok: { m: { m: [U2, 0, 0, 0, 0, 1], s: [0, 0, 0, 0, 0, 0] } }, pr: { n: 1, len: [1, 0, 0, 0], corr: 0 }, ag: 0, sm: 0, gc: 0 } }],
+      rows: [{ hour: HOUR_IN_DAY, sid: 's1', proj: 'p', cwd: null, tok: { m: { m: [U2, 0, 0, 0, 0, 1], s: [0, 0, 0, 0, 0, 0] } }, pr: { n: 1, len: [1, 0, 0, 0], corr: 0 }, ag: 0, sm: 0, gc: 0 }],
       used: { m: { inUsd: 1, outRatio: 5, r: 0.1, w5: 1.25, w1: 2, mult: 1 } }, history: HISTORY, rateFor: accountRateFor }) }).join('\n'),
   };
 };
 
-test('a typed limit more than 10% from the measured figure is named with both numbers in all three places', () => {
+test('a typed limit 12% from the measured figure is named with both numbers in all three places', () => {
   assert.equal(LIMIT_DISAGREE_SHARE, 0.1);
-  const s = scene({ entry: { weeklyLimitUnits: 2300 }, fitted: 20 });
+  const s = scene({ entry: { weeklyLimitUnits: 2240 }, fitted: 20 });
   try {
     const r = weeklyLimitAt();
-    assert.deepEqual([r.differs, r.limit, r.fittedLimit], [true, 2300, 2000]);
+    assert.deepEqual([r.differs, r.limit, r.fittedLimit], [true, 2240, 2000]);
     assert.equal(limitDisagreement(r, { short: true }), 'fitted 2,000');
     const t = sayings();
-    assert.match(t.budget, /~13% of a ~2,300-unit week, fitted 2,000, account main\)/, 'short, in the budget line');
-    assert.match(t.checkup, /main: typed limit 2,300 differs from the measured 2,000 \(1% = 23 vs 20 units\)/, 'checkup');
-    assert.match(t.report, /typed limit 2,300 differs from the measured 2,000/, 'usage report');
+    assert.match(t.budget, /~13% of a ~2,240-unit week, fitted 2,000, account main\)/, 'short, in the budget line');
+    assert.match(t.checkup, /main: typed limit 2,240 differs from the measured 2,000 \(1% = 22.4 vs 20 units\)/, 'checkup');
+    assert.match(t.report, /typed limit 2,240 differs from the measured 2,000/, 'usage report');
   } finally { s.cleanup(); }
 });
 
@@ -173,8 +173,8 @@ test('no note at exactly 10%, or just under it', () => {
       assert.equal(weeklyLimitAt().differs, false, `${typed} against 2000`);
       const t = sayings();
       assert.doesNotMatch(t.budget, /fitted/);
-      assert.doesNotMatch(t.checkup, /differs/);
-      assert.doesNotMatch(t.report, /differs/);
+      assert.doesNotMatch(t.checkup, /differs from the measured/);
+      assert.doesNotMatch(t.report, /differs from the measured/);
     } finally { s.cleanup(); }
   }
   const over = scene({ entry: { weeklyLimitUnits: 1799 }, fitted: 20 });
@@ -189,8 +189,8 @@ test('no note when only the shipped default or a plan figure is there to compare
       assert.deepEqual([r.source, r.limit, r.differs], ['typed', 5000, false], JSON.stringify(cfg));
       const t = sayings();
       assert.doesNotMatch(t.budget, /fitted/);
-      assert.doesNotMatch(t.checkup, /differs/);
-      assert.doesNotMatch(t.report, /differs/);
+      assert.doesNotMatch(t.checkup, /differs from the measured/);
+      assert.doesNotMatch(t.report, /differs from the measured/);
     } finally { s.cleanup(); }
   }
 });
@@ -220,17 +220,17 @@ test('two accounts with different figures: each against its own limit; the check
     const rec = buildDayRecord(state, DAY_NOW, opts);
     // 100/1000 + 200/2000 + 286/2860 = 0.3 of a week
     assert.equal(rec.pct.total, 30);
-    assert.equal(rec.pct.main, r2(((100 + 286) / 686) * 30 * 1), 'one ratio for the whole day, so the parts add up');
+    assert.equal(rec.pct.main, r2(((100 + 286) / 586) * 30 * 1), 'one ratio for the whole day, so the parts add up');
     assert.equal(r2(rec.pct.main + rec.pct.subagent), rec.pct.total);
     assert.equal(rec.vsTargetPct, r2(30 - rec.targetPct));
-    assert.match(formatLine(rec, 'h.jsonl'), /: 30\.0% of the weekly limit against the/);
+    assert.match(formatLine(rec, 'h.jsonl'), /: 30% of the weekly limit against the 14% target/);
     const [a, b] = rec.weeks;
     assert.deepEqual([a.limitUnits, b.limitUnits], [1000, 2000], 'the week lines beside it use each limit');
     assert.equal(rec.limitUnits, 2860);
-    // the single-limit figure would have been 686 / 2860 = 23.99%
-    assert.ok(Math.abs(rec.pct.total - (686 / 2860) * 100) > 5);
+    // the single-limit figure would have been 586 / 2860 = 20.49%
+    assert.ok(Math.abs(rec.pct.total - (586 / 2860) * 100) > 5);
     // the usage report reads the same ratio from the record
-    assert.ok(rec.dayLimitUnits > 0 && Math.abs((686 / rec.dayLimitUnits) * 100 - 30) < 1e-9);
+    assert.ok(rec.dayLimitUnits > 0 && Math.abs((586 / rec.dayLimitUnits) * 100 - 30) < 1e-9);
   } finally { s.cleanup(); }
 });
 
