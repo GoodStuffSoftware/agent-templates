@@ -11,9 +11,14 @@
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { editKnowledge, readKnowledgeFile } from '../../hooks/lib/knowledge-store.mjs';
+import { editKnowledge, readKnowledgeFile, KnowledgeError } from '../../hooks/lib/knowledge-store.mjs';
 import { appendLessons, logPathFor } from '../../hooks/lib/knowledge-lesson-log.mjs';
 import { writeTextAtomic } from '../../hooks/lib/context.mjs';
+import { readLinesCounted, unreadWhy } from './read-lines.mjs';
+
+// A file that exists but cannot be read is named and stops the run before anything is written (a missing file is no data). Every read
+// below goes into an `unread` list first; the writes start only when it is empty.
+const stopped = (unread) => `${unreadWhy(unread)}; nothing was written`;
 
 export const BACKUP_PREFIX = 'knowledge-archive-backup-';
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -45,8 +50,12 @@ const jsonBytes = (v) => Buffer.byteLength(JSON.stringify(v, null, 2), 'utf8');
 
 // What apply would do. Reads only.
 export function planArchive(file) {
-  const f = readKnowledgeFile(file);
   const logFile = logPathFor(file);
+  const unread = [];
+  const f = readKnowledgeFile(file); // a store that exists but cannot be read comes back with `error`, not as an empty one
+  if (f.error) unread.push({ file, why: f.error });
+  const logRows = archivedRows(logFile, unread).length;
+  if (unread.length) return { ok: false, unread, reason: stopped(unread) };
   if (f.state === 'invalid') return { ok: false, reason: `${file} is not valid JSON with a top-level "records" array (${f.reason}); nothing was read further` };
   const recs = f.doc.records;
   const agents = movableAgents(recs);
@@ -59,15 +68,14 @@ export function planArchive(file) {
   return {
     ok: true, file, logFile, state: f.state, total: recs.length, moved: agents.length, skipped, kept: keep.length, byStatus,
     storeBytes: before, storeBytesAfter: after, movedBytes: agents.reduce((n, r) => n + jsonBytes(r), 0),
-    logRows: archivedRows(logFile).length, logBytes: sizeOf(logFile) ?? 0,
+    logRows, logBytes: sizeOf(logFile) ?? 0,
   };
 }
 
-function archivedRows(logFile) {
-  let text = '';
-  try { text = readFileSync(logFile, 'utf8'); } catch { return []; }
+// The rows in the log that hold a whole record. A missing log is no rows; a log that cannot be read to its end is added to `unread`.
+function archivedRows(logFile, unread) {
   const out = [];
-  for (const line of text.split('\n')) {
+  for (const line of readLinesCounted(logFile, { unread })) {
     if (!line.trim()) continue;
     try { const r = JSON.parse(line); if (isObj(r) && isObj(r.record) && typeof r.record.id === 'string') out.push(r); } catch { /* torn line */ }
   }
@@ -86,6 +94,7 @@ export function applyArchive({ file, now = new Date(), edit = editKnowledge, app
   const logFile = logPathFor(file);
   // Nothing to move (or no store): do not take the lock and write; a missing store must not turn into an empty file.
   const plan = planArchive(file);
+  if (!plan.ok && plan.unread) return { ok: false, reason: plan.reason, backup: null };
   if (plan.ok && !plan.moved) return { ok: true, moved: 0, skipped: plan.skipped, backup: null, logFile };
   const backup = join(dirname(file), `${BACKUP_PREFIX}${stampOf(now)}`);
   let oldLogSize = null; let appended = 0; let moved = 0; let made = false; let skipped = 0;
@@ -93,6 +102,10 @@ export function applyArchive({ file, now = new Date(), edit = editKnowledge, app
     const agents = movableAgents(recs);
     skipped = recs.filter(isAgentRecord).length - agents.length;
     if (!agents.length) return { moved: 0 };
+    // 0. read the log before the first write: a log that cannot be read stops the run with the backup folder not yet made
+    const unread = [];
+    const have = new Set(archivedRows(logFile, unread).map((x) => x.record.id));
+    if (unread.length) throw new KnowledgeError(stopped(unread));
     // 1. backup, inside the lock so it matches the bytes about to change
     mkdirSync(backup, { recursive: true }); made = true;
     copyFileSync(file, join(backup, basename(file)));
@@ -107,7 +120,6 @@ export function applyArchive({ file, now = new Date(), edit = editKnowledge, app
     writeFileSync(join(backup, 'manifest.json'), JSON.stringify({ at: now.toISOString(), store: file, moved: manifestRows }, null, 2));
     // 2. log rows first; a row already in the log (an earlier half-finished run) is not written twice
     oldLogSize = sizeOf(logFile);
-    const have = new Set(archivedRows(logFile).map((x) => x.record.id));
     const rows = agents.filter((a) => !have.has(a.id)).map(rowOf);
     append(rows, logFile);
     appended = rows.length;
@@ -124,21 +136,30 @@ export function applyArchive({ file, now = new Date(), edit = editKnowledge, app
 }
 
 // The neighbour each moved record had, from every backup manifest (newest wins).
-function slotHints(dir) {
+// A folder or manifest that exists but cannot be read is added to `unread`; a missing one, or one with bad JSON, only costs the place.
+function slotHints(dir, unread) {
   const hints = new Map();
   let names = [];
-  try { names = readdirSync(dir).filter((n) => n.startsWith(BACKUP_PREFIX)).sort(); } catch { /* none */ }
+  try { names = readdirSync(dir).filter((n) => n.startsWith(BACKUP_PREFIX)).sort(); } catch (e) { if (e?.code !== 'ENOENT') unread.push({ file: dir, why: e?.code || e?.message || 'read error' }); }
   for (const n of names) {
-    try { for (const m of JSON.parse(readFileSync(join(dir, n, 'manifest.json'), 'utf8')).moved || []) hints.set(m.id, { after: m.after, index: m.index }); } catch { /* unreadable manifest: that batch goes to the end */ }
+    const mf = join(dir, n, 'manifest.json');
+    let text;
+    try { text = readFileSync(mf, 'utf8'); } catch (e) { if (e?.code !== 'ENOENT') unread.push({ file: mf, why: e?.code || e?.message || 'read error' }); continue; }
+    try { for (const m of JSON.parse(text).moved || []) hints.set(m.id, { after: m.after, index: m.index }); } catch { /* bad manifest: that batch goes to the end */ }
   }
   return hints;
 }
 
 export function undoArchive({ file, now = new Date(), edit = editKnowledge } = {}) {
   const logFile = logPathFor(file);
-  const rows = archivedRows(logFile);
+  const unread = [];
+  const rows = archivedRows(logFile, unread);
+  if (unread.length) return { ok: false, reason: stopped(unread) };
   if (!rows.length) return { ok: true, restored: 0, kept: 0 };
-  const hints = slotHints(dirname(file));
+  const sf = readKnowledgeFile(file); // an unread store is not an empty one: the rows would go into it
+  if (sf.error) unread.push({ file, why: sf.error });
+  const hints = slotHints(dirname(file), unread);
+  if (unread.length) return { ok: false, reason: stopped(unread) };
   const backup = join(dirname(file), `knowledge-undo-backup-${stampOf(now)}`);
   const removable = new Set(); // record ids whose log row can go
   const r = edit((recs) => {
@@ -168,8 +189,12 @@ export function undoArchive({ file, now = new Date(), edit = editKnowledge } = {
   if (!r.ok) return { ok: false, reason: r.reason };
   // The store is done. Now the log: drop exactly the restored rows, keep every other line as it is. The log has no lock: a line that a
   // worker's stop hook appends in the few milliseconds between this read and the write below is lost. Accepted for a command run by hand.
+  // Read as one string on purpose: the file is written back whole, and every kept line keeps its own bytes (a CR included).
   let text = '';
-  try { text = readFileSync(logFile, 'utf8'); } catch { return { ok: true, ...r.result, backup, logRewritten: false }; }
+  try { text = readFileSync(logFile, 'utf8'); } catch (e) {
+    if (e?.code === 'ENOENT') return { ok: true, ...r.result, backup, logRewritten: false };
+    return { ok: false, reason: `${unreadWhy([{ file: logFile, why: e?.code || e?.message || 'read error' }])}; the store was already put back, the log rows are still there: run --undo again`, backup };
+  }
   const kept = [];
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;

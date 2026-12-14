@@ -8,7 +8,7 @@
 // authored) and replaces the file atomically. Nothing is ever deleted: supersede or retire.
 
 import { readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { configDir, stateFile, readJson, writeJsonAtomic, writeTextAtomic, appendLog } from './context.mjs';
 import { createRequire } from 'node:module';
@@ -141,10 +141,15 @@ function parseDocText(text) {
   return { state: 'ok', doc };
 }
 
-// The raw file: { state: 'missing'|'empty'|'ok'|'invalid', doc, reason? }.
+// The raw file: { state: 'missing'|'empty'|'ok'|'invalid', doc, reason?, error? }. A file that exists but cannot be read is also
+// 'missing', so a reader that only loads rules fails open as before, with `error` set to the code; only a writer looks at it.
+// ENOENT (no `error`) is no store yet.
 export function readKnowledgeFile(file = knowledgePath()) {
   let text;
-  try { text = readFileSync(file, 'utf8'); } catch { return { state: 'missing', doc: { version: KNOWLEDGE_VERSION, records: [] } }; }
+  try { text = readFileSync(file, 'utf8'); } catch (e) {
+    const doc = { version: KNOWLEDGE_VERSION, records: [] };
+    return e && e.code === 'ENOENT' ? { state: 'missing', doc } : { state: 'missing', doc, error: (e && (e.code || e.message)) || 'read error' };
+  }
   return parseDocText(text);
 }
 
@@ -218,7 +223,11 @@ export function denyOverrides() {
     return new Set(Array.isArray(raw?.ids) ? raw.ids.filter((x) => typeof x === 'string' && x) : []);
   } catch { return new Set(); }
 }
+// A file that exists but cannot be read is not an empty list: nothing is written and `error` names it (the hook's reader still fails open).
 export function addDenyOverrides(ids, { now = nowIso() } = {}) {
+  try { readFileSync(stateFile(DENY_OVERRIDES_FILE)); } catch (e) {
+    if (e && e.code !== 'ENOENT') return { added: [], all: [], error: `1 file not read: ${DENY_OVERRIDES_FILE} (${e.code || e.message}); nothing was written` };
+  }
   const have = denyOverrides();
   const added = [...new Set(ids)].filter((x) => typeof x === 'string' && x && !have.has(x));
   if (added.length) writeJsonAtomic(stateFile(DENY_OVERRIDES_FILE), { v: 1, updated: now, ids: [...have, ...added].sort() });
@@ -228,7 +237,7 @@ export function addDenyOverrides(ids, { now = nowIso() } = {}) {
 // ---- writing -------------------------------------------------------------
 
 // Read-modify-write under a lock. mutate(records, helpers) edits the raw array IN PLACE and returns a result value;
-// it throws KnowledgeError to abort. Refuses (nothing written) when the existing file is not valid JSON with a `records`
+// it throws KnowledgeError to abort. Refuses (nothing written) when the existing file cannot be read (named with its error code) or is not valid JSON with a `records`
 // array. Returns { ok:true, result } | { ok:false, reason }. Unknown fields and records the validator would drop are kept.
 // Built-in records are visible to mutate as ordinary records (so an upsert finds them as overlaps, and retire, supersede and
 // restore work on their ids). Built-ins are never edited in code: a changed built-in is written back as an OVERRIDE STUB, the
@@ -240,6 +249,7 @@ export function editKnowledge(mutate, { builtins = process.env.AGENT_COMPANION_K
     const { withFileLock } = createRequire(import.meta.url)('./file-lock.mjs');
     return withFileLock(`${file}.lock`, () => {
       const f = readKnowledgeFile(file);
+      if (f.error) return { ok: false, reason: `1 file not read: ${basename(file)} (${f.error}); nothing was written` };
       if (f.state === 'invalid') return { ok: false, reason: `${file} is not valid JSON with a top-level "records" array (${f.reason}); it was left untouched. Fix or remove it, then retry.` };
       const doc = structuredClone(f.doc);
       const base = new Map();

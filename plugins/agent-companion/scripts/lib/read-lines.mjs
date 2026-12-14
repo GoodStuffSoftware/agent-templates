@@ -75,3 +75,12 @@ export function unreadNote(unread, { names = true, max = 5 } = {}) {
   const list = names ? `: ${unread.slice(0, max).map((u) => String(u.file).split(/[\\/]/).pop()).join(', ')}${n > max ? `, and ${n - max} more` : ''}` : '';
   return `${n} ${n === 1 ? 'file' : 'files'} not read${list}`;
 }
+
+// The unread files of a run that must not write on partial data, as one line: "1 file not read: knowledge-lessons.jsonl (EISDIR)".
+// Names and error codes, at most `max` of them.
+export function unreadWhy(unread, { max = 5 } = {}) {
+  const n = Array.isArray(unread) ? unread.length : 0;
+  if (!n) return '';
+  const list = unread.slice(0, max).map((u) => `${String(u.file).split(/[\\/]/).pop()} (${u.why})`).join(', ');
+  return `${n} ${n === 1 ? 'file' : 'files'} not read: ${list}${n > max ? `, and ${n - max} more` : ''}`;
+}
