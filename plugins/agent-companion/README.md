@@ -270,7 +270,7 @@ The index needs Node with `node:sqlite`. The first build fetches the tree-sitter
 
 A new worktree of an indexed repository indexes itself: the first edit, the first search or a session start in it asks for a background job for that one folder, normally done in a few seconds. The first search waits up to 6 seconds for it (`CODE_INDEX_NEWVIEW_WAIT_MS`, `0` turns the wait off), and if it is not ready the answer comes from the main checkout's copy and says so in its first line. Before 0.36.20 such a search silently used the main checkout's files. A job that is stopped or killed carries on at the next ask and says so in `build.log`. `status` shows when the index was last brought up to date and counts only the files a fill can still do. Details are in [docs/CODE-INDEX.md](docs/CODE-INDEX.md#new-worktrees).
 
-Query it with `node scripts/code-index.mjs search "<name or words>"`. Setup, the commands, what each hook does, what it will not rewrite, how it fails open and how its saving is measured are in [docs/CODE-INDEX.md](docs/CODE-INDEX.md).
+Query it with `node scripts/code-index.mjs search "<one name>"` (a function, class, file or exact string; a sentence only as a fallback). Setup, the commands, what each hook does, what it will not rewrite, how it fails open and how its saving is measured are in [docs/CODE-INDEX.md](docs/CODE-INDEX.md).
 
 ## Session checkpoint (0.31.97)
 
