@@ -110,7 +110,10 @@ export function summaryLines(res) {
  * '' when nothing is unread, nothing was corrected and no combined figure uses such a day.
  */
 export function incompleteLine(res) {
-  const parts = [incompleteText(incompleteOf(res)), correctedText(res, 2), combinedText(res && res.combinedIncomplete)].filter(Boolean);
+  const own = incompleteText(incompleteOf(res));
+  // the figures are named once: the day's own text already says lead compaction counts are too low
+  const comb = combinedText(res && res.combinedIncomplete);
+  const parts = [own, correctedText(res, 2), own ? comb.replace(/; lead compaction counts there are too low$/, '') : comb].filter(Boolean);
   return parts.length ? `data: ${parts.join('; ')}` : '';
 }
 

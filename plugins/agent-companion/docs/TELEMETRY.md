@@ -919,6 +919,10 @@ Written by `hooks/lib/regex-safety.mjs` (shared `appendLog`, append-only, a fail
 | `reason` | string | `timeout` (the 50 ms per-call cap), `budget` (the 1 s per-hook evaluation budget was spent, so it did not run) or `error` (a direct test of a safe pattern threw) |
 | `ms` | number | time spent on this evaluation; 0 for `budget` |
 
+### Usage analysis day results: unread transcripts
+
+A day result in `state/usage-analysis/` is marked `incomplete` (files, fields, why, the unread files) when a lead transcript could not be read. Only the lead compaction counts are too low then; every other figure reads other files. The summary line, the report, the latest file, the status file and the scheduled run's JSON each add one short note, and nothing when no file is unread. A recompute that changes a headline figure adds an entry to `valueHistory` (`was`, `now`) and the summary says "was X, now Y" once. A figure that combines days (trailing-7, a scenario comparison) names the incomplete days it uses in `combinedIncomplete`. Days stored by older code carry only the count and are reported the same way.
+
 ### `standing-rules-fires.jsonl`: every standing rule injected (0.31.93)
 
 Written by `hooks/standing-rules.mjs` (session-start, user-prompt) and the spawn guard (`hooks/lib/sg-finish.mjs`), one row per rule laid out for injection, same shape as `knowledge-fires.jsonl`. Append-only, nothing read, a failed write is ignored. A rule refused as invalid is never matched and writes nothing; a turn that injects nothing writes nothing. There is no rotation (the knowledge fire log has none either). Off: option `standing_rules_fire_log` (default on).

@@ -163,3 +163,8 @@ test('through a run: a corrected day says was X, now Y in its summary line and r
     assert.match(renderReport(res), /Corrected values: corrected 2026-12-14: .*compactions\.total was 0, now 2/);
   } finally { fx.cleanup(); }
 });
+
+test('summary: an incomplete day that also uses incomplete days names the figures once', () => {
+  const res = { ...base, incomplete: { fields: ['efficiency.compactions'], files: 1, unread: [] }, combinedIncomplete: { days: ['2026-12-07'], fields: ['efficiency.compactions'], comparisons: 1, scenarios: 1, trailing7: [] } };
+  assert.equal(summaryLines(res)[2], 'data: 1 transcript file not read: lead compaction counts too low; uses 1 incomplete day (2026-12-07)');
+});
