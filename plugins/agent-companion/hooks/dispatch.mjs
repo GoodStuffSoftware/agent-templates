@@ -24,10 +24,11 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { readStdinRaw } from './lib/hook-io.mjs';
 import {
-  dispatch, timingRows, clearStart, sweepAborted, liveWorkerCount, drainWorkers, forceExit, FORCE_EXIT_GRACE_MS,
+  dispatch, timingRows, clearStart, sweepAborted, liveWorkerCount, handlerProgress, drainWorkers, forceExit, FORCE_EXIT_GRACE_MS,
   queueCutoffNotice, cutoffNoticeText, hookTimeoutSeconds,
 } from './lib/dispatch-run.mjs';
 import { applySpills } from './lib/dispatch-spill.mjs';
+import { startProbe } from './lib/dispatch-probe.mjs';
 
 const T0 = performance.timeOrigin;
 /** After the reply is flushed, how long to wait for a worker that is still stopping before the timing row says the run was forced. */
@@ -63,6 +64,9 @@ async function main() {
   let stdin = '';
   try { stdin = readStdinRaw(); } catch { /* no stdin: handlers get none either */ }
   const registryPath = process.env.AC_DISPATCH_REGISTRY || join(dirname(fileURLToPath(import.meta.url)), 'handlers.json');
+  // Slow-run record (lib/dispatch-probe.mjs): timers only until a run is over 2 s; fails open, changes no output.
+  let probe = { end() {} };
+  try { probe = startProbe({ event, group, status: handlerProgress, payload: () => JSON.parse(stdin) }); } catch { /* fail open */ }
   const run = await dispatch({ event, group, stdin, registryPath, mark: true });
 
   // Backstop: nothing below may hold the process open for long (a stuck pipe, a slow import).
@@ -84,6 +88,7 @@ async function main() {
   // Give worker threads that are still stopping a moment to end; one that is stuck in a native call will not, and finish() kills.
   const flushedAt = Date.now();
   const stuck = !(await drainWorkers(STUCK_CHECK_MS));
+  try { probe.end(run, { forced: stuck }); } catch { /* fail open */ }
   // An empty reply on a non-zero exit is a hook error to Claude Code, and the kill below is one: print an empty JSON object, which
   // is a valid reply that decides nothing. (Only when a worker is stuck; an ordinary empty run prints nothing, as before.)
   if (stuck && !trace && !run.stdout) await write(process.stdout, '{}');

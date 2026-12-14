@@ -50,6 +50,7 @@ import { existsSync } from 'node:fs';
 import { readLinesCounted } from './read-lines.mjs';
 import { join } from 'node:path';
 import { telemetryDir, hookTimingFiles } from '../../hooks/lib/context.mjs';
+import { slowCausesLine } from './hook-slow.mjs';
 
 const num = (x) => typeof x === 'number' && Number.isFinite(x);
 
@@ -405,6 +406,7 @@ export function renderText(res, windowLabel = '') {
   L.push(`hook-timing${windowLabel ? ` — ${windowLabel}` : ''}`);
   if (!res.totals.processes && !res.dispatch) {
     L.push('no hook-timing rows in this window (option hook_timing_telemetry on? file: telemetry/hook-timing.jsonl)');
+    if (res.slowCauses) { L.push(''); L.push(slowCausesLine(res.slowCauses)); }
     return L.join('\n');
   }
   L.push(`rows: ${res.totals.processes} processes, ${res.totals.toolCalls} tool calls, ${res.from} to ${res.to}`);
@@ -471,5 +473,6 @@ export function renderText(res, windowLabel = '') {
       }
     }
   }
+  if (res.slowCauses) { L.push(''); L.push(slowCausesLine(res.slowCauses)); }
   return L.join('\n');
 }
