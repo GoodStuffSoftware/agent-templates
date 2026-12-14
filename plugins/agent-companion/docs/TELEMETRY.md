@@ -490,7 +490,7 @@ Written by `hooks/subagent-context.mjs` (and, for `end-block` and `return`, `hoo
 
 ### `handoff-file.jsonl`: one record per report that declares a handoff file (0.36.21)
 
-Written by `hooks/runaway-check.mjs` at SubagentStop, only when the worker's closing report declares a `.md` file (the exact `DONE: partial, handoff at <path>` words or a `Handoff:` label). One stat of that file, no scan. Release-watch reads it to count a handoff the transcript does not show being written (a write by inline Python or by a script). Fields: `at`, `session_id`, `agent_id`, `agent_type`, `path` (as the report gave it), `found` (the file exists), `changed` (its modified time is from the worker's start to 5 seconds after its end), `mtime`, `start`. Only `changed: true` counts; a missing row means the transcript alone decides.
+Written by `hooks/runaway-check.mjs` at SubagentStop, only when the worker's closing report declares a `.md` file (the exact `DONE: partial, handoff at <path>` words or a `Handoff:` label). One stat of that file, no scan. Release-watch reads it to count a handoff the transcript does not show being written (a write by inline Python or by a script). Fields: `at`, `session_id`, `agent_id`, `agent_type`, `path` (as the report gave it), `found` (the file exists), `changed` (its modified time is from the worker's start to 5 seconds after its end), `mtime`, `start`. For the plugin's own automatic record, `changed` also needs a modified time later than the file's creation time. Only `changed: true` counts; a missing row means the transcript alone decides.
 
 ### `long-runs.jsonl` (in `state/`, not `telemetry/`): one record per long-run crossing, plus one summary per ended long run
 

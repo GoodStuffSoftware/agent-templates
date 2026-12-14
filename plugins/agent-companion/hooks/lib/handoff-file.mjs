@@ -11,7 +11,8 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 export const HANDOFF_FILE_LOG = 'handoff-file.jsonl';
-// The plugin writes its own automatic record (lib/auto-handoff.mjs, <stem>-<agent id>-auto-handoff.md) during the run: that is not the worker's handoff and never proves one.
+// The plugin writes its own automatic record (lib/auto-handoff.mjs, <stem>-<agent id>-auto-handoff.md) during the run, by writing a new file and renaming it into place. Its
+// modified time alone proves nothing: it counts only when the file was changed AFTER that write (modified time later than the file's creation time by more than a timestamp step).
 export const isAutoRecord = (p) => /-auto-handoff\.md$/i.test(String(p || ''));
 export const END_GRACE_MS = 5000; // a file system's timestamp step and the gap between the last write and this check
 
@@ -31,11 +32,13 @@ export function localPath(p, cwd, { platform = process.platform, home = homedir(
 
 // { changed, mtimeMs } for a path, or null when it is missing or unreadable. changed: the modified time is from the worker's start to a short time after its end.
 // stat is injectable for tests.
-export function changedDuringRun(file, startMs, endMs, { stat = statSync, graceMs = END_GRACE_MS } = {}) {
+export function changedDuringRun(file, startMs, endMs, { stat = statSync, graceMs = END_GRACE_MS, afterCreate = isAutoRecord(file) } = {}) {
   if (!file || !Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
   let st; try { st = stat(file); } catch { return null; }
   if (!st || (typeof st.isFile === 'function' && !st.isFile())) return null;
-  return { changed: st.mtimeMs >= startMs && st.mtimeMs <= endMs + graceMs, mtimeMs: Math.round(st.mtimeMs) };
+  let changed = st.mtimeMs >= startMs && st.mtimeMs <= endMs + graceMs;
+  if (changed && afterCreate) changed = st.birthtimeMs > 0 && st.mtimeMs - st.birthtimeMs > END_GRACE_MS / 2;
+  return { changed, mtimeMs: Math.round(st.mtimeMs) };
 }
 
 // The worker's start: the first timestamp in its transcript (read from the first 64 KB only, the first record can be a long brief), else null.
@@ -52,7 +55,7 @@ export function transcriptStartMs(file) {
 
 // The row for handoff-file.jsonl: null when the report names no file or its start is unknown. The path is stored as the report gave it.
 export function handoffFileRow(p, declared, transcript, { now = Date.now(), stat, platform, home } = {}) {
-  if (!declared || !p || !p.agent_id || isAutoRecord(declared)) return null;
+  if (!declared || !p || !p.agent_id) return null;
   const start = transcriptStartMs(transcript);
   if (start == null) return null;
   const r = changedDuringRun(localPath(declared, p.cwd, { platform, home }), start, now, { stat });

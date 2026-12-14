@@ -123,3 +123,11 @@ test('the stored row: from the transcript start, with the file found or not', ()
   assert.equal(gone.found, false); assert.equal(gone.changed, false);
   assert.equal(handoffFileRow(p, f, join(tmp, 'missing.jsonl')), null, 'no start, no row');
 });
+
+test('the plugin\'s own automatic record proves nothing until the file is changed after the plugin wrote it', () => {
+  const f = join(tmp, 'job-worker-auto-handoff.md'); writeFileSync(f, 'record');
+  const now = Date.now();
+  assert.equal(changedDuringRun(f, now - 60e3, now + 1000).changed, false, 'just written by the plugin');
+  const later = new Date(now + 30e3); utimesSync(f, later, later);
+  assert.equal(changedDuringRun(f, now - 60e3, now + 60e3).changed, true, 'the worker appended later');
+});

@@ -20,7 +20,6 @@ import { claudeDir, stateRootPath, opt, hookTimingFiles } from '../hooks/lib/con
 import * as S from '../hooks/lib/release-watch-state.mjs';
 import { isDesignedDeny, isStructuredRefusal, hookFailureKind, normalizeSignature } from '../hooks/lib/designed-denies.mjs';
 import { unitsPerPercent } from '../hooks/lib/plan-allowance.mjs';
-import { isAutoRecord } from '../hooks/lib/handoff-file.mjs';
 import { STATUS_LINE_RE, createEvidence, plannedHandoff, plannedFinal, nameOf } from '../hooks/lib/handoff-final.mjs';
 
 // Session ids that only the install's live check writes (it feeds the guards invented commands and logs the denials). Exact ids, nothing guessed.
@@ -424,7 +423,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   // older run (no row) is judged by its transcript alone and a later change or deletion of the file never alters the answer.
   const fileProof = new Map();
   for (const r of rd('handoff-file')) {
-    if (!r || !r.agent_id || r.changed !== true || typeof r.path !== 'string' || isAutoRecord(r.path) || !(ts(r) <= nowMs)) continue;
+    if (!r || !r.agent_id || r.changed !== true || typeof r.path !== 'string' || !(ts(r) <= nowMs)) continue;
     const k = String(r.agent_id); if (!fileProof.has(k)) fileProof.set(k, new Set()); fileProof.get(k).add(nameOf(r.path));
   }
   // 0.36.20: the last change of the handoff limits (see limitChange); the context and units baselines start after it.
