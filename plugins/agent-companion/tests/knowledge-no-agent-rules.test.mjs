@@ -207,7 +207,7 @@ test('a LESSON: line at SubagentStop is one log row; knowledge.json stays byte-i
     assert.ok(existsSync(log));
     const lines = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(lines.length, 1);
-    assert.deepEqual(Object.keys(lines[0]).sort(), ['agent_id', 'agent_type', 'at', 'project', 'role', 'session', 'text']);
+    assert.deepEqual(Object.keys(lines[0]).sort(), ['agent_id', 'agent_type', 'at', 'project', 'session', 'text']);
     assert.equal(lines[0].text, 'check the lock file before editing shared state');
     assert.equal(lines[0].project, 'alpha');
   } finally { fx.cleanup(); }
@@ -221,7 +221,11 @@ test('knowledge upsert with an agent as source writes the lesson log and leaves 
     assert.equal(r.status, 0, all(r));
     assert.ok(all(r).includes('lesson'));
     assert.ok(readFileSync(knowledgePath()).equals(before), 'an agent report must not reword or corroborate a record');
-    assert.equal(readFileSync(join(dirname(knowledgePath()), 'knowledge-lessons.jsonl'), 'utf8').trim().split('\n').length, 1);
+    const log = () => readFileSync(join(dirname(knowledgePath()), 'knowledge-lessons.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(log().length, 1);
+    assert.ok(!('role' in log()[0]), 'no role given: the field is left out, not written empty');
+    assert.equal(runHook('scripts/knowledge.mjs', undefined, { args: ['upsert', '--text', OP, '--source', '{"by":"agent","session":"s2","role":"writer"}'], env: envOf('operator') }).status, 0);
+    assert.equal(log()[1].role, 'writer');
   } finally { fx.cleanup(); }
 });
 

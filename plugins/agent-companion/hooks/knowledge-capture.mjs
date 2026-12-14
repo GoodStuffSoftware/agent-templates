@@ -14,7 +14,7 @@ try {
     const text = await promptCapture(p);
     if (text) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } }));
   } else if (event === 'stop') {
-    harvestLessons(p);
+    await harvestLessons(p);
   }
 } catch (e) {
   try { captureError('entry', e, {}); } catch { /* fail open */ }

@@ -589,7 +589,7 @@ let pc;
 function pathCo() {
   if (pc) return pc;
   const base = join(tmp, 'extra', 'pathco');
-  const main = mkRepo(join(base, 'prepo'), { 'src/deep/core.js': 'export function mainCoreFn() { return 1; }\n', 'top.js': 'export function mainTopFn() { return 2; }\n' });
+  const main = mkRepo(join(base, 'prepo'), { 'src/deep/core.js': 'export function mainCoreFn() { return 1; }\n', 'top.js': 'export function mainTopFn() { return 2; }\n', '..foo/bar/dots.js': 'export function dotsFn() { return 9; }\n' });
   appendFileSync(join(main, '.git', 'info', 'exclude'), '.claude/\n');
   const sib = join(base, 'prepo-sib');
   const nested = join(main, '.claude', 'worktrees', 'nest');
@@ -656,12 +656,11 @@ T('search --path inside the current checkout works as before: relative, prefix, 
     assert.ok(!NOTE.test(out), `${p}: no other-checkout note\n${out}`);
     assert.ok(!/^error:/m.test(out), `${p}: no error\n${out}`);
     assert.match(out.split('\n')[0], /^index: prepo@main fresh$/, `${p}\n${out}`);
-    // /c/x is not read as a filter inside the checkout (it never was): nothing is found, but nothing changes either
-    if (!/^\/[a-z]\//.test(p)) assert.match(out, /core\.js:1-1/, `${p}\n${out}`);
+    assert.match(out, /core\.js:1-1/, `${p}\n${out}`);
   }
-  // a plain pattern that matches nothing is still "no matches", not an error
+  // a plain pattern that matches no file says so (and is not an error)
   const none = cli(['search', 'mainCoreFn', '--kind', 'def', '--path', 'zzz'], { cwd: main }).stdout;
-  assert.match(none, /no matches/);
+  assert.match(none, /no indexed file under --path zzz\. fall back to grep/);
   assert.ok(!/^error:/m.test(none));
   // a subfolder as the working directory: a relative path is still read against the checkout
   assert.match(cli(['search', 'mainCoreFn', '--kind', 'def', '--path', 'src'], { cwd: join(main, 'src') }).stdout, /core\.js:1-1/);
@@ -680,7 +679,7 @@ T('search --path that is missing or in no checkout says what is wrong; an explic
   const wins = cli(['search', 'sibOnlyFn', '--kind', 'def', '--cwd', main, '--path', sib], { cwd: main }).stdout;
   assert.ok(!NOTE.test(wins), wins);
   assert.match(wins.split('\n')[0], /^index: prepo@main fresh$/, wins);
-  assert.match(wins, /no matches/);
+  assert.match(wins, /no indexed file under --path/);
   const rows = logRows().filter((r) => r.action === 'query').slice(-8);
   assert.ok(rows.some((r) => r.outcome === 'error'), 'a refused path is logged as an error');
 });
@@ -756,4 +755,150 @@ T('search --path in another checkout searches that checkout only, whatever --sco
   const own = JSON.parse(cli(['search', 'mainCoreFn', '--scope', 'all', '--path', 'src', '--json'], { cwd: main }).stdout);
   assert.equal(own.scope, 'all');
   assert.ok(own.total > 0);
+});
+
+// ---- spellings of a place inside the current checkout, and what an empty answer under --path says ----
+const hasDef = (out) => /core\.js:1-1/.test(out);
+const topDef = (out) => /top\.js:1-1/.test(out);
+const sr = (q, p, cwd, extra = [], env) => cli(['search', q, '--kind', 'def', '--path', p, ...extra], { cwd, env }).stdout;
+
+T('search --path . , ./ and the top folder itself mean the whole checkout at its top, and the working folder inside a subfolder', () => {
+  const { main } = pathCo();
+  const top = [['.', main], ['./', main], [main, main], [main + '/', main], [join(main, 'src', '..'), main]];
+  if (process.platform === 'win32') top.push([slashed(main).replace(/^([A-Za-z]):/, (m, d) => '/' + d.toLowerCase()), main]);
+  for (const [p] of top) {
+    const out = sr('mainTopFn', p, main);
+    assert.ok(topDef(out), `${p}\n${out}`);
+    assert.ok(!NOTE.test(out) && !/^error:/m.test(out), `${p}\n${out}`);
+  }
+  assert.ok(hasDef(sr('mainCoreFn', '.', main)));
+  const deep = join(main, 'src', 'deep');
+  assert.ok(hasDef(sr('mainCoreFn', '.', deep)), '. in a subfolder is that subfolder');
+  assert.ok(hasDef(sr('mainCoreFn', './', deep)));
+  assert.match(sr('mainTopFn', '.', deep), /^no matches\./m, 'top.js is not in the subfolder, but the subfolder has files');
+  assert.ok(topDef(sr('mainTopFn', '../..', deep)), '../.. from src/deep is the top');
+  assert.ok(hasDef(sr('mainCoreFn', '..', deep)), '.. from src/deep is src');
+  assert.ok(hasDef(sr('mainCoreFn', '../deep', deep)));
+  assert.ok(topDef(sr('mainTopFn', '../../top.js', deep)));
+  assert.ok(hasDef(sr('mainCoreFn', './src', deep)), './src stays read from the checkout top, also in a subfolder');
+  assert.ok(hasDef(sr('mainCoreFn', 'src/de', deep)), 'a plain prefix stays read from the checkout top');
+});
+
+T('search --path ~/x reads the home folder; a home folder outside the checkout is not a filter', () => {
+  const { main } = pathCo();
+  const home = join(main, 'src');
+  const env = { HOME: home, USERPROFILE: home };
+  assert.ok(hasDef(sr('mainCoreFn', '~/deep', main, [], env)));
+  assert.ok(hasDef(sr('mainCoreFn', '~', main, [], env)));
+  assert.match(sr('mainTopFn', '~', main, [], env), /^no matches\./m);
+});
+
+T('search --path with these spellings in another checkout: from its subfolder, and from a folder of the first checkout', () => {
+  const { main, sib } = pathCo();
+  const deep = join(sib, 'src', 'deep');
+  assert.match(sr('sibDeepFn', '.', deep), /src\/deep\/sibdeep\.js:1-1/);
+  assert.match(sr('sibOnlyFn', '../..', deep), /sibonly\.js:1-1/);
+  assert.match(sr('sibOnlyFn', '.', deep), /^no matches\./m);
+  // from the main checkout, the sibling named with a dot segment is still another checkout
+  const out = sr('sibOnlyFn', join(sib, '.'), main);
+  assert.match(out.split('\n')[0], NOTE);
+  assert.match(out, /sibonly\.js:1-1/);
+});
+
+T('outline understands the same spellings', () => {
+  const { main } = pathCo();
+  const o = (f, cwd = main) => cli(['outline', f], { cwd }).stdout;
+  const deep = join(main, 'src', 'deep');
+  assert.match(o('../../top.js', deep), /function mainTopFn 1-1/);
+  assert.match(o('./top.js', deep), /function mainTopFn 1-1/, './x stays read from the checkout top');
+  assert.match(o('../deep/core.js', deep), /function mainCoreFn 1-1/);
+  assert.match(cli(['outline', '~/deep/core.js'], { cwd: main, env: { HOME: join(main, 'src'), USERPROFILE: join(main, 'src') } }).stdout, /function mainCoreFn 1-1/);
+  if (process.platform === 'win32') assert.match(o(slashed(join(main, 'top.js')).replace(/^([A-Za-z]):/, (m, d) => '/' + d.toLowerCase())), /function mainTopFn 1-1/);
+});
+
+T('an empty search under a --path with no indexed file says so; with files under it, or when the filters explain it, it stays no matches', () => {
+  const { main } = pathCo();
+  const deep = join(main, 'src', 'deep');
+  const none = sr('mainCoreFn', 'zzz', main);
+  assert.match(none, /^no indexed file under --path zzz\. fall back to grep -rn "mainCoreFn" zzz$/m, none);
+  assert.ok(!/no matches/.test(none));
+  assert.match(sr('mainCoreFn', '../zzz', deep), /^no indexed file under --path \.\.\/zzz\. fall back to grep -rn "mainCoreFn" \.\.\/zzz$/m, 'the path as written');
+  const j = JSON.parse(cli(['search', 'mainCoreFn', '--kind', 'def', '--path', 'zzz', '--json'], { cwd: main }).stdout);
+  assert.equal(j.empty, true);
+  assert.equal(j.noIndexedFileUnder, 'zzz');
+  // files under the path, the name is not in them: plain no matches
+  const some = JSON.parse(cli(['search', 'nameThatIsNowhere', '--kind', 'def', '--path', 'src', '--json'], { cwd: main }).stdout);
+  assert.equal(some.empty, true);
+  assert.equal(some.noIndexedFileUnder, undefined);
+  assert.match(sr('nameThatIsNowhere', 'src', main), /^no matches\./m);
+  // --lang leaves the files out: files do match the path, so the path is not blamed
+  const lang = cli(['search', 'mainCoreFn', '--kind', 'def', '--path', 'src', '--lang', 'python'], { cwd: main }).stdout;
+  assert.match(lang, /^no matches\./m, lang);
+  // --kind memory does not look at --path at all: never blamed
+  const mem = cli(['search', 'mainCoreFn', '--kind', 'memory', '--path', 'zzz'], { cwd: main }).stdout;
+  assert.ok(!/no indexed file/.test(mem), mem);
+  // an answer with hits is untouched
+  const hit = JSON.parse(cli(['search', 'mainCoreFn', '--kind', 'def', '--path', 'src', '--json'], { cwd: main }).stdout);
+  assert.ok(hit.total > 0 && hit.noIndexedFileUnder === undefined);
+  // no --path: plain no matches
+  assert.match(cli(['search', 'nameThatIsNowhere', '--kind', 'def'], { cwd: main }).stdout, /^no matches\./m);
+});
+
+T('search --path with a . or .. segment in the middle or at the end reads it inside this checkout', () => {
+  const { main } = pathCo();
+  const deep = join(main, 'src', 'deep');
+  const m = slashed(main);
+  for (const p of [`${m}/src/../src/deep`, `${m}/src/./deep`, `${m}/src/deep/..`, `${m}/src/deep/.`, './src/../src/deep', './src/./deep', 'src/../src/deep', 'src/./deep', 'src/deep/..']) {
+    const out = sr('mainCoreFn', p, main);
+    assert.ok(hasDef(out), `${p}\n${out}`);
+    assert.ok(!/no indexed file|^error:/m.test(out) && !NOTE.test(out), `${p}\n${out}`);
+  }
+  assert.ok(topDef(sr('mainTopFn', `${m}/src/..`, main)), 'an absolute path ending in ..');
+  assert.ok(topDef(sr('mainTopFn', 'src/..', main)), 'a plain path ending in .. is the top');
+  assert.ok(topDef(sr('mainTopFn', './src/..', deep)), './x/.. is read from the top, also in a subfolder');
+  assert.ok(hasDef(sr('mainCoreFn', './src/../src', deep)));
+  assert.ok(hasDef(sr('mainCoreFn', 'src/../src/deep', deep)), 'a plain path is read from the top, also in a subfolder');
+  assert.ok(hasDef(sr('mainCoreFn', `${m}/src/./deep`, deep)));
+});
+
+T('search --path that leaves the checkout through .. is not a filter for the whole checkout', () => {
+  const { main } = pathCo();
+  for (const p of ['src/../../zzzgone', './src/../../zzzgone']) {
+    const out = sr('mainTopFn', p, main);
+    assert.ok(!topDef(out), `${p}\n${out}`);
+  }
+  const sib = sr('sibOnlyFn', 'src/../../prepo-sib', main);
+  assert.match(sib.split('\n')[0], NOTE, sib);
+  assert.match(sib, /sibonly\.js:1-1/, sib);
+  assert.ok(!topDef(sr('mainTopFn', `${slashed(main)}/../zzzgone`, main)));
+});
+
+T('outline reads a . or .. segment in a file path inside this checkout', () => {
+  const { main } = pathCo();
+  const deep = join(main, 'src', 'deep');
+  const o = (f, cwd = main) => cli(['outline', f], { cwd }).stdout;
+  for (const f of [`${slashed(main)}/src/../src/deep/core.js`, `${slashed(main)}/src/./deep/core.js`, './src/../src/deep/core.js', 'src/./deep/core.js', 'src/../src/deep/core.js']) {
+    assert.match(o(f), /function mainCoreFn 1-1/, f);
+  }
+  assert.match(o('./src/../src/deep/core.js', deep), /function mainCoreFn 1-1/, 'read from the top, also in a subfolder');
+  assert.match(o('src/../top.js', deep), /function mainTopFn 1-1/);
+});
+
+T('search --path: ./.. and ./../x read from the working folder like .. and ../x; a name that starts with two dots is a plain name', () => {
+  const { main } = pathCo();
+  const deep = join(main, 'src', 'deep');
+  assert.ok(hasDef(sr('mainCoreFn', './..', deep)), './.. from src/deep is src');
+  assert.ok(hasDef(sr('mainCoreFn', './../deep', deep)), './../x is read from the working folder');
+  assert.ok(topDef(sr('mainTopFn', './../..', deep)));
+  assert.match(sr('dotsFn', '..foo/./bar', deep), /dots\.js:1-1/, 'a name that starts with two dots is read from the top');
+});
+
+T('search --path with a . or .. segment: another drive-letter case, a missing folder after resolving', () => {
+  const { main } = pathCo();
+  const m = slashed(main);
+  const flip = m.replace(/^([A-Za-z]):/, (_, l) => (l === l.toLowerCase() ? l.toUpperCase() : l.toLowerCase()) + ':');
+  if (flip !== m) assert.ok(hasDef(sr('mainCoreFn', `${flip}/src/../src/deep`, main)), flip);
+  const out = sr('mainCoreFn', 'src/../nonexistentdir', main);
+  assert.match(out, /no indexed file under --path/, out);
+  assert.ok(!hasDef(out));
 });
