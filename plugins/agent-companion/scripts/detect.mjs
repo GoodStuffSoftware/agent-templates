@@ -116,7 +116,7 @@ const syncResult = syncLegacy();
 // ONLY telemetryDir()/state, no more per-marketplace union: the import above
 // has already merged every legacy sibling directory into this one place.
 const telemetryDir = resolveTelemetryDir();
-const jsonlUnread = []; // telemetry logs that exist but could not be read: said once, below the spawn read
+const jsonlUnread = []; // telemetry logs that exist but could not be read: said once, after the last readJsonl call (denials.jsonl)
 function readJsonl(name) {
   const out = [];
   const f = join(telemetryDir, name);
@@ -570,7 +570,6 @@ if (unknownRecords.length) {
 // is of real spawns. telemetryCoverage (scripts/lib/coverage.mjs) counts denied rows on purpose: it asks
 // "is the guard recording", and each denied row matches a transcript Agent call.
 const spawns = readJsonl('spawns.jsonl').filter((s) => !s.denied);
-if (jsonlUnread.length) sig('telemetry_unread', `${unreadNote(jsonlUnread)}; the spawn figures that rest on it are missing or low this run`, 'manual-check');
 const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
 const recent = spawns.filter((s) => Date.parse(s.at) > dayAgo);
 // "Premium" here means premium WITHOUT a routing reason. Under a table whose
@@ -870,6 +869,8 @@ try {
 // A guard that stopped matching looks identical to one never tripped.
 // Zero denials across a week of real spawn activity is a signal, not good news.
 const denials = readJsonl('denials.jsonl');
+// The last readJsonl call: every unread log is named here, once.
+if (jsonlUnread.length) sig('telemetry_unread', `${unreadNote(jsonlUnread)}; figures that rest on these logs are missing or too low this run`, 'manual-check');
 const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
 const recentDenials = denials.filter((d) => Date.parse(d.at) > weekAgo);
 const weekSpawns = spawns.filter((s) => Date.parse(s.at) > weekAgo);

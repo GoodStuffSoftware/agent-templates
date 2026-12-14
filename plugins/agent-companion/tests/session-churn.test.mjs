@@ -369,5 +369,21 @@ test('detect.mjs with a spawns.jsonl that cannot be read: finishes and says the 
     const s = detect(fx).find((x) => x.kind === 'telemetry_unread');
     assert.ok(s);
     assert.match(s.detail, /1 file not read: spawns\.jsonl/);
+    assert.match(s.detail, /figures that rest on these logs/);
+  } finally { fx.cleanup(); }
+});
+
+test('detect.mjs: a later log (denials.jsonl) that cannot be read is named; both unread give one signal naming both', () => {
+  const fx = makeFixture();
+  try {
+    mkdirSync(join(telemetryDir(), 'denials.jsonl'), { recursive: true });
+    const only = detect(fx).filter((x) => x.kind === 'telemetry_unread');
+    assert.equal(only.length, 1);
+    assert.match(only[0].detail, /denials\.jsonl/);
+    mkdirSync(join(telemetryDir(), 'spawns.jsonl'), { recursive: true });
+    const both = detect(fx).filter((x) => x.kind === 'telemetry_unread');
+    assert.equal(both.length, 1);
+    assert.match(both[0].detail, /spawns\.jsonl/);
+    assert.match(both[0].detail, /denials\.jsonl/);
   } finally { fx.cleanup(); }
 });
