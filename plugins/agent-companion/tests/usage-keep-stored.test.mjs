@@ -89,7 +89,47 @@ test('a new runner version (same inputs) keeps the stored compactions and keeps 
     const now = readResult(s.root, DAY);
     assert.equal(now.runnerVersion, RUNNER_VERSION);
     assert.equal(now.efficiency.compactions.total, 2);
-    assert.equal(now.kept, undefined, 'an unchanged part is reused as stored, so nothing is lost and nothing needs saying');
+    assert.ok(now.kept && now.kept.some((k) => k.part === 'efficiency.compactions' && k.gone === 1 && k.of === 1), 'the reused part is compared with the transcripts still there: the note appears');
+  } finally { fx.cleanup(); }
+});
+
+test('a new runner version (same inputs) with the transcripts still there says nothing', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    s.compactions(2);
+    s.run();
+    edit(s.root, (r) => { r.runnerVersion = RUNNER_VERSION - 1; });
+    s.run();
+    const now = readResult(s.root, DAY);
+    assert.equal(now.runnerVersion, RUNNER_VERSION);
+    assert.equal(now.kept, undefined);
+  } finally { fx.cleanup(); }
+});
+
+test('an earlier note stays while the transcript is gone, and a day whose transcript is back is read again and loses the note', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    s.compactions(2);
+    s.run();
+    const saved = readFileSync(s.tpath, 'utf8');
+    rmSync(s.tpath);
+    edit(s.root, (r) => { r.runnerVersion = RUNNER_VERSION - 1; });
+    s.run();
+    assert.ok(readResult(s.root, DAY).kept, 'noted once');
+    edit(s.root, (r) => { r.runnerVersion = RUNNER_VERSION - 1; });
+    s.run();
+    let now = readResult(s.root, DAY);
+    assert.ok(now.kept && now.kept.some((k) => k.part === 'efficiency.compactions'), 'the note is still there on the next run under a new version');
+    assert.equal(now.efficiency.compactions.total, 2);
+    writeFileSync(s.tpath, saved);
+    edit(s.root, (r) => { r.runnerVersion = RUNNER_VERSION - 1; });
+    s.run();
+    now = readResult(s.root, DAY);
+    assert.equal(now.kept, undefined, 'the sources are back: the part was read again and the note is gone');
+    assert.equal(now.efficiency.compactions.unreadable, 0);
+    assert.equal(now.efficiency.compactions.total, 2);
   } finally { fx.cleanup(); }
 });
 

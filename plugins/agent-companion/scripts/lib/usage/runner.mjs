@@ -55,7 +55,7 @@ import { accountHistory } from '../../../hooks/lib/account.mjs';
 import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
-import { computeEfficiency, transcriptLocator, leadCompactionsOf } from './efficiency.mjs';
+import { computeEfficiency, transcriptLocator, leadCompactionsOf, leadTranscriptsPresent } from './efficiency.mjs';
 import { keepFewer, readFewer, stampSources, storedDate } from './keep.mjs';
 import { markOf, withInputs, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
 import {
@@ -187,6 +187,8 @@ const normPath = (p) => {
 
 /**
  * The plan meter's seven-day samples (state/plan-meter-samples.jsonl), oldest first: { tMs, pct, resetsAtMs }. A missing file: none.
+ * The file is only ever appended to (hooks/plan-meter-sample.mjs appends; nothing trims, rotates or replaces it), so a later reading never has fewer
+ * samples than an earlier one and the figures from it need no protection against shrinking.
  * Read in full line by line, whatever its size. A file that cannot be read to its end adds { file, why } to `unread` (when given) and
  * the samples read before the error stand.
  */
@@ -699,9 +701,12 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
     regressions,
   };
   // --force recomputes every efficiency part (nothing is reused from the stored block); a retry of an incomplete day recomputes its compactions part only
-  res.efficiency = computeEfficiency({
-    f, fromMs: dayStartMs(day, boundary), toMs: dayEndMs(day, boundary), seams: ctx.effSeams(day, prior, same && !force ? prior.efficiency : null, !!retryWhy),
-  });
+  // A compactions part that carries a "kept" note is not reused: it is read again, because the files it was missing may be back.
+  const priorKept = prior && Array.isArray(prior.kept) ? prior.kept.filter(isObj) : [];
+  let reuse = same && !force && prior ? prior.efficiency : null;
+  if (isObj(reuse) && priorKept.some((k) => k.part === 'efficiency.compactions')) { reuse = { ...reuse }; delete reuse.compactions; }
+  const effSeams = ctx.effSeams(day, prior, reuse, !!retryWhy);
+  res.efficiency = computeEfficiency({ f, fromMs: dayStartMs(day, boundary), toMs: dayEndMs(day, boundary), seams: effSeams });
   // A recompute that could read FEWER transcripts than the earlier computation (they are gone now), or that ran out of time, keeps the earlier compactions block:
   // a day whose source data is gone keeps its value and its mark.
   // The same for every part that rests on sources which can shrink (git repositories, spawn telemetry, handoff log, account history): counted, and the
@@ -710,6 +715,18 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
     if (res.efficiency[name] !== (prior && prior.efficiency && prior.efficiency[name])) res.efficiency[name] = stampSources(name, res.efficiency[name], ctx.nowT);
   }
   const keptList = keepFewer(res.efficiency, prior, { runner: RUNNER_VERSION });
+  // A part reused as stored (same inputs, new runner version) was not read again, so the check above never saw its sources.
+  // Compactions: count the lead transcripts that are still there (a stat per file) and compare with the files the stored part was read from.
+  if (isObj(reuse) && isObj(reuse.compactions) && res.efficiency.compactions === reuse.compactions && effSeams.transcriptsRoot) {
+    const here = leadTranscriptsPresent({ rows: f.rows, transcriptsRoot: effSeams.transcriptsRoot, locate: effSeams.locate || null });
+    const note = keepFewer({ compactions: { leadSessions: here.total, unreadable: here.total - here.read } }, prior, { runner: RUNNER_VERSION })[0];
+    if (note) keptList.push(note);
+  }
+  // Landings reused as stored are not read again either, so their sources cannot be checked here: an earlier note on them is carried over
+  // as it was (it is dropped when the landings are computed again: a changed day, --force, or a part that was deferred).
+  if (isObj(reuse) && isObj(reuse.landings) && res.efficiency.landings === reuse.landings) {
+    for (const k of priorKept) if (k.part === 'efficiency.landings') keptList.push(k);
+  }
   if (histGone) keptList.push({ part: 'history', figure: 'week figures of the checkup history record', gone: 1, of: 1, storedAt: storedDate(prior, null), ...(Number.isInteger(prior.runnerVersion) && prior.runnerVersion !== RUNNER_VERSION ? { storedRunner: prior.runnerVersion } : {}) });
   if (keptList.length) res.kept = keptList;
   const fc = res.efficiency && res.efficiency.compactions;
