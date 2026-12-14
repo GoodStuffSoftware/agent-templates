@@ -523,7 +523,7 @@ function meterAgent(p, { noticePct, final }) {
 // Plan units spent in one transcript: requests deduplicated by requestId (else message id), a request's usage the
 // field-wise max over its lines (one API request is written as several lines). Returns { units, tokens, calls, byModel,
 // unknownCalls }; tokens is input + output + cache write + cache read; byModel maps alias -> { calls, units }.
-export function transcriptSpend(path) {
+export function transcriptSpend(path, chunkBytes = 0) {
   const out = { units: 0, tokens: 0, calls: 0, byModel: {}, unknownCalls: 0 };
   let fd;
   try {
@@ -532,7 +532,7 @@ export function transcriptSpend(path) {
     const reqs = new Map();
     let anon = 0;
     let off = 0;
-    let carry = '';
+    let carry = Buffer.alloc(0);
     const feed = (line) => {
       if (!line.includes('"type":"assistant"')) return;
       let rec;
@@ -548,17 +548,20 @@ export function transcriptSpend(path) {
         if (msg.model) prev.model = msg.model;
       } else reqs.set(key, { usage: u, model: msg.model || '' });
     };
-    const CHUNK = 8 * 1024 * 1024;
+    // Cut at newlines in bytes, so a multi-byte character that spans two chunks is decoded whole.
+    const CHUNK = chunkBytes > 0 ? chunkBytes : 8 * 1024 * 1024;
     while (off < size) {
       const len = Math.min(CHUNK, size - off);
       const buf = Buffer.alloc(len);
       readSync(fd, buf, 0, len, off);
       off += len;
-      const parts = (carry + buf.toString('utf8')).split('\n');
-      carry = parts.pop();
-      for (const l of parts) feed(l);
+      const data = carry.length ? Buffer.concat([carry, buf]) : buf;
+      const nl = data.lastIndexOf(0x0a);
+      if (nl < 0) { carry = data; continue; }
+      for (const l of data.subarray(0, nl).toString('utf8').split('\n')) feed(l);
+      carry = data.subarray(nl + 1);
     }
-    if (carry) feed(carry);
+    if (carry.length) feed(carry.toString('utf8'));
     for (const r of reqs.values()) {
       const c = classifyModel(r.model);
       const alias = c.known ? c.alias : '';

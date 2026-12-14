@@ -82,3 +82,18 @@ test('telemetryTimes: a tail larger than one read keeps its multi-byte rows whol
   want.push(t0 + 2499 * 60e3); // the last row before the window
   assert.deepEqual(times.sort((x, y) => x - y), want.sort((x, y) => x - y));
 });
+
+test('hook attachments without a toolUseID or uuid are told apart by timestamp and line (empty lines count), no error', () => {
+  const start = FROM + 10 * MIN;
+  const att = (t) => ({ type: 'attachment', timestamp: iso(t), attachment: { type: 'hook_non_blocking_error', hookName: 'PreToolUse:Bash', command: 'node invented.mjs', stderr: 'x', exitCode: 1 } });
+  const L = [JSON.stringify({ type: 'user', timestamp: iso(start), message: { role: 'user', content: 'Do the invented task.' } }),
+    JSON.stringify(att(start + MIN)), '', JSON.stringify(att(start + MIN)), // same timestamp, two lines, an empty line between
+    JSON.stringify({ type: 'assistant', timestamp: iso(start + 2 * MIN), requestId: 'r1', message: { model: 'claude-sonnet', usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: 'text', text: 'STATUS: done' }] } })];
+  writeFileSync(join(sd, 'agent-na.jsonl'), L.join('\n'));
+  writeFileSync(join(sd, 'agent-na.meta.json'), JSON.stringify({ agentType: 'agent-companion:ac-sonnet-low', finished: true }));
+  writeFileSync(join(telDir, 'spawns.jsonl'), '');
+  const m = run();
+  assert.equal(m.workers.since.n, 1);
+  assert.equal(m.unreadableWorkers, undefined);
+  assert.deepEqual(Object.values(m.hookSignatureEvents.since), [2]);
+});

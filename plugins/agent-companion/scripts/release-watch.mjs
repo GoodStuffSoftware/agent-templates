@@ -449,14 +449,14 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   for (const fp of pick) {
     const proven = fileProof.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]) || new Set();
     // 0.36.21: read line by line, whatever the size. A file that cannot be read is counted and named (unreadableWorkers), never skipped without a word.
-    const lineIt = readLines(fp); let readErr = null;
+    const lineIt = readLines(fp); let readErr = null; const addedSeen = []; const callsBefore = calls.length; const startFailsBefore = startFails.length; let li = -1;
     const nextLine = () => { try { return lineIt.next(); } catch (e) { readErr = e; return { done: true }; } };
     let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let planned = false; const reps = []; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
     // The state at the start of this check's window (W0): was a status already given, was the last action a background job, when was the last record. A worker not final then is counted by the check it ends in.
     let stBefore = false; let snapped = false; let tailBgBefore = false; let lastBefore = 0; let tailEnd = false; let endedBefore = false;
     const bgOpen = new Set(); const bgDone = new Set(); const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = []; const hdSeen = new Set();
     for (let step = nextLine(); !step.done; step = nextLine()) {
-      const l = step.value;
+      const l = step.value; li++;
       if (!l) continue; let o; try { o = JSON.parse(l); } catch { continue; }
       if (o.timestamp && !first) first = Date.parse(o.timestamp);
       const tm = o.timestamp ? Date.parse(o.timestamp) : 0; if (tm > lastT) lastT = tm;
@@ -470,7 +470,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       if (o.type === 'assistant' && o.message?.usage && o.message.model !== '<synthetic>') {
         const k = o.requestId || o.message.id || o.uuid;
         if (!seen.has(k)) {
-          seen.add(k); const us = o.message.usage; u += units(us, o.message.model || '');
+          seen.add(k); addedSeen.push(k); const us = o.message.usage; u += units(us, o.message.model || '');
           peak = Math.max(peak, (us.input_tokens || 0) + (us.cache_read_input_tokens || 0) + (us.cache_creation_input_tokens || 0));
         }
       }
@@ -524,7 +524,11 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         }
       }
     }
-    if (readErr) { unreadableWorkers.push(fp.replace(/^.*[\\/]/, '')); continue; }
+    if (readErr) {
+      // Whatever this file added to the counters shared across files is taken back: a file that fails halfway leaves nothing behind.
+      for (const k of addedSeen) seen.delete(k);
+      calls.length = callsBefore; startFails.length = startFailsBefore;
+      unreadableWorkers.push(fp.replace(/^.*[\\/]/, '')); continue; }
     if (hdByAgent.size) { const e = hdByAgent.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]); if (e) { hookTo += e.timeout; hook += e.error; } }
     if (!first || first < B0 || first > nowMs) continue;
     let w = first >= W0 ? 'since' : first < BT ? 'base' : null;
