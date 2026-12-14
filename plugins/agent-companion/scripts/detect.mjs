@@ -1446,13 +1446,10 @@ try {
 // scout, and a slow signal that blocks the quiet-day fast path defeats the point
 // of it. When the time limit hits, the days the unread files could still add to
 // are "unknown" (not a signal) and the signal text names what was left out.
-// Tests only: AGENT_COMPANION_TEST_UNREADABLE lists path pieces; a transcript whose path holds one fails to read, as an unreadable file does.
-const testUnreadable = (process.env.AGENT_COMPANION_TEST_UNREADABLE || '').split('|').filter(Boolean);
 try {
   const coverage = await telemetryCoverage({
     days: daysArg, maxMs: 60000,
     partialRatio: opt('coverage_partial_ratio', 0.5),
-    ...(testUnreadable.length ? { reader: (f, o) => { if (testUnreadable.some((x) => f.includes(x))) throw new Error('EACCES'); return readLines(f, o); } } : {}),
   });
   const bad = coverage.days.filter((d) => d.status === 'silent' || d.status === 'partial');
   // What the check could not see is said whenever there is any of it, not only next to a bad day: files that could not be

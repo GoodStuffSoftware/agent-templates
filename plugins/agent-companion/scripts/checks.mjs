@@ -1560,9 +1560,8 @@ const cacheTtlCheck = {
     if (result.subagentsAlreadyWriting1h) {
       findings.push(alreadyWriting1hNote(result.subagentWrite1hMTok));
     }
-    // The 30-day window is read under a file and byte cap (the newest files). A measured full read of 7 days took over the
-    // memory limit and gave the same verdict, so the cap stays and the sentence names what it left out; that alone is not a
-    // warning. A file that could not be read is: it is named, and the result warns.
+    // The whole window is read. The scope sentence appears only when a caller's cap left files out (computeCacheTtl takes
+    // maxFiles and maxBytes); that alone is not a warning. A file that could not be read is: it is named, and the result warns.
     if (result.scope && result.scope.sentence) findings.push(`transcripts ${result.scope.sentence}: numbers rest on the newest files only`);
     if (result.notRead && result.notRead.files > 0) findings.push(result.notRead.sentence);
     return { status: result.notRead && result.notRead.files > 0 ? 'warn' : 'ok', findings, data: result };

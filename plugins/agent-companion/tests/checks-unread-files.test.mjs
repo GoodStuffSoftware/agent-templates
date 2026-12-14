@@ -1,10 +1,11 @@
 // Checks that read transcripts say what they could not read: the telemetry coverage check, the scout's enforcement signals and
-// the cache lifetime check. Unreadable files are simulated by an injected reader that throws (a file mode cannot do it on Windows).
+// the cache lifetime check. Unreadable files are simulated by an injected reader that throws (a file mode cannot do it on Windows);
+// the scout runs as a process, so its unreadable file is a directory named like a log (the line reader throws on it).
 // Temp fixtures only; no big files.
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, utimesSync, appendFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, utimesSync, appendFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runScript } from './helpers.mjs';
 import { telemetryCoverage } from '../scripts/lib/coverage.mjs';
@@ -80,6 +81,14 @@ test('coverage: a file that fails half way adds nothing to the counts', async ()
 
 // --- the scout -------------------------------------------------------------------
 
+// Replaces the bad file with a directory of the same name: the line reader throws on it, as on any unreadable file.
+function makeUnreadable(root, when) {
+  const p = join(root, 'p', 'bad-file.jsonl');
+  rmSync(p);
+  mkdirSync(p);
+  utimesSync(p, when, when);
+}
+
 function runScout(dir, root, env = {}) {
   const res = runScript('scripts/detect.mjs', [], {
     cwd: dir, timeout: 90000,
@@ -98,7 +107,8 @@ test('scout: unread files with no bad day are still said (enforcement_unchecked)
     // the good day has a matching telemetry row: no silent or partial day
     mkdirSync(telemetryDir(), { recursive: true });
     appendFileSync(join(telemetryDir(), 'spawns.jsonl'), `${JSON.stringify({ v: 2, at: day(1).toISOString(), session_id: 's', model: 'sonnet' })}\n`);
-    const sigs = runScout(dir, root, { AGENT_COMPANION_TEST_UNREADABLE: 'bad-file' });
+    makeUnreadable(root, day(3));
+    const sigs = runScout(dir, root);
     assert.equal(sigs.length, 1);
     assert.equal(sigs[0].kind, 'enforcement_unchecked');
     assert.match(sigs[0].detail, /1 file not read: /);
@@ -118,7 +128,8 @@ test('scout: nothing unread and no bad day gives no signal; a bad day carries th
     const { dir: dir2, cleanup: cleanup2 } = makeFixture();
     try {
       const f = twoFiles(dir2, now);
-      const sigs = runScout(dir2, f.root, { AGENT_COMPANION_TEST_UNREADABLE: 'bad-file' });
+      makeUnreadable(f.root, f.day(3));
+      const sigs = runScout(dir2, f.root);
       assert.equal(sigs.length, 1);
       assert.equal(sigs[0].kind, 'enforcement_silent');
       assert.match(sigs[0].detail, /1 file not read: /);
@@ -158,19 +169,40 @@ test('cache-ttl: a file the reader fails on is not counted as read, is named in 
   } finally { cleanup(); }
 });
 
-test('cache-ttl: a reader that returns no bytes of a non-empty file counts it as not read; all readable gives none', async () => {
+test('cache-ttl: a reader that reports stats.failed counts the file as not read; all readable gives none', async () => {
   const { dir, cleanup } = makeFixture();
   try {
     const root = join(dir, 'projects');
     writeSub(root, 'one', 1000);
     const { readTranscript } = await import('../scripts/lib/transcripts.mjs');
-    const empty = async (p, o) => { const x = await readTranscript(p, o); return { ...x, stats: { ...x.stats, bytes: 0 } }; };
-    const r = await computeCacheTtl({ days: 30, now: new Date(T0 + 86400000), transcriptsRoot: root, reader: empty });
+    const failed = async (p, o) => { const x = await readTranscript(p, o); return { ...x, stats: { ...x.stats, failed: 'EACCES' } }; };
+    const r = await computeCacheTtl({ days: 30, now: new Date(T0 + 86400000), transcriptsRoot: root, reader: failed });
     assert.equal(r.notRead.files, 1);
     const ok = await computeCacheTtl({ days: 30, now: new Date(T0 + 86400000), transcriptsRoot: root });
     assert.equal(ok.notRead.files, 0);
     assert.equal(ok.notRead.sentence, '');
     assert.equal(ok.verdictBasis, '');
+  } finally { cleanup(); }
+});
+
+test('cache-ttl: a file of blank lines is read, not reported; a directory named like a log is not read', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = join(dir, 'projects');
+    writeSub(root, 'one', 1000);
+    const blank = join(root, 'proj-a', 'sess-two', 'subagents', 'agent-two.jsonl');
+    mkdirSync(join(root, 'proj-a', 'sess-two', 'subagents'), { recursive: true });
+    writeFileSync(blank, '\n\n\n');
+    utimesSync(blank, new Date(T0 + 2000), new Date(T0 + 2000));
+    const ok = await computeCacheTtl({ days: 30, now: new Date(T0 + 86400000), transcriptsRoot: root });
+    assert.equal(ok.notRead.files, 0, 'blank lines are not a failed read');
+    assert.equal(ok.scope.readFiles, 2);
+    const asDir = join(root, 'proj-a', 'sess-three', 'subagents', 'agent-three.jsonl');
+    mkdirSync(asDir, { recursive: true });
+    utimesSync(asDir, new Date(T0 + 3000), new Date(T0 + 3000));
+    const bad = await computeCacheTtl({ days: 30, now: new Date(T0 + 86400000), transcriptsRoot: root });
+    assert.equal(bad.notRead.files, 1);
+    assert.match(bad.notRead.sentence, /agent-three\.jsonl/);
   } finally { cleanup(); }
 });
 
