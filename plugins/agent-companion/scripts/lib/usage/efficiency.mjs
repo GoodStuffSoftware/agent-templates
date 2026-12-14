@@ -20,6 +20,7 @@ import { readFileSync, statSync, openSync, readSync, closeSync, existsSync } fro
 import { join, basename, dirname } from 'node:path';
 import { unitsFromTokens } from './facts.mjs';
 import { r4 } from './report.mjs';
+import { MAX_UNREAD_LISTED } from './incomplete.mjs';
 import { inferRole } from '../../../hooks/lib/brief-directives.mjs';
 import { accountAt, uncertainSpans } from '../../../hooks/lib/account.mjs';
 import { limitDisagreement } from '../../../hooks/lib/plan-allowance.mjs';
@@ -254,18 +255,25 @@ export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = 
   const out = [];
   const versions = {};
   let unreadable = 0;
+  const unreadFiles = []; // which ones (the first MAX_UNREAD_LISTED), so a later run can tell whether a file has changed
   let noFigure = 0;
+  let cur = null;
+  const lost = (why, st) => {
+    unreadable += 1;
+    if (unreadFiles.length < MAX_UNREAD_LISTED) unreadFiles.push({ sid: String(cur.sid), proj: cur.proj || null, why, state: st ? `${st.size}:${Math.floor(st.mtimeMs)}` : 'missing' });
+  };
   for (const e of [...sess.values()].sort((a, b) => (a.sid < b.sid ? -1 : 1))) {
+    cur = e;
     const path = e.proj && transcriptsRoot ? join(transcriptsRoot, e.proj, `${e.sid}.jsonl`) : null;
     let st = null;
     try { st = path ? statSync(path) : null; } catch { st = null; }
-    if (!st) { unreadable += 1; continue; }
+    if (!st) { lost('missing', null); continue; }
     const v = buildVersionOfTail(path);
     if (v) versions[v] = (versions[v] || 0) + 1;
     if (st.mtimeMs < fromMs) continue; // nothing was written to it on or after the day's start
     if (stop && stop()) return deferredPart();
     let recs = [];
-    try { recs = compactionRecordsOfFile(path, { chunkBytes }); } catch { unreadable += 1; continue; }
+    try { recs = compactionRecordsOfFile(path, { chunkBytes }); } catch { lost('read error', st); continue; }
     const mine = [];
     for (const j of recs) {
       const t = Date.parse(j.timestamp);
@@ -283,7 +291,7 @@ export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = 
   }
   const all = out.flatMap((s) => s.pre);
   return {
-    leadSessions: sess.size, unreadable, sessionsWithCompaction: out.length,
+    leadSessions: sess.size, unreadable, ...(unreadFiles.length ? { unreadFiles } : {}), sessionsWithCompaction: out.length,
     total: out.reduce((a, s) => a + s.n, 0), withoutTokenFigure: noFigure, medianPreTokens: median(all),
     rows: out.map(({ pre, ...rest }) => rest), versions,
   };
@@ -464,7 +472,9 @@ export function computeEfficiency({ f, fromMs, toMs, seams = {} }) {
   const used = f.weightsUsed || {};
   const rows = f.rows || [];
   const spawns = f.spawns || [];
-  const kept = (name) => (isObj(seams.reuse) && isObj(seams.reuse[name]) && !seams.reuse[name].gap ? seams.reuse[name] : null);
+  // a compactions block with unread transcripts is never reused: computing it again is how a file that can be read now gets counted
+  const kept = (name) => (isObj(seams.reuse) && isObj(seams.reuse[name]) && !seams.reuse[name].gap
+    && !(name === 'compactions' && seams.reuse[name].unreadable > 0) ? seams.reuse[name] : null);
   const stop = typeof seams.stop === 'function' ? seams.stop : null;
   const comp = kept('compactions') || safe(() => (seams.transcriptsRoot ? leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot: seams.transcriptsRoot, stop })
     : { gap: 'no transcripts folder' }));
@@ -474,13 +484,13 @@ export function computeEfficiency({ f, fromMs, toMs, seams = {} }) {
   const accounts = safe(() => (Array.isArray(seams.accountHistory)
     ? accountsOf({ rows, used, history: seams.accountHistory, rateFor: seams.rateFor || (() => null) }) : { single: true }));
   const markers = safe(() => {
-    if (seams.prior && isObj(seams.prior.values)) return { ...seams.prior, changed: changedMarkers(seams.prev, seams.prior.values), prevDay: seams.prev ? seams.prevDay || null : null };
+    if (seams.prior && isObj(seams.prior.values)) return { ...seams.prior, changed: changedMarkers(seams.prev, seams.prior.values), prevDay: seams.prev ? seams.prevDay || null : null, ...(seams.prevIncomplete ? { prevIncomplete: true } : {}) };
     const guard = {};
     for (const s of spawns) { const r = s.id && seams.spawnRows ? seams.spawnRows.get(s.id) : null; const v = r && nonEmpty(r.guard_version); if (v) guard[v] = (guard[v] || 0) + 1; }
     const set = (seams.settings && seams.settings()) || {};
     const values = markerValues({ cc: comp && comp.versions, guardVersions: guard, pluginVersion: seams.pluginVersion, window: set.window });
     const late = Number.isFinite(seams.nowT) && seams.nowT - toMs > (seams.lateAfterMs ?? 36 * HOUR_MS);
-    return { values, changed: changedMarkers(seams.prev, values), prevDay: seams.prev ? seams.prevDay || null : null, late };
+    return { values, changed: changedMarkers(seams.prev, values), prevDay: seams.prev ? seams.prevDay || null : null, late, ...(seams.prevIncomplete ? { prevIncomplete: true } : {}) };
   });
   return { landings, compactions: comp, opus, handoff, accounts, markers };
 }
