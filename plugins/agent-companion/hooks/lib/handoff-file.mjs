@@ -56,6 +56,7 @@ export function transcriptStartMs(file) {
 // The row for handoff-file.jsonl: null when the report names no file or its start is unknown. The path is stored as the report gave it.
 export function handoffFileRow(p, declared, transcript, { now = Date.now(), stat, platform, home } = {}) {
   if (!declared || !p || !p.agent_id) return null;
+  if (/^[\\/]{2}/.test(declared)) return null; // a network path can block a stat; the transcript decides
   const start = transcriptStartMs(transcript);
   if (start == null) return null;
   const r = changedDuringRun(localPath(declared, p.cwd, { platform, home }), start, now, { stat });

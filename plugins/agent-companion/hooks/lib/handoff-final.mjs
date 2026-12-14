@@ -185,7 +185,6 @@ export function createEvidence() {
   const events = []; // one per assistant tool call, in order: { id, names (.md files it writes), work, file (a Write/Edit tool, so a failed result means it did nothing), shell (a failed shell call may still have written) }
   const failed = new Map(); // tool_use id of a call that ended in an error -> its error text
   const notices = new Set(); // names of records the plugin named as the worker's own
-  const touched = new Set(); // lowercase .md file names that a work call of the worker (a program, a script it wrote, a write that is not a plain look) mentions
   let briefNames = new Set();
   // A failed Write/Edit did nothing at all. A failed shell call may still have written: a heredoc into the handoff followed by a failing command ends in an error
   // too, so it keeps its file names (and its work flag) unless the error text names one of them or says the write itself failed.
@@ -218,8 +217,9 @@ export function createEvidence() {
           else if (b.name === 'PowerShell' && b.input) names = psMdNames(b.input.command);
           else if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(b.name)) file = true;
           const work = isWorkCall(b.name, b.input);
-          if (work) for (const n of mdTokens(b.input)) touched.add(n);
-          events.push({ id: b.id || null, names, file, shell: b.name === 'Bash' || b.name === 'PowerShell', work });
+          // .md names a write-capable call of the worker mentions (a shell, a Write or Edit of a script): the file proof needs one that is work and did not fail
+          const mentions = work && (b.name === 'Bash' || b.name === 'PowerShell' || ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(b.name)) ? mdTokens(b.input) : [];
+          events.push({ id: b.id || null, names, file, shell: b.name === 'Bash' || b.name === 'PowerShell', work, mentions });
         } else if (b.type === 'tool_result' && b.is_error === true && b.tool_use_id) failed.set(b.tool_use_id, resultText(b.content));
       }
     },
@@ -230,7 +230,21 @@ export function createEvidence() {
     // own: what a declared handoff may be (the hook): any .md the worker wrote, plus the records the plugin named as its own.
     get own() { const w = this.writtenMd; for (const n of notices) w.add(n); return w; },
     get briefNames() { return briefNames; },
-    get touched() { return touched; },
+    // Lowercase .md names that a work call of the worker mentions, failed calls left out by the same rule as writtenMd (a failed Write or Edit did nothing; a failed shell call
+    // keeps them unless its error is about the write or names the file).
+    get touched() {
+      const out = new Set();
+      for (const e of events) {
+        if (!e.mentions.length) continue;
+        if (e.id && failed.has(e.id)) {
+          if (e.file) continue;
+          const msg = failed.get(e.id).toLowerCase();
+          if (WRITE_FAILED_RE.test(msg)) continue;
+          for (const n of e.mentions) if (!msg.includes(n)) out.add(n);
+        } else for (const n of e.mentions) out.add(n);
+      }
+      return out;
+    },
     // Number of calls so far (a position for reports) and, for a set of file names, the position of the last successful write to any of them (-1 none).
     get length() { return events.length; },
     lastWrite(names) { const set = nameSet(names); const ev = settled(); for (let i = ev.length - 1; i >= 0; i--) if (ev[i].names.some((n) => set.has(n))) return i; return -1; },
@@ -287,7 +301,7 @@ export function plannedHandoff(msg, { own = new Set(), brief = new Set(), exists
 
 // Every .md file name (lowercase) in the text values of a tool input: a path with any slashes, a name built from a variable or after a cd, a name inside a script the
 // worker wrote. Matching on the name alone is enough for this check.
-const MD_TOKEN_RE = /[^\s"'`\\/:<>|;,()=*?[\]{}]+\.md(?![\w-])/gi;
+const MD_TOKEN_RE = /[^\s"'`\\/:<>|;,()=*?[\]{}]{1,255}\.md(?![\w.-])/gi; // bounded: a long unbroken run must not make the scan quadratic
 function mdTokens(input) {
   const out = []; const walk = (v, d) => {
     if (typeof v === 'string') { for (const m of v.matchAll(MD_TOKEN_RE)) out.push(m[0].toLowerCase()); } else if (d < 4 && v && typeof v === 'object') for (const x of Object.values(v)) walk(x, d + 1);

@@ -2,11 +2,11 @@
 // stored at SubagentStop in handoff-file.jsonl), or the transcript shows the write. Temporary folders only.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './isolate.mjs';
-import { declaredHandoffPath } from '../hooks/lib/handoff-final.mjs';
+import { declaredHandoffPath, createEvidence } from '../hooks/lib/handoff-final.mjs';
 import { localPath, changedDuringRun, handoffFileRow, transcriptStartMs } from '../hooks/lib/handoff-file.mjs';
 
 const HOUR = 3600e3;
@@ -146,4 +146,21 @@ test('the same rule for every declared file: a stored proof counts only when a w
     for (const k of ['py', 'node', 'win', 'look', 'read', 'other']) proofRow(`${name}-${k}`, { path: A });
   }
   assert.equal(run().plannedHandoffs, 6, 'python, node and the other spelling, for both kinds of file');
+});
+
+test('a failed write call, an Agent prompt and a long unbroken run prove nothing; a UNC path is not stat-ed', () => {
+  const rep = `STATUS: partial\nHandoff: ${H}`;
+  put('fl', { cmd: PY, report: rep });
+  const f = join(claude, 'projects', 'C--hf', 'sess', 'subagents', 'agent-fl.jsonl');
+  const lines = readFileSync(f, 'utf8').split('\n').map((l) => JSON.parse(l));
+  lines[2].message.content[0].is_error = true; lines[2].message.content[0].content = 'Permission denied';
+  writeFileSync(f, lines.map((l) => JSON.stringify(l)).join('\n'));
+  put('ag', { calls: [{ name: 'Agent', input: { prompt: `write ${H}` } }], report: rep });
+  for (const id of ['fl', 'ag']) proofRow(id);
+  assert.equal(run().plannedHandoffs, 0);
+  const ev = createEvidence();
+  const t0 = Date.now();
+  ev.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'x', name: 'Bash', input: { command: 'node a.mjs ' + 'a'.repeat(200000) } }] } });
+  assert.ok(ev.touched.size === 0 && Date.now() - t0 < 1000);
+  assert.equal(handoffFileRow({ agent_id: 'a' }, '//host/share/x-handoff.md', join(tmp, 'none.jsonl')), null);
 });
