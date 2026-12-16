@@ -289,6 +289,13 @@ export function recentClears(dir, { limit = 20, sinceMs = 24 * 3600_000, now = D
 // ---------------------------------------------------------------- grants log
 
 export const grantsFile = (dir) => join(dir, 'grants.jsonl');
+/** One row per lease end (release or clear): { ts, id, label, project, durMs?, how }. Same rotation and keep as grants.jsonl. */
+export const endsFile = (dir) => join(dir, 'ends.jsonl');
+
+/** Append one end row to ends.jsonl. Never throws: a log failure never blocks the queue. */
+export function appendEnd(dir, rec, opts = {}) {
+  appendRotatingJsonl(endsFile(dir), rec, GRANTS_KEEP, { minAgeMs: GRANTS_MIN_AGE_MS, hardKeep: GRANTS_HARD_KEEP, ...opts });
+}
 
 /**
  * Append one grant row (the shape is documented in docs/resource-queue.md). Same 512 KB rotation as
