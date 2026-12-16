@@ -241,3 +241,17 @@ test('a variable that quotes itself does not grow without limit, and the names a
   const big = `A=${'x'.repeat(20000)}\nB="${'$A'.repeat(200)}"\ncat >> /w/a-handoff.md <<'E'\nnote\nE`;
   assert.deepEqual(bashMdNames(big), ['a-handoff.md']);
 });
+
+test('STATUS: paused reads as partial: a worker that stopped part-way with a handoff is a planned handoff', () => {
+  assert.equal(statusOf('STATUS: paused\nfiles: a.mjs'), 'partial');
+  assert.equal(statusOf('**STATUS: Paused** - waiting'), 'partial');
+  assert.deepEqual(plannedHandoff(`STATUS: paused. Handoff at ${P}`, { own: own('task-handoff.md') }), { path: P, form: 'named' });
+  assert.equal(plannedHandoff(`STATUS: paused. Handoff at ${P}`), null); // no proof of the worker's own file: not planned, as for partial
+});
+
+test('bold status lines: **STATUS: paused** and **DONE: partial, handoff at ...** are read', () => {
+  assert.equal(statusOf('**STATUS: paused**\nfiles: a.mjs'), 'partial');
+  assert.equal(statusOf('**STATUS: partial**'), 'partial');
+  assert.deepEqual(plannedHandoff(`**STATUS: paused**\n**DONE: partial, handoff at ${P}**`), { path: P, form: 'exact' });
+  assert.deepEqual(plannedHandoff(`**DONE: partial, handoff at ${P}**`), { path: P, form: 'exact' });
+});

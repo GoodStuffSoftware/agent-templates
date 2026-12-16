@@ -23,7 +23,7 @@ import * as S from '../hooks/lib/release-watch-state.mjs';
 import { foldHookTimingDaily } from '../hooks/lib/hook-slow-daily.mjs';
 import { isDesignedDeny, isStructuredRefusal, hookFailureKind, normalizeSignature } from '../hooks/lib/designed-denies.mjs';
 import { unitsPerPercent } from '../hooks/lib/plan-allowance.mjs';
-import { STATUS_LINE_RE, createEvidence, plannedHandoff, plannedFinal, nameOf, usableProof } from '../hooks/lib/handoff-final.mjs';
+import { STATUS_LINE_RE, normStatus, createEvidence, plannedHandoff, plannedFinal, nameOf, usableProof } from '../hooks/lib/handoff-final.mjs';
 
 // Session ids that only the install's live check writes (it feeds the guards invented commands and logs the denials). Exact ids, nothing guessed.
 export const SYNTHETIC_SESSIONS = new Set(['live-check']);
@@ -519,9 +519,9 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
           tailEnd = true; if (b.type !== 'text' || isReport(tx)) { tailBg = false; bgOpen.clear(); }
           if (typeof tx === 'string') {
             txt = tx; const m = STATUS_LINE_RE.exec(tx); const tg = m ? null : tagStatus(tx);
-            if (m || tg) { stLine = m ? m[1].toLowerCase() : tg; if (!(tm >= W0)) stBefore = true; }
+            if (m || tg) { stLine = m ? normStatus(m[1]) : tg; if (!(tm >= W0)) stBefore = true; }
             // Every report is kept with its reading; plannedFinal (hooks/lib/handoff-final.mjs) decides at the end whether the handoff is the worker's ending.
-            reps.push({ len: tx.length, st: m ? m[1].toLowerCase() : tg, pl: plannedHandoff(tx, { own: proven.size ? new Set([...ev.writtenMd, ...usableProof(proven, ev)]) : ev.writtenMd, brief: ev.briefNames, needOwn: true }), seq: ev.length });
+            reps.push({ len: tx.length, st: m ? normStatus(m[1]) : tg, pl: plannedHandoff(tx, { own: proven.size ? new Set([...ev.writtenMd, ...usableProof(proven, ev)]) : ev.writtenMd, brief: ev.briefNames, needOwn: true }), seq: ev.length });
           }
         }
         if (b.type === 'tool_result' && b.is_error) {
@@ -547,7 +547,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       if (!stBefore && ((lastT >= W0 && !endedBefore) || (tailBgBefore && W0 - lastBefore < WAIT_GRACE_MS))) { w = 'since'; carry = true; }
     }
     if (!w || inHold(first)) continue;
-    const norm = (v) => (v === 'failed' ? 'fail' : v);
+    const norm = normStatus;
     const status0 = stLine ? norm(stLine) : (DONE_WORDS_RE.test(txt) ? 'partial' : null);
     let fin = false; let atype = ''; let tu = null; try { const mt = JSON.parse(readFileSync(fp.replace(/\.jsonl$/, '.meta.json'), 'utf8')); fin = mt.finished === true; atype = String(mt.agentType || ''); tu = mt.toolUseId || null; } catch { /* none */ }
     const ex = probe ? 'probe' : NON_CONTRACT_TYPES.has(atype) ? atype : API_RELAY_RE.test(txt) ? 'api-relay' : null;
