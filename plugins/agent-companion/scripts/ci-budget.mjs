@@ -71,7 +71,7 @@ import {
   mkdirSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync, openSync, readSync, closeSync,
 } from 'node:fs';
 import {
-  BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, appendRotatingJsonl, recentClears, appendGrant, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable, nativeSamplerOn,
+  BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, appendRotatingJsonl, recentClears, appendGrant, appendEnd, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable, nativeSamplerOn,
 } from './lib/resource-rules.mjs';
 import { snapOnce } from './lib/win-proc.mjs';
 import {
@@ -786,6 +786,12 @@ function noteClear(ctx, e, type, rule, evidence) {
     repo: e.repo || '', worktree: e.worktree || '', session: e.session || '',
     resources: { ...(e.units > 0 ? { [BOX]: e.units } : {}), ...(e.resources ?? {}) }, evidence,
   });
+  if (type === 'lease') { // the end row for this lease: ends.jsonl holds every lease end, whatever way it came
+    try {
+      const at = ctx.now();
+      appendEnd(ctx.dir, { ts: at, id: e.id, label: e.label || '', project: e.project || e.repo || '', durMs: num(e.startedAt) > 0 ? Math.max(0, at - num(e.startedAt)) : 0, how: rule });
+    } catch { /* a log failure never blocks the queue */ }
+  }
 }
 
 const declaredOf = (ctx, l) => l.units + l.heavy * (l.heavyCost ?? ctx.heavyCost);
@@ -2008,9 +2014,11 @@ function createLease(ctx, {
       dropLeaseFiles(ctx.dir, id);
       mirrorLease(ctx, id, null);
       tryUnlink(clearedFile);
+      // One end row per lease, any length, box 0 included (the usage row below is skipped for short and slot-only runs).
+      try { appendEnd(ctx.dir, { ts: ctx.now(), id, label, project: ctx.project || ctx.repo || '', durMs: Math.max(0, ctx.now() - t0), how: 'release' }); } catch { /* best effort */ }
       if (ukey && liveOn(ctx)) { // one history row per measured run (null when the run was too short to trust)
         try {
-          const row = tracker.row({ key: ukey, key2, cls, repo: ctx.repo, label, project: ctx.project || '', declared: rec.units + rec.heavy * ctx.heavyCost, durMs: Math.max(0, ctx.now() - t0), ...(rateState.refused && !rateState.rate ? { rateErr: rateErrText() } : {}) }, ctx.now());
+          const row = tracker.row({ key: ukey, id, key2, cls, repo: ctx.repo, label, project: ctx.project || '', declared: rec.units + rec.heavy * ctx.heavyCost, durMs: Math.max(0, ctx.now() - t0), ...(rateState.refused && !rateState.rate ? { rateErr: rateErrText() } : {}) }, ctx.now());
           if (row) appendUsage(ctx.dir, row);
         } catch { /* best effort */ }
       }
