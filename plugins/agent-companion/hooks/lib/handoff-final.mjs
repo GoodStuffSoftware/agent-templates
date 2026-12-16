@@ -17,18 +17,20 @@
 //      handoff the worker was STARTED from (its name is in the brief) unless the worker also wrote it.
 // Pure: no disk access unless the caller passes `exists` (the hook does, release-watch does not, so a cleaned temp folder never flips a verdict).
 
-export const STATUS_LINE_RE = /^[\s>*_`#-]*STATUS:\s*(done|partial|blocked|fail(?:ed)?)/im;
+export const STATUS_LINE_RE = /^[\s>*_`#-]*STATUS:\s*(done|partial|paused|blocked|fail(?:ed)?)/im;
 export const HANDOFF_PATH_MAX = 300;
 
 export const nameOf = (p) => String(p || '').split(/[\\/]+/).pop().toLowerCase();
 export const isHandoffPath = (p) => typeof p === 'string' && nameOf(p).includes('handoff') && nameOf(p).endsWith('.md');
 
+// The one name for a status word: failed is fail, and paused (a worker that stopped part-way and will be resumed) is partial (0.36.21).
+// Partial and not blocked, because a blocked worker cannot go on without an answer, while a paused one has work left and can be carried on from its handoff.
+export const normStatus = (v) => { const s = String(v || '').toLowerCase(); return s === 'failed' ? 'fail' : s === 'paused' ? 'partial' : s; };
+
 // The status a message gives: done, partial, blocked or fail, else null.
 export function statusOf(msg) {
   const m = STATUS_LINE_RE.exec(String(msg || ''));
-  if (!m) return null;
-  const v = m[1].toLowerCase();
-  return v === 'failed' ? 'fail' : v;
+  return m ? normStatus(m[1]) : null;
 }
 
 // File names (lowercase) a shell command writes that are .md files: a redirect (>, >>) or tee to a path (cat > x <<EOF, echo >>, tee -a); a directory is not a name.
