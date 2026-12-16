@@ -106,7 +106,8 @@ export const PROBE_RE = /^[\s\S]{0,400}?hook verification spawn, not real work/i
 // It is read from a STATUS line only (STATUS_LINE_RE below): prose such as "exit status: failed" is not a status.
 // A worker that relays a declined or failed API review answers in the relay's designed format ("API review failed (...)", "API review unavailable (...)"), which has no STATUS line.
 // Like a probe it is not a worker on the reporting contract: it leaves the status count (numerator and denominator).
-export const API_RELAY_RE = /^\s*API review (failed|unavailable)/i;
+// 0.36.21: an "API review note: ..." report is the same relay.
+export const API_RELAY_RE = /^\s*API review (failed|unavailable|note:)/i;
 // A worker that has a background job open (Bash run_in_background or a command moved to the background, Monitor; no completion notice yet) is waiting for that job's notice, not finished,
 // while its last record is younger than this, whatever else it did or wrote meanwhile (0.36.20). Past it the worker is counted as ended: nobody woke it.
 export const WAIT_GRACE_MS = 60 * 60e3;
@@ -449,6 +450,14 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     if (!r || !r.agent_id || r.changed !== true || typeof r.path !== 'string' || !(ts(r) <= nowMs)) continue;
     const k = String(r.agent_id); if (!fileProof.has(k)) fileProof.set(k, new Set()); fileProof.get(k).add(nameOf(r.path));
   }
+  // 0.36.21: a worker that never got the reporting contract AND whose session is held out of brevity was never asked for a STATUS line: it leaves the no-final-status
+  // count. Both facts come from records, never from the worker's text: the contract from the worker's own rows in brevity.jsonl (contract_on, by agent_id; no row = not known, stays
+  // counted), the holdout from the session's row in holdout.jsonl (v2, feature brevity, arm holdout; the session is the folder above the worker's subagents folder).
+  // Either fact alone keeps the worker in the count, so a contract that stopped being injected still raises the flag. A brevity switch-off by setting leaves no per-session record, so it never leaves a worker out.
+  const contractOf = new Map();
+  for (const r of rd('brevity')) { if (!r || !r.agent_id || typeof r.contract_on !== 'boolean' || !(ts(r) <= nowMs)) continue; const k = String(r.agent_id); contractOf.set(k, contractOf.get(k) === true || r.contract_on); }
+  const brevityHeld = new Set();
+  for (const r of rd('holdout')) if (r && r.v === 2 && r.feature === 'brevity' && r.arm === 'holdout' && r.session_id) brevityHeld.add(String(r.session_id));
   // 0.36.20: the last change of the handoff limits (see limitChange); the context and units baselines start after it.
   const limChange = limitChange(rd('handoff-limit'), nowMs);
   const unreadableWorkers = [];
@@ -457,7 +466,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     // 0.36.21: read line by line, whatever the size. A file that cannot be read is counted and named (unreadableWorkers), never skipped without a word.
     const lineIt = readLines(fp); let readErr = null; const addedSeen = []; const callsBefore = calls.length; const startFailsBefore = startFails.length; let li = -1;
     const nextLine = () => { try { return lineIt.next(); } catch (e) { readErr = e; return { done: true }; } };
-    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let planned = false; const reps = []; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
+    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let doneEarlier = false; let planned = false; const reps = []; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
     // The state at the start of this check's window (W0): was a status already given, was the last action a background job, when was the last record. A worker not final then is counted by the check it ends in.
     let stBefore = false; let snapped = false; let tailBgBefore = false; let lastBefore = 0; let tailEnd = false; let endedBefore = false;
     const bgOpen = new Set(); const bgDone = new Set(); const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = []; const hdSeen = new Set();
@@ -518,7 +527,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
           // line written while the job runs ("waiting for the suite", an empty text) is not a report: the worker is still waiting (0.36.20).
           tailEnd = true; if (b.type !== 'text' || isReport(tx)) { tailBg = false; bgOpen.clear(); }
           if (typeof tx === 'string') {
-            txt = tx; const m = STATUS_LINE_RE.exec(tx); const tg = m ? null : tagStatus(tx);
+            txt = tx; if (DONE_WORDS_RE.test(tx)) doneEarlier = true; const m = STATUS_LINE_RE.exec(tx); const tg = m ? null : tagStatus(tx);
             if (m || tg) { stLine = m ? normStatus(m[1]) : tg; if (!(tm >= W0)) stBefore = true; }
             // Every report is kept with its reading; plannedFinal (hooks/lib/handoff-final.mjs) decides at the end whether the handoff is the worker's ending.
             reps.push({ len: tx.length, st: m ? normStatus(m[1]) : tg, pl: plannedHandoff(tx, { own: proven.size ? new Set([...ev.writtenMd, ...usableProof(proven, ev)]) : ev.writtenMd, brief: ev.briefNames, needOwn: true }), seq: ev.length });
@@ -548,7 +557,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     }
     if (!w || inHold(first)) continue;
     const norm = normStatus;
-    const status0 = stLine ? norm(stLine) : (DONE_WORDS_RE.test(txt) ? 'partial' : null);
+    const status0 = stLine ? norm(stLine) : (doneEarlier || DONE_WORDS_RE.test(txt) ? 'partial' : null); // 0.36.21: a handoff line in an earlier report stays, a later wake-up does not lose it
     let fin = false; let atype = ''; let tu = null; try { const mt = JSON.parse(readFileSync(fp.replace(/\.jsonl$/, '.meta.json'), 'utf8')); fin = mt.finished === true; atype = String(mt.agentType || ''); tu = mt.toolUseId || null; } catch { /* none */ }
     const ex = probe ? 'probe' : NON_CONTRACT_TYPES.has(atype) ? atype : API_RELAY_RE.test(txt) ? 'api-relay' : null;
     // Waiting for its own background job when the check runs: not an ended worker (see WAIT_GRACE_MS); a worker with a status is unaffected.
@@ -557,7 +566,9 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     const stopRow = !!(sr && sr.stop && !sr.hard);
     // 0.36.20: planned = the handoff is the worker's ending, the worker wrote the file itself, and it declared the file or met a handoff limit (plannedFinal).
     planned = plannedFinal({ status: status0, reports: reps, hitLimit: !!(sr && sr.limit), ev, proven });
-    WRall.push({ w, carry, acts, first, last: lastT || first, tu, planned, sigs, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, stopped: !!stopRow, status: status0 || (fin && !waiting ? 'none' : 'running') });
+    const agentId = (/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]; const sessionId = fp.replace(/\\/g, '/').split('/').slice(-3)[0];
+    const heldNoContract = contractOf.get(String(agentId)) === false && brevityHeld.has(String(sessionId));
+    WRall.push({ w, carry, acts, first, heldNoContract, last: lastT || first, tu, planned, sigs, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, stopped: !!stopRow, status: status0 || (fin && !waiting ? 'none' : 'running') });
   }
   // Hook outages in the check window (0.31.84): workers that ran while the hooks were down are left out of the worker metrics below; usage keeps them.
   let WR = WRall; let outages = null;
@@ -720,7 +731,9 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       // A worker carried in from an earlier window of the release counts here for its final status only; size, cost and the other worker numbers stay with the window it started in.
       const a = W[w].filter((x) => !x.carry); const fin = W[w].filter((x) => x.status !== 'running' && !x.ex);
       // Workers that ended on the usage limit are out of the no-final-status numerator and denominator, and counted apart.
-      const finNs = fin.filter((x) => !x.endUsage); const usageEnded = fin.length - finNs.length;
+      const finU = fin.filter((x) => !x.endUsage); const usageEnded = fin.length - finU.length;
+      // 0.36.21: workers with no reporting contract in a session held out of brevity are left out the same way, and counted apart.
+      const finNs = finU.filter((x) => !x.heldNoContract); const heldOutNoContract = finU.length - finNs.length;
       // Workers left out of the status and Bash metrics (types off the reporting contract, hook-verification probes), named, never dropped silently.
       const excluded = { probes: 0, byType: {} };
       for (const x of a) if (x.ex === 'probe') excluded.probes++; else if (x.ex) excluded.byType[x.ex] = (excluded.byType[x.ex] || 0) + 1;
@@ -730,7 +743,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         ...(outages || noSpawnRow ? { usageUnitsMean: +(sum(WU[w], (x) => x.u) / Math.max(1, WU[w].length)).toFixed(2), usageN: WU[w].length } : {}),
         peakCtxP90: quant(a.map((x) => x.peak), 0.9),
         over110kPct: per(a.filter((x) => x.peak > 110000).length, a.length), over150kPct: per(a.filter((x) => x.peak > 150000).length, a.length), over150kStopped: a.filter((x) => x.peak > 150000 && x.stopped).length,
-        noStatusFinished: finNs.length, usageLimitEnded: usageEnded,
+        noStatusFinished: finNs.length, usageLimitEnded: usageEnded, brevityHeldOut: heldOutNoContract,
         noStatusPct: per(finNs.filter((x) => x.status === 'none').length, finNs.length),
         // 0.31.76: a planned hand-off ending ("DONE: partial, handoff at <path>", the auto hand-off included) is the designed outcome of a long worker, not a partial.
         plannedHandoffs: fin.filter((x) => x.status === 'partial' && x.planned).length,
@@ -1021,7 +1034,7 @@ export function evaluate(m, opts = {}) {
   }
   const nsFin = ws.noStatusFinished ?? ws.finished;
   add('no-final-status', { value: ws.noStatusPct, limit: TH.noStatusPct, base: wb.noStatusPct, n: nsFin, minN: TH.noStatusMinFinished, events: cnt(ws.noStatusPct, nsFin), minEv: TH.noStatusMinEv,
-    over: ws.noStatusPct > TH.noStatusPct || (wb.noStatusPct != null && ws.noStatusPct - wb.noStatusPct > TH.noStatusPp), unit: '%', detail: `vs ${wb.noStatusPct}% before${ws.usageLimitEnded ? `, ${ws.usageLimitEnded} usage-limit endings left out` : ''}` });
+    over: ws.noStatusPct > TH.noStatusPct || (wb.noStatusPct != null && ws.noStatusPct - wb.noStatusPct > TH.noStatusPp), unit: '%', detail: `vs ${wb.noStatusPct}% before${ws.usageLimitEnded ? `, ${ws.usageLimitEnded} usage-limit endings left out` : ''}${ws.brevityHeldOut ? `, ${ws.brevityHeldOut} workers of sessions held out of brevity (no reporting contract) left out` : ''}` });
   const partialN = ws.finished - (ws.plannedHandoffs || 0);
   add('partial-share', { value: ws.partialPct, limit: TH.partialPct, base: wb.partialPct, n: partialN, minN: TH.partialMinFinished, events: cnt(ws.partialPct, partialN), minEv: TH.partialMinEv, over: ws.partialPct > TH.partialPct, unit: '%' });
   add('blocked-share', { value: ws.blockedPct, limit: TH.blockedPct, base: wb.blockedPct, n: ws.finished, minN: TH.partialMinFinished, events: cnt(ws.blockedPct, ws.finished), minEv: TH.blockedMinEv, over: ws.blockedPct > TH.blockedPct, unit: '%' });
