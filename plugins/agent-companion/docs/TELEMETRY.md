@@ -618,21 +618,9 @@ Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time
 | `duration_ms` | number | wall time of the search |
 | `session_id` | string \| absent | `CLAUDE_CODE_SESSION_ID` from the Bash tool environment, when set |
 
-### `code-graph.jsonl`: the opt-in code graph (0.32.0)
+### `code-graph.jsonl`: retired (0.36.21)
 
-Written only while option `code_graph` is on for a repo; nothing is written while it is off. Rows come from `scripts/code-graph.mjs` (status, build, update, query and the background worker) and from the SessionStart and PreToolUse hooks (session-start notes and nudges). A write failure is silent and never changes behaviour. Read with `node scripts/code-graph.mjs stats [--since 7d]`. Every row has `v` (schema version), `ts` (ISO 8601), `action` and `repo` (the graph key: the main checkout's folder name plus a short hash of the worktree or clone root); `session` and `session_id` carry the Claude Code session id when known. Rows of a calibration or fixture session follow the usual rules for telemetry (see Fixtures). Rows are told apart by `action`.
-
-| `action` | other fields | meaning |
-|---|---|---|
-| `status`, `build`, `update`, `query` | `durationMs`, `outcome` (`ok`, `failed`, `locked`, `no-bin`, `no-graph`, `exit-N`) | one run of the script by hand, by the worker, or a query; `durationMs` is the wall time |
-| `build`, `update` with `outcome: "started"` | `durationMs: 0`, `background: true` | a hook or the CLI started a detached, hidden run; the run's own row follows when it ends |
-| `build`, `update` with `outcome: "too-large"` (0.32.2) | `bytes` | the run did nothing because the graph is over graphify's size cap and the excludes did not change |
-| `workspace` with `outcome: "started"` (0.32.2) | `repo: "workspace"`, `repos` (matched repo count), `durationMs: 0`, `background: true` | a session started in a plain folder holding matching repos and the hook started one detached worker that builds or updates them one at a time (each repo's own run row follows) |
-| `status` with `repo: "workspace"` (0.32.2) | `repos`, `durationMs`, `outcome` | `status` run in a plain folder, listing every matched repo |
-| `nudge` | `outcome: "shown"` (or `"too-large"` once per agent per session, 0.32.2), `session`, `agent` (`""` for the lead, else the subagent id), `tool`, `term`, `n` | a PreToolUse context line was added; `tool` is the tool that triggered it, `term` the search term the line suggested, `n` the count so far for that agent in the session; in a workspace `repo` lists the matched repos' keys |
-| `session-start` | `outcome` (`ready`, `building`, `refreshing`, `backoff`, `no-bin`, `kick-failed`, `too-large`), `session`, `stale` (boolean), `reason` (`""`, `no-graph`, `excludes`, `head-moved`, `age`), `kicked` (`build`, `update`, `workspace` or null), `repos` and `repo: "workspace"` for a workspace folder, `bytes` with `too-large` | the lead's SessionStart note and what the hook did about a missing or stale graph. After a failed run or a failed start (`backoff`, `kick-failed`) the hook starts nothing: a stale graph still gets its "ready" line, a missing one prints nothing. `kicked` is present only when a start was tried (null when it did not start) |
-
-`stats` also reads the session transcripts (the lead's `<session>.jsonl` and `<session>/subagents/agent-<id>.jsonl`) for the **follow-up rate**: the share of nudges followed by a code-graph query from the same agent within its next 5 tool calls. The 5 is a starting guess. The per-agent nudge counters and the refresh markers are state files under `state/`, not telemetry.
+The opt-in code graph was removed in 0.36.21 and nothing writes this file any more. An existing `telemetry/code-graph.jsonl` stays where it is for ledger history.
 
 ### `code-index.jsonl`: the code index, lesson recall and the code store (0.36.0)
 

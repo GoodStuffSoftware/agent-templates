@@ -2,7 +2,7 @@
 
 A local index of the definitions and text of your repos, across projects, and of your past session transcripts. An agent asks it one question and gets one short, capped answer, instead of a run of greps and reads. Everything here is **off by default** and costs nothing while off. Row formats are in [TELEMETRY.md](TELEMETRY.md); the saving is listed in [TOKEN-SAVINGS.md](TOKEN-SAVINGS.md).
 
-It replaces the opt-in code graph of 0.32.0 (the graphify tool, options `code_graph*`). The code graph stays through 0.36.0 so its trial can finish, and its removal is planned for a later release. While the code index is on, a repo listed in `code_index_projects` gets no code-graph output: the code index wins there; every other repo behaves as in 0.35.1. The index needs no Python and no separate install.
+It replaced the opt-in code graph of 0.32.0 (the graphify tool), which was removed in 0.36.21. The index needs no Python and no separate install.
 
 ## Requirements
 
@@ -31,8 +31,6 @@ All options default off or empty. Set them with `node scripts/settings.mjs set <
 | `code_index_budget_tokens` | 1500 | Size cap of one answer, counted at 2.4 characters per token and cut at a line. |
 | `code_index_read_narrow` | off | Narrow a whole-file Read to the symbol just searched for. |
 | `lesson_recall` | off | Adds anchored memory lessons before an edit. Needs `code_store`. |
-
-`node scripts/code-index.mjs migrate` prints the settings that correspond to your old `code_graph*` values. It writes nothing.
 
 A first setup, for example: `code_store` on, `code_store_roots` set to your development folder, `code_index` on, `code_index_projects` set to the repos you want, then start a session. The session start kicks the first build.
 
@@ -72,7 +70,6 @@ Run as `node scripts/code-index.mjs <command>`.
 | `anchor <memory.md> --repo <key> --path <p> [--symbol <s>]`, `anchors check`, `anchors suggest <memory.md>...` | Tie a memory lesson to a file or symbol; recheck anchors; suggest anchors from the paths a memory mentions. |
 | `stats [--since 7d]` | Telemetry counts, query latency, fallback reasons, store size. |
 | `stats --json` | Probe of the transcript store: counts and dates, no file reads. See [Searching transcripts](#searching-transcripts). |
-| `migrate` | Print settings derived from `code_graph*`. |
 
 Every `search` answer starts with one line, `index: <repo>@<branch> fresh|partial|stale(<why>)`, and ends with `has_more: no` or `has_more: yes cursor=<c>`. When more than one definition matches a name equally, it prints `ambiguous: N definitions of <name>` and up to five candidates; it never picks one. When there are more than five, the line adds `(5 shown)` and the answer ends with `has_more: yes cursor=<c>`: pass that cursor with `--cursor` to get the rest (page size follows `--limit`). `search --kind transcript` while `transcript_store` is off answers one line saying so and searches nothing; the session-start line names `--kind transcript` only while the store is on. An empty answer says so and names the grep fallback. Identical files across worktrees are one entry, shown as `also in N worktrees`.
 

@@ -10,7 +10,7 @@
 //   grammars [--fetch] [--json]      refill [--direct] [--minutes N]      (the parser and the symbols of files indexed without them)
 //   ingest --session ID | --backfill      purge --transcripts
 //   anchor <memory.md> --repo KEY --path P [--symbol S]      anchors check | anchors suggest <memory.md>...
-//   stats [--since 7d] | migrate
+//   stats [--since 7d]
 //
 // Query path: HEAD check, dirty list, quick sweep (at most once per 60 s); up to 200 changed files are re-parsed inline,
 // more gives `index: partial` and a background catch-up. Heavy work goes through index-worker (resource queue box:4).
@@ -713,7 +713,7 @@ async function cmdPurge({ flags }) {
   return 0;
 }
 
-// ---------- status, plan, stats, migrate ----------
+// ---------- status, plan, stats ----------
 function ago(ms) { if (!ms) return 'never'; const s = Math.round((Date.now() - ms) / 1000); return s < 90 ? `${s}s ago` : s < 5400 ? `${Math.round(s / 60)}m ago` : s < 129600 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago`; }
 
 function cmdStatus({ flags }) {
@@ -809,23 +809,6 @@ function cmdStats({ flags }) {
   return 0;
 }
 
-function cmdMigrate() {
-  const projects = String(opt('code_graph_projects', '')).trim();
-  const excludes = String(opt('code_graph_excludes', '')).trim();
-  const graph = String(opt('code_graph', 'off'));
-  out('# Operator config derived from the code_graph* options (printed only; nothing is written)');
-  out('code_store=on');
-  out('code_store_roots=<your dev root>');
-  out('transcript_store=on');
-  out('code_index=on');
-  out(`code_index_projects=${projects}`);
-  if (excludes) out(`code_store_excludes=${excludes}`);
-  out('lesson_recall=on');
-  out('holdout_features += code_index, lesson_recall');
-  if (graph === 'off' && !projects) out('# code_graph was off and listed no projects: pick the projects for code_index_projects yourself');
-  return 0;
-}
-
 // ---------- anchors ----------
 function anchorLine(a) {
   const f = [['repo', a.repo], ['path', a.path], ['symbol', a.symbol], ['kind', a.kind], ['sig_hash', a.sig_hash], ['body_hash', a.body_hash], ['rev', a.rev]].filter(([, v]) => v);
@@ -915,9 +898,8 @@ export async function main(argv) {
       case 'anchor': return cmdAnchor(a);
       case 'anchors': return cmdAnchors(a);
       case 'stats': return cmdStats(a);
-      case 'migrate': return cmdMigrate();
       default:
-        out('usage: code-index.mjs search|outline|grep|status|plan|build|catchup|view|sweep|gc|grammars|refill|ingest|purge|anchor|anchors|stats|migrate');
+        out('usage: code-index.mjs search|outline|grep|status|plan|build|catchup|view|sweep|gc|grammars|refill|ingest|purge|anchor|anchors|stats');
         return cmd ? 1 : 0;
     }
   } catch (e) {
