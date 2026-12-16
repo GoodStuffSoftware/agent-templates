@@ -128,10 +128,9 @@ T('an edit plus a dirty mark, then catchup, shows the new symbol', () => {
   assert.match(s.stdout, /brandNewHelperFn/);
 });
 
-T('stats, plan, migrate and sweep run', () => {
+T('stats, plan and sweep run', () => {
   assert.match(cli(['stats']).stdout, /query: \d+/);
   assert.match(cli(['plan', '--root', repo]).stdout, /plan: 1 view\(s\), 4 tracked file\(s\)/);
-  assert.match(cli(['migrate']).stdout, /code_index=on/);
   assert.match(cli(['sweep']).stdout, /sweep: 1 view\(s\)/);
 });
 

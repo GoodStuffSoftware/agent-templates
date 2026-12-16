@@ -2641,7 +2641,7 @@ export function declaredOptions() {
   return [...declaredMap().values()].map((s) => ({ ...s }));
 }
 
-// Options that earlier versions declared and this one no longer does (their features were removed in 0.36.18). A
+// Options that earlier versions declared and this one no longer does (their features were removed in 0.36.18; the code graph in 0.36.21). A
 // settings home file or a pluginConfigs entry that still holds one is accepted without a problem and without effect;
 // the settings tool says the option was removed when someone sets it, and can unset it.
 export const RETIRED_OPTIONS = Object.freeze([
@@ -2653,6 +2653,11 @@ export const RETIRED_OPTIONS = Object.freeze([
   'main_compact_floor_tokens',
   'publish_check',
   'chip_check',
+  'code_graph',
+  'code_graph_projects',
+  'code_graph_excludes',
+  'code_graph_bin',
+  'code_graph_nudge_cap',
 ]);
 export function isRetiredOption(key) { return RETIRED_OPTIONS.includes(key); }
 
