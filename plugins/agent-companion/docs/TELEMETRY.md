@@ -624,7 +624,7 @@ The opt-in code graph was removed in 0.36.21 and nothing writes this file any mo
 
 ### `code-index.jsonl`: the code index, lesson recall and the code store (0.36.0)
 
-The hooks write rows only while their option is on (`code_store`, `code_index`, `lesson_recall`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). `code-graph.jsonl` (0.32.0, above) is still written in 0.36.0 for repos in the code-graph trial; its removal is deferred to a later release.
+The hooks write rows only while their option is on (`code_store`, `code_index`, `lesson_recall`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). The code graph's own file is retired: see [`code-graph.jsonl`: retired](#code-graphjsonl-retired-03621).
 
 Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows: `""` for the lead, else the subagent id; the CLI rows listed under [who asked and where the answer came from](#who-asked-and-where-the-answer-came-from) carry `agent` too: the worker's id, or `null`; other CLI rows carry none), `feature` (`code_index`, or `lesson_recall` on `recall` rows) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
 

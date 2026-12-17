@@ -44,7 +44,6 @@ In the user file (`environment.*` unless noted):
 
 | Key | Meaning |
 |---|---|
-| `plan.weeklyLimitUnits` | your weekly limit in units, the denominator for the week figure; a limit typed in `claude_accounts` or the `weekly_limit_units` option wins (see the README) |
 | `day.boundaryUtcHour`, `week.resetUtc` | where a day starts (default 08 UTC) and when the plan week resets (default `Fri 16:00`) |
 | `projects` | labels and paths of repos whose project file to load; `autoload` labels them from the folder name |
 | `classes.storm.minSpawnsPerHour` | spawns per active hour at which a session counts as a storm (default 20) |
