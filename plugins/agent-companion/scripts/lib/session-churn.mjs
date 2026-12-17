@@ -200,6 +200,7 @@ export function readSpawnRows({ unread = null } = {}) {
 export async function scanChurn({
   root = transcriptsRoot(), now = Date.now(), days = WINDOW_DAYS,
   maxFiles = MAX_FILES, maxBytes = MAX_BYTES, maxMs = MAX_MS, spawnRows = null,
+  readTranscript = churnOfTranscript, // injectable so a test can fail a read halfway
 } = {}) {
   const sinceMs = now - days * 86400000;
   const started = Date.now();
@@ -224,8 +225,10 @@ export async function scanChurn({
     const fallbackDay = new Date(f.mtimeMs).toISOString().slice(0, 10);
     // eslint-disable-next-line no-await-in-loop
     const rs = {};
-    const rows = await churnOfTranscript(f.path, f.sessionId, fallbackDay, rs);
-    if (rs.failed) unread.push({ file: f.path, why: rs.failed });
+    const rows = await readTranscript(f.path, f.sessionId, fallbackDay, rs);
+    // A transcript that failed (at the start or halfway) is one unread file, never a scanned one:
+    // its partial rows are dropped, so they cannot replace the rows stored from an earlier full read.
+    if (rs.failed) { unread.push({ file: f.path, why: rs.failed }); continue; }
     scanned += 1;
     readBytes += f.size;
     for (const [day, r] of rows) {

@@ -387,3 +387,27 @@ test('detect.mjs: a later log (denials.jsonl) that cannot be read is named; both
     assert.match(both[0].detail, /denials\.jsonl/);
   } finally { fx.cleanup(); }
 });
+
+test('scanChurn: a transcript that fails halfway is not scanned, its partial rows are dropped and do not replace stored ones', async () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    transcript(root, 'sess-ok', [prompt('go'), asst('r1', 'high')]);
+    transcript(root, 'sess-bad', [prompt('go'), asst('r1', 'high')]);
+    const real = churnOfTranscript;
+    const readTranscript = async (path, sid, day, rs) => {
+      const rows = await real(path, sid, day, rs);
+      if (sid === 'sess-bad') rs.failed = 'EIO'; // the read stopped after some rows were counted
+      return rows;
+    };
+    const { rows, stats } = await scanChurn({ root, spawnRows: [], readTranscript });
+    assert.equal(stats.files, 2);
+    assert.equal(stats.scanned, 1, 'the failed file is not counted scanned');
+    assert.equal(stats.unscanned, 1);
+    assert.deepEqual(stats.unread.map((u) => u.why), ['EIO']);
+    assert.deepEqual(rows.map((r) => r.session_id), ['sess-ok'], 'no partial row for the failed file');
+    const stored = [{ session_id: 'sess-bad', day: TODAY, requests: 9, prompts: 9, effort_switches: 0, tool_error_runs: 0, corrections: 0, review_rounds: 0, writer_spawns: 0 }];
+    const merged = mergeChurnRows(stored, rows);
+    assert.equal(merged.find((r) => r.session_id === 'sess-bad').requests, 9, 'the stored row survives');
+  } finally { fx.cleanup(); }
+});
