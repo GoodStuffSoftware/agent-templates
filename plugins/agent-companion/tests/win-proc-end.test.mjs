@@ -40,12 +40,20 @@ test('the helper source has the end verb: one handle per process, start time and
 });
 
 test('endProcessesOnce: bad input and other platforms never spawn anything', async () => {
-  const spawnNever = () => { throw new Error('must not spawn'); };
-  assert.equal(await endProcessesOnce([{ pid: 10, start: 1 }], { platform: 'linux', spawn: spawnNever }), null);
-  assert.equal(await endProcessesOnce([], { platform: 'win32', spawn: spawnNever }), null);
-  assert.equal(await endProcessesOnce([{ pid: -1, start: 1 }], { platform: 'win32', spawn: spawnNever }), null);
-  assert.equal(await endProcessesOnce([{ pid: 10, start: 'x' }], { platform: 'win32', spawn: spawnNever }), null);
-  assert.equal(await endProcessesOnce([{ pid: 10, start: 1, job: 'bad name' }], { platform: 'win32', spawn: spawnNever }), null);
+  let spawned = 0;
+  const spawnSpy = () => { spawned += 1; throw new Error('must not spawn'); };
+  const run = (entries, platform) => endProcessesOnce(entries, { platform, spawn: spawnSpy, exists: () => true, env: { AGENT_COMPANION_STATE_DIR: 'X' } });
+  resetHelperState();
+  assert.equal(await run([{ pid: 10, start: 1 }], 'linux'), null);
+  assert.equal(await run([], 'win32'), null);
+  assert.equal(await run([{ pid: -1, start: 1 }], 'win32'), null);
+  assert.equal(await run([{ pid: 10, start: 'x' }], 'win32'), null);
+  assert.equal(await run([{ pid: 10, start: 1, job: 'bad name' }], 'win32'), null);
+  assert.equal(spawned, 0, 'every refusal happens before a process is started');
+  // positive control: a valid entry does reach the spawn, so the zero above is not a broken counter
+  assert.equal(await run([{ pid: 10, start: 1 }], 'win32'), null);
+  assert.equal(spawned, 1, 'a valid entry reaches the spawn');
+  resetHelperState();
 });
 
 test('endProcessesOnce: arguments in the given order, window hidden, rows mapped back to the entries', async () => {

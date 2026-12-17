@@ -380,8 +380,13 @@ test('psKillAsync maps the PowerShell exit codes like the synchronous route and 
   assert.deepEqual(await psKillAsync({ pid: 500, creationTime: 1 }, { spawn: mk(128) }), { ok: true, gone: true });
   assert.deepEqual(await psKillAsync({ pid: 500, creationTime: 1 }, { spawn: mk(129) }), { ok: true, gone: true, skipped: 'pid-reused' });
   assert.deepEqual(await psKillAsync({ pid: 500, creationTime: 1 }, { spawn: mk(1, 'denied') }), { ok: false, error: 'denied' });
-  assert.equal((await psKillAsync({ pid: 2, creationTime: 1 }, { spawn: never })).ok, false);
-  assert.equal((await psKillAsync({ pid: 500 }, { spawn: never })).ok, false);
+  let spawned = 0;
+  const spy = () => { spawned += 1; throw new Error('must not spawn'); };
+  assert.equal((await psKillAsync({ pid: 2, creationTime: 1 }, { spawn: spy })).ok, false);
+  assert.equal((await psKillAsync({ pid: 500 }, { spawn: spy })).ok, false);
+  assert.equal(spawned, 0, 'a protected pid and a target without a start time are refused before PowerShell is started');
+  assert.equal((await psKillAsync({ pid: 500, creationTime: 1 }, { spawn: spy })).ok, false);
+  assert.equal(spawned, 1, 'positive control: a valid target does reach the spawn');
 });
 
 test('a shared runtime group: ending more than one of its processes is refused with shared-group; one process still goes', async () => {

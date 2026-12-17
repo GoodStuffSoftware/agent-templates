@@ -181,17 +181,17 @@ test('cancel: a spared member stays and is named in .ctl; settled does not wait 
   const h = harness({ rows, members: [300, 400] });
   try {
     h.rc.start(); h.ask();
-    let settled = false;
-    h.rc.settled().then(() => { settled = true; });
     await h.fire();
     await h.fire().catch(() => {});
     const c = ctl(h.dir, 'a1');
     assert.deepEqual(c.spared, [{ pid: 400, name: 'postgres.exe', why: 'database', start: T0 + 20 }]);
     assert.ok(h.world.rows.some((r) => r.pid === 400));
     assert.deepEqual(h.world.calls.flat(), [300]);
+    // registered only after the cancel was accepted: a settled() that never resolves while the spared member runs fails here
+    let settled = false;
     h.rc.settled().then(() => { settled = true; });
     await flush();
-    assert.equal(settled, true);
+    assert.equal(settled, true, 'settled does not wait for a spared member');
   } finally { h.done(); }
 });
 
