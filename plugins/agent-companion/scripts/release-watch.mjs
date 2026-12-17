@@ -13,14 +13,17 @@
 // newest installed agent-companion copy. After sleep, every due check is covered by ONE run and marked done.
 // Hold: option release_watch_hold_minutes (default 30; 0 = notify only).
 
+import { readLines } from './lib/read-lines.mjs';
 import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { readLinesCounted, unreadNote } from './lib/read-lines.mjs';
 import { pathToFileURL } from 'node:url';
-import { claudeDir, stateRootPath, opt, hookTimingFiles } from '../hooks/lib/context.mjs';
+import { claudeDir, stateRootPath, opt, hookTimingFiles, pluginVersion } from '../hooks/lib/context.mjs';
 import * as S from '../hooks/lib/release-watch-state.mjs';
+import { foldHookTimingDaily } from '../hooks/lib/hook-slow-daily.mjs';
 import { isDesignedDeny, isStructuredRefusal, hookFailureKind, normalizeSignature } from '../hooks/lib/designed-denies.mjs';
 import { unitsPerPercent } from '../hooks/lib/plan-allowance.mjs';
-import { STATUS_LINE_RE, createEvidence, plannedHandoff, plannedFinal } from '../hooks/lib/handoff-final.mjs';
+import { STATUS_LINE_RE, normStatus, createEvidence, plannedHandoff, plannedFinal, nameOf, usableProof } from '../hooks/lib/handoff-final.mjs';
 
 // Session ids that only the install's live check writes (it feeds the guards invented commands and logs the denials). Exact ids, nothing guessed.
 export const SYNTHETIC_SESSIONS = new Set(['live-check']);
@@ -56,15 +59,28 @@ export function dueIndexes(sch, at) {
 // dir, so a check counted zero spawns and reported zero usage while the transcripts (read from the claude dir) still showed workers.
 export const dataRoot = () => join(claudeDir(), 'agent-companion');
 const per = (a, b) => (b ? +(100 * a / b).toFixed(1) : null);
-const jsonl = (file) => {
-  try { return readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; }
+// A log that cannot be read (not one that does not exist) is added to `unread`, and what was read stands.
+const jsonl = (file, unread = null) => {
+  const out = [];
+  for (const l of readLinesCounted(file, { unread })) { if (!l) continue; try { out.push(JSON.parse(l)); } catch { /* corrupt row */ } }
+  return out;
 };
 // Logs that show a lead working on its own thread (0.36.20): [file, text a row of the wanted kind contains]. Both reach back months; read by line so the large one is not parsed whole.
 const ACTIVITY_LOGS = [['git-brief', '"event":"inject-session"'], ['bash-exit', '"caller_is_subagent":false']];
-const leadRows = (file, needle) => {
-  let lines; try { lines = readFileSync(file, 'utf8').split('\n'); } catch { return { first: 0, rows: [] }; }
+// leadReads.n counts the file reads, so a test can see that one analysis reads each log once. `cache` (a Map, one per analyze() call) shares the parsed rows of a log
+// between the chain and each release of the same analysis; the rows are only read, never changed.
+export const leadReads = { n: 0 };
+const leadRows = (file, needle, cache, unread = null) => {
+  const key = file + '\0' + needle;
+  if (cache && cache.has(key)) return cache.get(key);
+  const out = leadRowsRead(file, needle, unread);
+  if (cache) cache.set(key, out);
+  return out;
+};
+const leadRowsRead = (file, needle, unread = null) => {
+  leadReads.n++;
   let first = 0; const rows = [];
-  for (const l of lines) {
+  for (const l of readLinesCounted(file, { unread })) {
     if (!l) continue;
     const take = l.includes(needle); if (!take && first) continue;
     let r; try { r = JSON.parse(l); } catch { continue; }
@@ -90,7 +106,8 @@ export const PROBE_RE = /^[\s\S]{0,400}?hook verification spawn, not real work/i
 // It is read from a STATUS line only (STATUS_LINE_RE below): prose such as "exit status: failed" is not a status.
 // A worker that relays a declined or failed API review answers in the relay's designed format ("API review failed (...)", "API review unavailable (...)"), which has no STATUS line.
 // Like a probe it is not a worker on the reporting contract: it leaves the status count (numerator and denominator).
-export const API_RELAY_RE = /^\s*API review (failed|unavailable)/i;
+// 0.36.21: an "API review note: ..." report is the same relay.
+export const API_RELAY_RE = /^\s*API review (failed|unavailable|note:)/i;
 // A worker that has a background job open (Bash run_in_background or a command moved to the background, Monitor; no completion notice yet) is waiting for that job's notice, not finished,
 // while its last record is younger than this, whatever else it did or wrote meanwhile (0.36.20). Past it the worker is counted as ended: nobody woke it.
 export const WAIT_GRACE_MS = 60 * 60e3;
@@ -192,10 +209,13 @@ export function findOutages({ telTimes = [], calls = [], startFails = [], from, 
 // each file also gives its last row before `from` (the anchor for a gap that began before the window).
 // 0.31.91: only the files a tool hook writes on every call count as proof the hooks ran. Rows from the session-level hooks (hook-timing.jsonl: every prompt and
 // session start) and the denial/review logs keep arriving while tool hooks are dead, so they hid the 12-04 outage.
+export const UNREADABLE_NAMED = 5; // how many unreadable worker transcripts are named in a result (all are counted)
 export const OUTAGE_TELEMETRY_FILES = new Set(['bash-exit.jsonl', 'spawns.jsonl', 'subagent-starts.jsonl']);
-export function telemetryTimes(telDir, from) {
+// A read error (not a missing file) is added to `unread`: an unreadable log must not look like an outage, nor hide one.
+const gone = (e) => !!e && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
+export function telemetryTimes(telDir, from, unread = null) {
   const out = [];
-  let names = []; try { names = readdirSync(telDir).filter((n) => OUTAGE_TELEMETRY_FILES.has(n)); } catch { return out; }
+  let names = []; try { names = readdirSync(telDir).filter((n) => OUTAGE_TELEMETRY_FILES.has(n)); } catch (e) { if (unread && !gone(e)) unread.push({ file: telDir, why: e && e.code || 'error' }); return out; }
   for (const n of names) {
     const fp = join(telDir, n); let fd = null;
     try {
@@ -204,9 +224,12 @@ export function telemetryTimes(telDir, from) {
       fd = openSync(fp, 'r');
       for (let chunk = 4 << 20; ; chunk *= 4) {
         const len = Math.min(chunk, st.size); const buf = Buffer.alloc(len); readSync(fd, buf, 0, len, st.size - len);
-        let lines = buf.toString('utf8').split('\n'); if (len < st.size) lines = lines.slice(1);
+        // 0.36.21: the lines are cut from the BYTES and decoded one by one, so a tail of up to 1 GiB never becomes one string (a string over about 512 MB cannot be made).
         const t = []; let oldest = Infinity;
-        for (const l of lines) {
+        for (let a = 0; a < len;) {
+          let e = buf.indexOf(10, a); if (e < 0) e = len;
+          const partial = a === 0 && len < st.size; // the first line of a tail that starts mid-file is cut
+          const l = partial ? '' : buf.toString('utf8', a, e); a = e + 1;
           if (!l || l.includes('"session_id":"live-check"')) continue;
           const m = /"(?:at|ts)":\s*(?:"([^"]+)"|(\d+))/.exec(l); if (!m) continue;
           const v = m[2] ? Number(m[2]) : Date.parse(m[1]); if (!(v > 0)) continue;
@@ -214,7 +237,7 @@ export function telemetryTimes(telDir, from) {
         }
         if (oldest <= from || len >= st.size || chunk >= 1 << 30) { let pre = 0; for (const v of t) { if (v >= from) out.push(v); else if (v > pre) pre = v; } if (pre) out.push(pre); break; }
       }
-    } catch { /* unreadable file: no rows from it */ } finally { if (fd != null) try { closeSync(fd); } catch { /* closed */ } }
+    } catch (e) { if (unread && !gone(e)) unread.push({ file: fp, why: e && e.code || 'error' }); /* no rows from it */ } finally { if (fd != null) try { closeSync(fd); } catch { /* closed */ } }
   }
   return out;
 }
@@ -252,11 +275,10 @@ export function handlerFailureKind(r) {
 }
 const HANDLER_FAIL_RE = /"outcome"\s*:\s*"(?:timeout|crash|exit:\d+)"/;
 // The failing handler rows of hook-timing.jsonl (rotated files first, oldest first) as [{ r, kind }]; the files are scanned by line, only a matching line is parsed.
-export function handlerFailureRows(telDir) {
+export function handlerFailureRows(telDir, unread = null) {
   const out = [];
   for (const f of hookTimingFiles(telDir)) {
-    let text = ''; try { text = readFileSync(f, 'utf8'); } catch { continue; }
-    for (const l of text.split('\n')) {
+    for (const l of readLinesCounted(f, { unread })) {
       if (!l || !HANDLER_FAIL_RE.test(l)) continue;
       let r; try { r = JSON.parse(l); } catch { continue; }
       const kind = handlerFailureKind(r);
@@ -356,7 +378,9 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   const inHold = (t) => holdIv.some(([a, b]) => t >= a && t <= b);
   // Rows the install's live check writes (session_id "live-check") are synthetic: they never count in any telemetry metric.
   const rows = {};
-  const rd = (f) => (rows[f] ??= jsonl(join(telDir, f + '.jsonl')).filter((r) => !SYNTHETIC_SESSIONS.has(r && r.session_id)));
+  const leadCache = new Map();
+  const unreadLogs = []; // logs that could not be read, each named once at the end (a log read again by another release is the same file)
+  const rd = (f) => (rows[f] ??= jsonl(join(telDir, f + '.jsonl'), unreadLogs).filter((r) => !SYNTHETIC_SESSIONS.has(r && r.session_id)));
   const ts = (r) => (typeof r.at === 'number' ? r.at : Date.parse(r.at || r.ts || 0));
   // The release a since-side row belongs to: a spawn row says so itself (guard_version) when that is a chain version, else the newest release installed by then.
   const rel = Array.isArray(releases) && releases.length >= 2 ? releases.map((r) => ({ v: r.version || iso(r.T), T: r.T })).sort((a, b) => a.T - b.T) : null;
@@ -401,7 +425,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   const gapMin = gapOpt ?? outageGapMinutes(); const calls = []; const startFails = [];
   // 0.36.4: failing handler rows of the dispatcher (handlerFailureRows, above), indexed once by tool call id, else by agent id, for the rows in the analysed span.
   const hdByCall = new Map(); const hdByAgent = new Map(); const hdRows = { since: { timeout: 0, error: 0 }, base: { timeout: 0, error: 0 } };
-  for (const { r, kind } of handlerFailureRows(telDir)) {
+  for (const { r, kind } of handlerFailureRows(telDir, unreadLogs)) {
     const t = ts(r); if (!(t >= B0 && t <= nowMs) || inHold(t)) continue;
     const w = win(r, null); if (w) hdRows[w][kind]++;
     const idx = r.call ? hdByCall : r.agent_id ? hdByAgent : null; if (!idx) continue;
@@ -419,16 +443,35 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     if (r.limit === 'hard' && r.action === 'deny') e.hard = true;
     stopRows.set(String(r.agent_id), e);
   }
+  // 0.36.21: handoff files the SubagentStop hook found changed during the worker's run (handoff-file.jsonl), by agent id: lowercase file names. Only a stored row counts, so an
+  // older run (no row) is judged by its transcript alone and a later change or deletion of the file never alters the answer.
+  const fileProof = new Map();
+  for (const r of rd('handoff-file')) {
+    if (!r || !r.agent_id || r.changed !== true || typeof r.path !== 'string' || !(ts(r) <= nowMs)) continue;
+    const k = String(r.agent_id); if (!fileProof.has(k)) fileProof.set(k, new Set()); fileProof.get(k).add(nameOf(r.path));
+  }
+  // 0.36.21: a worker that never got the reporting contract AND whose session is held out of brevity was never asked for a STATUS line: it leaves the no-final-status
+  // count. Both facts come from records, never from the worker's text: the contract from the worker's own rows in brevity.jsonl (contract_on, by agent_id; no row = not known, stays
+  // counted), the holdout from the session's row in holdout.jsonl (v2, feature brevity, arm holdout; the session is the folder above the worker's subagents folder).
+  // Either fact alone keeps the worker in the count, so a contract that stopped being injected still raises the flag. A brevity switch-off by setting leaves no per-session record, so it never leaves a worker out.
+  const contractOf = new Map();
+  for (const r of rd('brevity')) { if (!r || !r.agent_id || typeof r.contract_on !== 'boolean' || !(ts(r) <= nowMs)) continue; const k = String(r.agent_id); contractOf.set(k, contractOf.get(k) === true || r.contract_on); }
+  const brevityHeld = new Set();
+  for (const r of rd('holdout')) if (r && r.v === 2 && r.feature === 'brevity' && r.arm === 'holdout' && r.session_id) brevityHeld.add(String(r.session_id));
   // 0.36.20: the last change of the handoff limits (see limitChange); the context and units baselines start after it.
   const limChange = limitChange(rd('handoff-limit'), nowMs);
+  const unreadableWorkers = [];
   for (const fp of pick) {
-    let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
-    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let planned = false; const reps = []; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
+    const proven = fileProof.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]) || new Set();
+    // 0.36.21: read line by line, whatever the size. A file that cannot be read is counted and named (unreadableWorkers), never skipped without a word.
+    const lineIt = readLines(fp); let readErr = null; const addedSeen = []; const callsBefore = calls.length; const startFailsBefore = startFails.length; let li = -1;
+    const nextLine = () => { try { return lineIt.next(); } catch (e) { readErr = e; return { done: true }; } };
+    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let doneEarlier = false; let planned = false; const reps = []; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
     // The state at the start of this check's window (W0): was a status already given, was the last action a background job, when was the last record. A worker not final then is counted by the check it ends in.
     let stBefore = false; let snapped = false; let tailBgBefore = false; let lastBefore = 0; let tailEnd = false; let endedBefore = false;
     const bgOpen = new Set(); const bgDone = new Set(); const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = []; const hdSeen = new Set();
-    for (let li = 0; li < L.length; li++) {
-      const l = L[li];
+    for (let step = nextLine(); !step.done; step = nextLine()) {
+      const l = step.value; li++;
       if (!l) continue; let o; try { o = JSON.parse(l); } catch { continue; }
       if (o.timestamp && !first) first = Date.parse(o.timestamp);
       const tm = o.timestamp ? Date.parse(o.timestamp) : 0; if (tm > lastT) lastT = tm;
@@ -436,13 +479,13 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       if (tm > 0 && tm < W0 && tm > lastBefore) lastBefore = tm;
       const c = o.message?.content;
       if (o.type === 'user' && !seenUser) { seenUser = true; const t0 = typeof c === 'string' ? c : Array.isArray(c) ? (c.find((b) => b && b.type === 'text') || {}).text : ''; probe = PROBE_RE.test(String(t0 || '')); ev.setBrief(t0); }
-      if (o.attachment || Array.isArray(c)) ev.feed(o);
+      if (o.attachment || Array.isArray(c)) { try { ev.feed(o); } catch { /* one odd record must not stop the whole check */ } }
       // A job the worker started in the background stays open until its completion notice arrives (0.36.20): a worker that does something else, or says it is waiting, in between is still waiting for it.
       if (l.includes('<task-notification>')) for (const nm of l.matchAll(/<task-id>(\w+)<\/task-id>[\s\S]{0,400}?<status>(\w+)<\/status>/g)) { bgDone.add(nm[1]); bgOpen.delete(nm[1]); }
       if (o.type === 'assistant' && o.message?.usage && o.message.model !== '<synthetic>') {
         const k = o.requestId || o.message.id || o.uuid;
         if (!seen.has(k)) {
-          seen.add(k); const us = o.message.usage; u += units(us, o.message.model || '');
+          seen.add(k); addedSeen.push(k); const us = o.message.usage; u += units(us, o.message.model || '');
           peak = Math.max(peak, (us.input_tokens || 0) + (us.cache_read_input_tokens || 0) + (us.cache_creation_input_tokens || 0));
         }
       }
@@ -484,10 +527,10 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
           // line written while the job runs ("waiting for the suite", an empty text) is not a report: the worker is still waiting (0.36.20).
           tailEnd = true; if (b.type !== 'text' || isReport(tx)) { tailBg = false; bgOpen.clear(); }
           if (typeof tx === 'string') {
-            txt = tx; const m = STATUS_LINE_RE.exec(tx); const tg = m ? null : tagStatus(tx);
-            if (m || tg) { stLine = m ? m[1].toLowerCase() : tg; if (!(tm >= W0)) stBefore = true; }
+            txt = tx; if (DONE_WORDS_RE.test(tx)) doneEarlier = true; const m = STATUS_LINE_RE.exec(tx); const tg = m ? null : tagStatus(tx);
+            if (m || tg) { stLine = m ? normStatus(m[1]) : tg; if (!(tm >= W0)) stBefore = true; }
             // Every report is kept with its reading; plannedFinal (hooks/lib/handoff-final.mjs) decides at the end whether the handoff is the worker's ending.
-            reps.push({ len: tx.length, st: m ? m[1].toLowerCase() : tg, pl: plannedHandoff(tx, { own: ev.writtenMd, brief: ev.briefNames, needOwn: true }), seq: ev.length });
+            reps.push({ len: tx.length, st: m ? normStatus(m[1]) : tg, pl: plannedHandoff(tx, { own: proven.size ? new Set([...ev.writtenMd, ...usableProof(proven, ev)]) : ev.writtenMd, brief: ev.briefNames, needOwn: true }), seq: ev.length });
           }
         }
         if (b.type === 'tool_result' && b.is_error) {
@@ -496,6 +539,11 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         }
       }
     }
+    if (readErr) {
+      // Whatever this file added to the counters shared across files is taken back: a file that fails halfway leaves nothing behind.
+      for (const k of addedSeen) seen.delete(k);
+      calls.length = callsBefore; startFails.length = startFailsBefore;
+      unreadableWorkers.push(fp.replace(/^.*[\\/]/, '')); continue; }
     if (hdByAgent.size) { const e = hdByAgent.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]); if (e) { hookTo += e.timeout; hook += e.error; } }
     if (!first || first < B0 || first > nowMs) continue;
     let w = first >= W0 ? 'since' : first < BT ? 'base' : null;
@@ -508,8 +556,8 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       if (!stBefore && ((lastT >= W0 && !endedBefore) || (tailBgBefore && W0 - lastBefore < WAIT_GRACE_MS))) { w = 'since'; carry = true; }
     }
     if (!w || inHold(first)) continue;
-    const norm = (v) => (v === 'failed' ? 'fail' : v);
-    const status0 = stLine ? norm(stLine) : (DONE_WORDS_RE.test(txt) ? 'partial' : null);
+    const norm = normStatus;
+    const status0 = stLine ? norm(stLine) : (doneEarlier || DONE_WORDS_RE.test(txt) ? 'partial' : null); // 0.36.21: a handoff line in an earlier report stays, a later wake-up does not lose it
     let fin = false; let atype = ''; let tu = null; try { const mt = JSON.parse(readFileSync(fp.replace(/\.jsonl$/, '.meta.json'), 'utf8')); fin = mt.finished === true; atype = String(mt.agentType || ''); tu = mt.toolUseId || null; } catch { /* none */ }
     const ex = probe ? 'probe' : NON_CONTRACT_TYPES.has(atype) ? atype : API_RELAY_RE.test(txt) ? 'api-relay' : null;
     // Waiting for its own background job when the check runs: not an ended worker (see WAIT_GRACE_MS); a worker with a status is unaffected.
@@ -517,13 +565,15 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     const sr = stopRows.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]);
     const stopRow = !!(sr && sr.stop && !sr.hard);
     // 0.36.20: planned = the handoff is the worker's ending, the worker wrote the file itself, and it declared the file or met a handoff limit (plannedFinal).
-    planned = plannedFinal({ status: status0, reports: reps, hitLimit: !!(sr && sr.limit), ev });
-    WRall.push({ w, carry, acts, first, last: lastT || first, tu, planned, sigs, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, stopped: !!stopRow, status: status0 || (fin && !waiting ? 'none' : 'running') });
+    planned = plannedFinal({ status: status0, reports: reps, hitLimit: !!(sr && sr.limit), ev, proven });
+    const agentId = (/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]; const sessionId = fp.replace(/\\/g, '/').split('/').slice(-3)[0];
+    const heldNoContract = contractOf.get(String(agentId)) === false && brevityHeld.has(String(sessionId));
+    WRall.push({ w, carry, acts, first, heldNoContract, last: lastT || first, tu, planned, sigs, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, stopped: !!stopRow, status: status0 || (fin && !waiting ? 'none' : 'running') });
   }
   // Hook outages in the check window (0.31.84): workers that ran while the hooks were down are left out of the worker metrics below; usage keeps them.
   let WR = WRall; let outages = null;
   if (gapMin > 0) {
-    const iv = findOutages({ telTimes: telemetryTimes(telDir, W0), calls, startFails, from: W0, to: nowMs, gapMinutes: gapMin });
+    const iv = findOutages({ telTimes: telemetryTimes(telDir, W0, unreadLogs), calls, startFails, from: W0, to: nowMs, gapMinutes: gapMin });
     // A worker is left out of an outage only when it made a tool call (or had a hook fail to start) inside the interval; a worker merely alive across it ran no hook-dependent work there.
     const over = (x, v) => x.acts.some((t) => t >= v.from && t <= v.to);
     if (iv.length) {
@@ -647,7 +697,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       }
       const spawnDenialHours = { since: act.since.size, base: act.base.size };
       for (const [name, needle] of ACTIVITY_LOGS) {
-        const lr = leadRows(join(telDir, name + '.jsonl'), needle);
+        const lr = leadRows(join(telDir, name + '.jsonl'), needle, leadCache, unreadLogs);
         if (!(lr.first > 0 && lr.first <= B0 + HOUR)) { dl.skipped.push(name); continue; }
         dl.sources.push(name);
         for (const r of lr.rows) { const w = win(r, vf); if (w) act[w].add(cellOf(r)); }
@@ -659,7 +709,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     }
     {
       const c = { since: 0, base: 0 };
-      for (const f of clearsFiles) for (const r of jsonl(f)) { if (!isFailureClear(r)) continue; const w = win(r, vf); if (w) c[w]++; }
+      for (const f of clearsFiles) for (const r of jsonl(f, unreadLogs)) { if (!isFailureClear(r)) continue; const w = win(r, vf); if (w) c[w]++; }
       out.queueClears = { since: c.since, base: c.base, perHour: { since: +(c.since / span.since).toFixed(2), base: +(c.base / span.base).toFixed(2) } };
     }
     const W = { since: [], base: [] }; const sig = { since: {}, base: {} }; const sigEv = { since: {}, base: {} };
@@ -681,7 +731,9 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       // A worker carried in from an earlier window of the release counts here for its final status only; size, cost and the other worker numbers stay with the window it started in.
       const a = W[w].filter((x) => !x.carry); const fin = W[w].filter((x) => x.status !== 'running' && !x.ex);
       // Workers that ended on the usage limit are out of the no-final-status numerator and denominator, and counted apart.
-      const finNs = fin.filter((x) => !x.endUsage); const usageEnded = fin.length - finNs.length;
+      const finU = fin.filter((x) => !x.endUsage); const usageEnded = fin.length - finU.length;
+      // 0.36.21: workers with no reporting contract in a session held out of brevity are left out the same way, and counted apart.
+      const finNs = finU.filter((x) => !x.heldNoContract); const heldOutNoContract = finU.length - finNs.length;
       // Workers left out of the status and Bash metrics (types off the reporting contract, hook-verification probes), named, never dropped silently.
       const excluded = { probes: 0, byType: {} };
       for (const x of a) if (x.ex === 'probe') excluded.probes++; else if (x.ex) excluded.byType[x.ex] = (excluded.byType[x.ex] || 0) + 1;
@@ -691,7 +743,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         ...(outages || noSpawnRow ? { usageUnitsMean: +(sum(WU[w], (x) => x.u) / Math.max(1, WU[w].length)).toFixed(2), usageN: WU[w].length } : {}),
         peakCtxP90: quant(a.map((x) => x.peak), 0.9),
         over110kPct: per(a.filter((x) => x.peak > 110000).length, a.length), over150kPct: per(a.filter((x) => x.peak > 150000).length, a.length), over150kStopped: a.filter((x) => x.peak > 150000 && x.stopped).length,
-        noStatusFinished: finNs.length, usageLimitEnded: usageEnded,
+        noStatusFinished: finNs.length, usageLimitEnded: usageEnded, brevityHeldOut: heldOutNoContract,
         noStatusPct: per(finNs.filter((x) => x.status === 'none').length, finNs.length),
         // 0.31.76: a planned hand-off ending ("DONE: partial, handoff at <path>", the auto hand-off included) is the designed outcome of a long worker, not a partial.
         plannedHandoffs: fin.filter((x) => x.status === 'partial' && x.planned).length,
@@ -724,6 +776,8 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   };
   const out = build(null);
   if (outages) out.outages = outages;
+  { const seenLog = new Set(); const logs = unreadLogs.filter((u) => !seenLog.has(u.file) && seenLog.add(u.file)); if (logs.length) out.unreadLogs = { n: logs.length, note: unreadNote(logs), files: logs.slice(0, UNREADABLE_NAMED).map((u) => u.file.replace(/^.*[\\/]/, '')) }; }
+  if (unreadableWorkers.length) out.unreadableWorkers = { n: unreadableWorkers.length, files: unreadableWorkers.slice(0, UNREADABLE_NAMED) };
   // 0.36.4: every failing handler row of the dispatcher in the two windows, whether or not a worker could be told for it (leads' own calls are rows too); info only.
   if (hdRows.since.timeout + hdRows.since.error + hdRows.base.timeout + hdRows.base.error) out.dispatchHookRows = hdRows;
   if (noSpawnRow) { out.noSpawnRow = noSpawnRow; out.spawnRowGap = spawnRowGap; }
@@ -980,7 +1034,7 @@ export function evaluate(m, opts = {}) {
   }
   const nsFin = ws.noStatusFinished ?? ws.finished;
   add('no-final-status', { value: ws.noStatusPct, limit: TH.noStatusPct, base: wb.noStatusPct, n: nsFin, minN: TH.noStatusMinFinished, events: cnt(ws.noStatusPct, nsFin), minEv: TH.noStatusMinEv,
-    over: ws.noStatusPct > TH.noStatusPct || (wb.noStatusPct != null && ws.noStatusPct - wb.noStatusPct > TH.noStatusPp), unit: '%', detail: `vs ${wb.noStatusPct}% before${ws.usageLimitEnded ? `, ${ws.usageLimitEnded} usage-limit endings left out` : ''}` });
+    over: ws.noStatusPct > TH.noStatusPct || (wb.noStatusPct != null && ws.noStatusPct - wb.noStatusPct > TH.noStatusPp), unit: '%', detail: `vs ${wb.noStatusPct}% before${ws.usageLimitEnded ? `, ${ws.usageLimitEnded} usage-limit endings left out` : ''}${ws.brevityHeldOut ? `, ${ws.brevityHeldOut} workers of sessions held out of brevity (no reporting contract) left out` : ''}` });
   const partialN = ws.finished - (ws.plannedHandoffs || 0);
   add('partial-share', { value: ws.partialPct, limit: TH.partialPct, base: wb.partialPct, n: partialN, minN: TH.partialMinFinished, events: cnt(ws.partialPct, partialN), minEv: TH.partialMinEv, over: ws.partialPct > TH.partialPct, unit: '%' });
   add('blocked-share', { value: ws.blockedPct, limit: TH.blockedPct, base: wb.blockedPct, n: ws.finished, minN: TH.partialMinFinished, events: cnt(ws.blockedPct, ws.finished), minEv: TH.blockedMinEv, over: ws.blockedPct > TH.blockedPct, unit: '%' });
@@ -1001,9 +1055,13 @@ export function evaluate(m, opts = {}) {
     const bp = wc.unitsPerWorker.p90; const lim90 = smallBase ? UNITS_P90_CEILING : bp ? TH.unitsFactor * bp : null;
     add('units-p90', { value: ws.unitsPerWorker.p90, limit: lim90 == null ? null : +lim90.toFixed(2), base: bp, n: lc ? wn : bothN, minN: FL.workers, events: wn, minEv: TH.unitsMinEv, over: lim90 != null && ws.unitsPerWorker.p90 > lim90, unit: 'units', note: fixedNote, detail: `p90 per worker${smallBase ? `; ${fixedNote}` : ''}` });
   }
+  // A log the metrics rest on could not be read (m.unreadLogs): an empty log must not give a clean ok, and a baseline that is missing must not give a regression.
+  // The check cannot be judged: every flag falls back to 'inconclusive' and the verdict is 'inconclusive'. What was read stays in the rows.
+  const unreadLogs = !!(m.unreadLogs && m.unreadLogs.n);
+  if (unreadLogs) for (const x of metrics) if (x.status === 'flag') x.status = 'inconclusive';
   const flags = metrics.filter((x) => x.status === 'flag').map((x) => ({ name: x.name, value: x.value, level: x.level, limit: x.limit, detail: x.detail, n: x.n, events: x.events, base: x.base, ...(x.p != null ? { p: x.p } : {}) }));
   const conclusive = sp.since >= FL.spawns && wn >= FL.workers && bs.n >= FL.bash;
-  return { verdict: flags.length ? 'flag' : conclusive ? 'clean' : 'inconclusive', metrics, flags };
+  return { verdict: flags.length ? 'flag' : conclusive && !unreadLogs ? 'clean' : 'inconclusive', metrics, flags };
 }
 
 // ---------- run state v2 ----------
@@ -1023,6 +1081,23 @@ const newestOf = (rs) => rs.releases.reduce((a, b) => (b.T > a.T ? b : a));
 // The window a check measures starts at the last CONCLUSIVE check of any release of the chain (an inconclusive window rolls forward into the next one).
 const chainWinFrom = (rs) => Math.max(0, ...rs.releases.map((r) => r.lastConclusiveAt || 0)) || rs.baseAnchor;
 const iso = (t) => new Date(t).toISOString();
+// The one time rule for a due check: it waits until release_watch_min_window_minutes (default 60) have passed since the later of the last conclusive check and the newest install.
+// chainChecks skips on it and status reports it. null when the chain is not being watched.
+export function checkWait(rs, at) {
+  if (!rs || rs.status !== 'watching' || !Array.isArray(rs.releases) || !rs.releases.length) return null;
+  const minutes = nOpt('release_watch_min_window_minutes', 60);
+  const until = Math.max(chainWinFrom(rs), newestOf(rs).T) + minutes * 60e3;
+  return { waiting: at < until, until, minutes };
+}
+// The release's first undone check, when it is due and held back by checkWait: { check, dueSince, until, minutes }, else null.
+export function waitingCheck(rs, r, at) {
+  if (!r || r.status !== 'watching') return null;
+  const i = r.due.findIndex((d, k) => !r.done.includes(k));
+  if (i < 0 || r.due[i] > at) return null;
+  const w = checkWait(rs, at);
+  return w && w.waiting ? { check: i + 1, dueSince: iso(r.due[i]), until: iso(w.until), minutes: w.minutes } : null;
+}
+export const waitText = (w) => `check ${w.check} due since ${hhmm(Date.parse(w.dueSince))}, waiting until ${hhmm(Date.parse(w.until))} (less than ${w.minutes} minutes since the last check or the newest install)`;
 const D7 = 7 * 24 * HOUR;
 const hoursOf = (r, i) => Math.round((r.due[i] - r.T) / HOUR);
 const mrow = (x) => ({ name: x.name, value: x.value, limit: x.limit, base: x.base, n: x.n, events: x.events, status: x.status, unit: x.unit, hold: x.hold, ...(x.p != null ? { p: x.p } : {}), ...(x.notSignificant ? { notSignificant: true } : {}), ...(x.newUntil ? { newUntil: x.newUntil } : {}), ...(x.note ? { note: x.note } : {}), ...(x.status === 'flag' && x.detail ? { detail: x.detail } : {}) });
@@ -1034,6 +1109,8 @@ function checkRow({ at, rs, newest, lead, last, due, late, verdict, flags, evald
     releases: due.map((d) => ({ version: d.r.version, covered: d.idx.map((i) => i + 1) })), window: { from: iso(Math.max(winFrom, newest.T)), to: iso(at) } };
   if (byVersion) row.byVersion = byVersion;
   if (metrics && metrics.outages) row.outages = { intervals: metrics.outages.intervals, excluded: metrics.outages.excluded };
+  if (metrics && metrics.unreadableWorkers) row.unreadableWorkers = metrics.unreadableWorkers;
+  if (metrics && metrics.unreadLogs) row.unreadLogs = metrics.unreadLogs;
   if (metrics && metrics.spawnRowGap) row.spawnRowGap = metrics.spawnRowGap;
   if (evald) row.metrics = evald.metrics.map(mrow);
   if (metrics && metrics.spawns) {
@@ -1119,10 +1196,10 @@ function sinceInstallFlags({ newest, at, analyzeFn, winFrom }) {
   try { return evaluate(analyzeFn({ T: newest.T, nowMs: at, baseFrom: newest.T - D7, baseTo: newest.T, winFrom: newest.T })).flags.map((x) => x.name); } catch { return null; }
 }
 
-function chainChecks({ rs, P, at, analyzeFn, res }) {
-  if (rs.status !== 'watching') return;
+function chainChecks({ rs, P, at, analyzeFn, res, info }) {
+  if (rs.status !== 'watching') { if (info) info.why = 'not watching'; return; }
   const due = rs.releases.filter((r) => r.status === 'watching').map((r) => ({ r, idx: dueIndexes(r, at) })).filter((x) => x.idx.length);
-  if (!due.length) return;
+  if (!due.length) { if (info) info.why = 'no check due'; return; }
   const lead = due.reduce((a, b) => (b.r.T > a.r.T ? b : a)).r;
   const last = Math.max(...due.find((d) => d.r === lead).idx);
   const newest = newestOf(rs);
@@ -1130,7 +1207,8 @@ function chainChecks({ rs, P, at, analyzeFn, res }) {
   // 0.31.76 cadence: one check per slot. The window a check measures starts at the later of the last conclusive check and the newest install
   // (the baseline now ends there); a check that would measure less than release_watch_min_window_minutes (default 60) waits for a later tick,
   // and then covers every due slot of every release in the chain at once, so releases installed minutes apart share one check.
-  if (at - Math.max(winFrom, newest.T) < nOpt('release_watch_min_window_minutes', 60) * 60e3) return;
+  const wait = checkWait(rs, at);
+  if (wait && wait.waiting) { if (info) info.waitUntil = wait.until; return; }
   const split = rs.releases.length >= 2;
   let metrics = null; let evald = { verdict: 'inconclusive', metrics: [], flags: [] };
   const verOf = {}; const flaggedBy = {}; let byVersion = null;
@@ -1327,10 +1405,53 @@ export function migrateFlag({ at = S.now(), projectsDir, run = analyze } = {}) {
   } catch { return null; }
 }
 
-export function tick({ at = S.now(), installed, holdMinutes, run: analyzeFn = analyze, standingRun = analyze } = {}) {
+// ---------- tick record ----------
+// One small file (S.paths().tick): written when a tick starts, completed when it ends. A tick that never ended (killed, or still running after 30 minutes) is kept in the next record
+// and logged once in the checks file. Nothing here throws, and a record that cannot be written never stops the tick.
+export const TICK_STALE_MS = 30 * 60e3;
+const pidAlive = (pid) => { if (!(pid > 0)) return false; try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); } };
+function beginTick(at) {
+  const rec = { startedAt: iso(at), pid: process.pid, version: pluginVersion() };
+  try {
+    const P = S.paths();
+    const prev = S.readJson(P.tick);
+    if (prev && prev.startedAt && !prev.endedAt) {
+      const started = Date.parse(prev.startedAt);
+      if (!(prev.pid === process.pid) && (!pidAlive(prev.pid) || at - started > TICK_STALE_MS)) {
+        rec.unfinished = { startedAt: prev.startedAt, pid: prev.pid ?? null, version: prev.version ?? null, neverFinished: true };
+        S.appendRow({ at: iso(at), event: 'tick-unfinished', startedAt: prev.startedAt, pid: prev.pid ?? null, version: prev.version ?? null });
+      }
+    }
+    if (!rec.unfinished && prev && prev.unfinished) rec.unfinished = prev.unfinished; // the fact stays in the record until a newer one replaces it
+    S.writeJson(P.tick, rec);
+  } catch { /* a record never breaks the tick */ }
+  return rec;
+}
+function endTick(rec, at, t0, info) {
+  try {
+    const ms = Math.max(0, Date.now() - t0);
+    const done = info.checks && info.checks.length;
+    const did = info.error ? `error: ${info.error}` : done ? 'checked' : info.waitUntil ? `waiting until ${iso(info.waitUntil)}` : (info.why || 'no check due');
+    S.writeJson(S.paths().tick, { ...rec, endedAt: iso(at + ms), ms, analyses: info.analyses, checks: done ? info.checks : [], did });
+  } catch { /* a record never breaks the tick */ }
+}
+export function tick(opts = {}) {
+  const at = opts.at ?? S.now();
+  const info = { analyses: 0, checks: [], why: null, waitUntil: null, error: null };
+  const count = (f) => (...a) => { info.analyses++; return f(...a); };
+  const t0 = Date.now();
+  const rec = beginTick(at);
+  const res = tickBody({ ...opts, at, run: count(opts.run ?? analyze), standingRun: count(opts.standingRun ?? analyze) }, info);
+  info.checks = res.ran ? res.checks : [];
+  endTick(rec, at, t0, info);
+  return res;
+}
+function tickBody({ at, installed, holdMinutes, run: analyzeFn, standingRun }, info) {
   const res = { ran: false, checks: [], flagged: [], held: false, installed: false, verdict: null };
   try {
     const P = S.paths();
+    // The daily per-handler summary of hook times (0.36.21): counts the rotated timing files not counted yet. Here, off the hook path; it never changes the tick.
+    try { foldHookTimingDaily(join(stateRootPath(), 'telemetry')); } catch { /* a summary never breaks the tick */ }
     if (S.removeIgnoredHold({ at, by: 'tick' })) res.ignoredHoldRemoved = true; // a hold file the check did not write is ignored everywhere; the tick removes it (a copy is kept beside it)
     const mig = migrateFlag({ at, run: analyzeFn });
     if (mig) res.migrated = mig;
@@ -1344,7 +1465,7 @@ export function tick({ at = S.now(), installed, holdMinutes, run: analyzeFn = an
     } catch { /* reporting only */ }
     if (!installed) installed = S.readJson(join(claudeDir(), 'plugins', 'installed_plugins.json'));
     const inst = newestInstall(installed);
-    if (!inst) return res;
+    if (!inst) { info.why = 'not watching'; return res; }
     res.installed = true;
     const raw = S.readJson(P.run);
     let rs = migrateRun(raw);
@@ -1355,10 +1476,10 @@ export function tick({ at = S.now(), installed, holdMinutes, run: analyzeFn = an
       else rs = { v: 2, baseAnchor: inst.T, status: 'watching', extendedTo: null, everFlagged: false, standing: (rs && rs.standing) || { lastAt: null }, releases: [rel] };
       S.writeJson(P.run, rs);
     } else if (!raw || raw.v !== 2) S.writeJson(P.run, rs);
-    chainChecks({ rs, P, at, analyzeFn, res });
+    chainChecks({ rs, P, at, analyzeFn, res, info });
     const hm = holdMinutes ?? opt('release_watch_hold_minutes', 30);
     res.held = !!S.maybeHold({ holdMinutes: hm, at });
-  } catch { /* never throws */ }
+  } catch (e) { info.error = String((e && e.message) || e).slice(0, 200); /* never throws */ }
   return res;
 }
 
@@ -1370,12 +1491,22 @@ const metricLine = (x) => {
   return `       ${String(x.name).padEnd(20)} ${f1(x.value)}${x.unit && x.unit !== 'flag' ? ' ' + x.unit : ''}  limit ${f1(x.limit)}  base ${f1(x.base)}  n=${x.n} ev=${x.events}${x.p != null ? `  p=${x.p < 0.001 ? x.p.toExponential(1) : x.p}` : ''}  ${why}${x.note ? `  [${x.note}]` : ''}`;
 };
 // "hooks down 04:44Z-05:36Z, 5 workers excluded": the outage as its own fact (it never flags or holds).
+export const unreadableText = (u) => `${u.n} worker transcript${u.n === 1 ? '' : 's'} could not be read and ${u.n === 1 ? 'is' : 'are'} not counted${u.files && u.files.length ? `: ${u.files.join(', ')}${u.n > u.files.length ? ` and ${u.n - u.files.length} more` : ''}` : ''}`;
 export const outageText = (o) => `hooks down ${o.intervals.map((v) => `${hhmm(Date.parse(v.from))}–${hhmm(Date.parse(v.to))}`).join(' and ')}, ${o.excluded} worker${o.excluded === 1 ? '' : 's'} excluded`;
 // "no spawn row for 9 of 12 workers (window), 0 of 20 (baseline): left out": the spawn-row exclusion as its own fact, next to the outage text.
 export const spawnGapText = (g) => `no spawn row for ${g.since.missing} of ${g.since.of} workers (window), ${g.base.missing} of ${g.base.of} (baseline): left out of the worker metrics`;
+export const unreadLogsText = (u) => `${u.n} log${u.n === 1 ? '' : 's'} could not be read, so this check cannot be judged${u.files && u.files.length ? `: ${u.files.join(', ')}${u.n > u.files.length ? ` and ${u.n - u.files.length} more` : ''}` : ''}`;
 const checkRows = (anchor) => S.readRows().filter((r) => r.event === 'check' && (anchor == null || Date.parse(r.chain || r.T) === anchor));
 const verdictWord = (r) => String(r.verdict || (r.flags && r.flags.length ? 'flag' : 'clean')).toUpperCase();
 
+const waitingList = (rs, at) => (rs ? rs.releases.map((r) => ({ version: r.version ?? null, ...waitingCheck(rs, r, at) })).filter((x) => x.check) : []);
+// One line from the tick record: the last tick, how long it took, what it did; and the unfinished one, if there is one.
+export function tickLine(t) {
+  if (!t || !t.startedAt) return null;
+  const dur = t.endedAt ? `${t.ms >= 10000 ? Math.round(t.ms / 1000) + ' s' : t.ms + ' ms'}, ${t.analyses} analys${t.analyses === 1 ? 'is' : 'es'}, ${t.did}` : 'not finished yet';
+  const un = t.unfinished ? `; an earlier tick started ${t.unfinished.startedAt.slice(0, 16)}Z never finished` : '';
+  return `last tick ${t.startedAt.slice(0, 16)}Z: ${dur}${un}`;
+}
 export function status(at = S.now(), { all = false, json = false, installed = null } = {}) {
   const rs = migrateRun(S.readJson(S.paths().run));
   // Read-only: an install the 10-minute job has not armed yet (tick is the only thing that arms).
@@ -1384,7 +1515,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
   if (inst && !(rs && rs.releases.some((r) => r.T === inst.T))) pending = { version: inst.version, T: iso(inst.T), armBy: iso(Math.floor(Math.max(at, inst.T) / 600e3) * 600e3 + 600e3) }; const flag = S.readFlag(); const hold = S.readHold();
   const rows = rs ? checkRows(rs.baseAnchor) : [];
   const standing = S.readJson(S.paths().standing);
-  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, dismissal: flag && flag.dismissal ? flag.dismissal : null, episodes: S.episodes(), episodesWithoutVerdict: S.episodes().filter((e) => !e.verdict).length, hold: hold && !hold.clearedAt && S.isOwnHold(hold) ? hold : null, ignoredHold: hold && !hold.clearedAt && !S.isOwnHold(hold) ? hold : null, standing: standing || null, pending }, null, 1);
+  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, dismissal: flag && flag.dismissal ? flag.dismissal : null, episodes: S.episodes(), episodesWithoutVerdict: S.episodes().filter((e) => !e.verdict).length, hold: hold && !hold.clearedAt && S.isOwnHold(hold) ? hold : null, ignoredHold: hold && !hold.clearedAt && !S.isOwnHold(hold) ? hold : null, standing: standing || null, pending, waiting: waitingList(rs, at), lastTick: S.readJson(S.paths().tick) }, null, 1);
   const lines = [];
   if (pending) lines.push(`release ${pending.version || '?'} installed ${pending.T}: not armed yet; the 10-minute job arms it by ${hhmm(Date.parse(pending.armBy))}`);
   if (!rs) lines.push('no watch armed (no tick has seen an install yet)');
@@ -1399,13 +1530,16 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
             : 'closed, insufficient data (the activity floors were not reached in time)')
           : r.status === 'waiting-chain' ? 'checks done, waiting for the newer release of its chain to finish'
             : nextI < 0 ? 'watching (all checks done, no clean verdict yet)' : `watching (check ${nextI + 1} of ${r.due.length} next at ${iso(r.due[nextI]).slice(0, 16)}Z)`;
-      lines.push(`release ${r.version || '?'} installed ${iso(r.T)}: ${state}`);
+      const w = waitingCheck(rs, r, at);
+      lines.push(`release ${r.version || '?'} installed ${iso(r.T)}: ${state}${w ? ', ' + waitText(w) : ''}`);
     }
     for (const r of rows) {
       const s = r.sample || {}; const u = r.usage;
       const us = u ? `  usage ${f1(u.pctPerHour.since)} %/h (base ${f1(u.pctPerHour.base)}), ${(+u.pctWindow).toFixed(2)} % window` : '';
       lines.push(`  ${r.label || `+${CHECK_HOURS[r.check - 1] ?? '?'}h`}  ${hhmm(Date.parse(r.at))}  ${verdictWord(r).padEnd(12)} spawns ${s.spawns ?? '-'}  workers ${s.workers ?? '-'}  bash ${s.bash ?? '-'}${us}${r.late ? '  (late)' : ''}${Array.isArray(r.flags) && r.flags.some((x) => x && x.confirmed === false) ? `  unconfirmed: ${r.flags.filter((x) => x && x.confirmed === false).map((x) => x.name).join(', ')}` : ''}`);
       if (r.outages && Array.isArray(r.outages.intervals)) lines.push(`       ${outageText(r.outages)}`);
+      if (r.unreadableWorkers && r.unreadableWorkers.n) lines.push(`       ${unreadableText(r.unreadableWorkers)}`);
+      if (r.unreadLogs && r.unreadLogs.n) lines.push(`       ${unreadLogsText(r.unreadLogs)}`);
       if (r.spawnRowGap && r.spawnRowGap.since && r.spawnRowGap.base) lines.push(`       ${spawnGapText(r.spawnRowGap)}`);
       // A v1 check row carries `metrics` as the old analysis object, not the v2 metric rows: it has no rows to print.
       for (const x of (Array.isArray(r.metrics) ? r.metrics : []).filter((y) => all || y.status !== 'ok' || y.events > 0 || y.note)) lines.push(metricLine(x));
@@ -1435,6 +1569,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
   }
   lines.push(hold && !hold.clearedAt ? (S.isOwnHold(hold) ? `HOLD since ${hold.since}: ${hold.reason}` : `ignored hold file not written by the release-watch check${hold.reason ? ': ' + hold.reason : ''}`) : 'hold: none');
   if (hold && !hold.clearedAt && S.isOwnHold(hold) && flag && flag.clearedBy === 'v2-migration') lines.push('the hold stays for the operator: its flag was closed as superseded by v2 evidence rules, and a hold is never lifted by the migration (run: release-watch.mjs clear)');
+  const tl = tickLine(S.readJson(S.paths().tick)); if (tl) lines.push(tl);
   if (standing && standing.verdict) lines.push(`standing: ${standing.at || ''} ${standing.verdict} ${(standing.findings || []).map((x) => (typeof x === 'string' ? x : x.detail || x.name)).join('; ')}`.trim());
   return lines.join('\n');
 }
@@ -1461,7 +1596,7 @@ export function statusData(at = S.now(), { version = null, detailPath = null } =
       version: r.version ?? null,
       installedAt: iso(r.T),
       state: stateWord(r),
-      check: { n: nextI < 0 ? null : nextI + 1, of: r.due.length, nextAt: nextI < 0 ? null : iso(r.due[nextI]) },
+      check: { n: nextI < 0 ? null : nextI + 1, of: r.due.length, nextAt: nextI < 0 ? null : iso(r.due[nextI]), ...(() => { const w = waitingCheck(rs, r, at); return w ? { waiting: { dueSince: w.dueSince, until: w.until, minutes: w.minutes } } : {}; })() },
       hold: mine && holding,
       flags: mine ? own.map((x) => ({ id: `${r.version ?? '?'}:${x.name}`, kind: x.name, detail: flagDetail(x), since: x.raisedAt ?? flag.openedAt, acknowledged: !!flag.ackedAt })) : [],
     };
@@ -1482,7 +1617,7 @@ export function flagsOnlyText(data) {
 export function summaryText(data) {
   const lines = data.versions.map((v) => {
     const c = v.check;
-    const chk = c.n ? `check ${c.n} of ${c.of} next ${c.nextAt.slice(0, 16)}Z` : `${c.of} checks done`;
+    const chk = c.n ? `check ${c.n} of ${c.of} next ${c.nextAt.slice(0, 16)}Z${c.waiting ? ', ' + waitText({ check: c.n, ...c.waiting }) : ''}` : `${c.of} checks done`;
     return `release ${v.version ?? '?'} installed ${v.installedAt.slice(0, 16)}Z: ${v.state}, ${chk}, ${v.flags.length ? `${v.flags.length} open flag${v.flags.length === 1 ? '' : 's'}` : 'no open flags'}${v.hold ? ', HOLD' : ''}`;
   });
   if (!lines.length) lines.push('no watch armed for this selection');
@@ -1514,7 +1649,7 @@ export function main(A = process.argv.slice(2)) {
       const detail = writeStatusDetail(at);
       const data = statusData(at, { version: argOf(A, '--version') || null, detailPath: detail });
       if (A.includes('--json')) console.log(JSON.stringify(data, null, 1));
-      else console.log((A.includes('--flags-only') ? flagsOnlyText(data) : summaryText(data)) + (detail ? '\ndetail: ' + detail : ''));
+      else console.log((A.includes('--flags-only') ? flagsOnlyText(data) : summaryText(data) + (tickLine(S.readJson(S.paths().tick)) ? '\n' + tickLine(S.readJson(S.paths().tick)) : '')) + (detail ? '\ndetail: ' + detail : ''));
       return 0;
     }
     if (cmd === 'held') {

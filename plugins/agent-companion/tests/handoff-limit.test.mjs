@@ -24,7 +24,7 @@ const turn = (id, ctx) => `${JSON.stringify({
 })}\n`;
 const user = (t) => `${JSON.stringify({ type: 'user', message: { role: 'user', content: t } })}\n`;
 const toolCall = (name, file, id = 'toolu_w1', ctx = 120000) => `${JSON.stringify({ type: 'assistant', requestId: `r_${id}`, message: { id: `m_${id}`, model: 'claude-sonnet-5-5', usage: { input_tokens: 5, cache_read_input_tokens: ctx - 1000, cache_creation_input_tokens: 1000 }, content: [{ type: 'tool_use', id, name, input: { file_path: file, content: 'x' } }] } })}\n`;
-const toolResult = (id, isError = false) => `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: isError, content: isError ? 'File has not been read yet' : 'ok' }] } })}\n`;
+const toolResult = (id, isError = false, text = 'File has not been read yet') => `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: isError, content: isError ? text : 'ok' }] } })}\n`;
 const bashCall = (command, id = 'toolu_b1') => `${JSON.stringify({ type: 'assistant', requestId: `r_${id}`, message: { id: `m_${id}`, model: 'claude-sonnet-5-5', usage: { input_tokens: 5, cache_read_input_tokens: 119000, cache_creation_input_tokens: 1000 }, content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] } })}\n`;
 const writeCall = (file) => toolCall('Write', file) + toolResult('toolu_w1');
 
@@ -426,7 +426,8 @@ test('handoffFileWritten: only a successful Write or Edit of a handoff .md count
       ['a Bash heredoc to a handoff file', bashCall('cat > /w/task-handoff.md <<EOF\nnotes\nEOF') + toolResult('toolu_b1'), true],
       ['a Bash append', bashCall("echo 'more' >> /w/task-handoff.md") + toolResult('toolu_b1'), true],
       ['a Bash tee -a', bashCall('printf x | tee -a "/w/out/task-handoff.md"') + toolResult('toolu_b1'), true],
-      ['a failed Bash write', bashCall('cat > /w/task-handoff.md <<EOF\nx\nEOF') + toolResult('toolu_b1', true), false],
+      ['a failed Bash write', bashCall('cat > /w/task-handoff.md <<EOF\nx\nEOF') + toolResult('toolu_b1', true, 'bash: /w/task-handoff.md: Permission denied'), false],
+      ['a Bash write whose later command failed', bashCall('cat > /w/task-handoff.md <<EOF\nx\nEOF\ngit rev-parse nosuchref') + toolResult('toolu_b1', true, 'fatal: Needed a single revision'), true],
       ['a Bash cat of a handoff file', bashCall('cat /w/task-handoff.md') + toolResult('toolu_b1'), false],
       ['a Bash write of another file', bashCall('echo x > /w/notes.md') + toolResult('toolu_b1'), false],
       ['nothing', user('go') + turn('r1', 1000), false],

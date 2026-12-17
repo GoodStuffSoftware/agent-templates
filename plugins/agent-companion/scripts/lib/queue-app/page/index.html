@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Resource queue</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body data-state="loading">
+<header class="top">
+  <h1>Resource queue</h1>
+  <p class="updated"><span id="live" class="live" aria-hidden="true"></span><span id="updated">Reading the queue...</span></p>
+</header>
+
+<div id="banner" class="banner" role="status" hidden></div>
+<p id="ctl-line" class="ctl-line muted small" data-mode="view"></p>
+
+<main id="main">
+  <section class="summary" aria-label="How full the machine is">
+    <div class="panel">
+      <h2>Box slots</h2>
+      <p id="box-text" class="big">Reading...</p>
+      <div id="box-bar" class="bar" role="img" aria-label="Box slots in use"></div>
+    </div>
+    <div class="panel">
+      <h2>Processor cores</h2>
+      <p id="cpu-text" class="big">Reading...</p>
+      <div id="cpu-bar" class="bar" role="img" aria-label="Processor cores busy"></div>
+      <p id="cpu-note" class="muted small"></p>
+    </div>
+    <div class="panel">
+      <h2>Named slots</h2>
+      <ul id="named" class="named"></ul>
+      <p id="named-empty" class="muted small">Reading...</p>
+    </div>
+  </section>
+
+  <p id="strip" class="strip" role="status" data-mode="room"><span id="strip-text">There is room: waiting jobs start when their slots are free.</span> <button id="strip-btn" class="btn strip-btn" type="button" hidden>Let them start again</button></p>
+
+  <div class="lists">
+    <section aria-labelledby="running-h">
+      <div class="sec-head"><h2 id="running-h">Running</h2><span id="running-count" class="count"></span><span class="hint">time since start</span></div>
+      <ul id="running" class="rows"></ul>
+      <p id="running-empty" class="empty">Reading the queue...</p>
+    </section>
+
+    <section aria-labelledby="waiting-h">
+      <div class="sec-head"><h2 id="waiting-h">Waiting</h2><span id="waiting-count" class="count"></span><span class="hint">time in line</span>
+        <span id="stop-ctl" class="stop-ctl" hidden>
+          <select id="stop-for" class="stop-for" aria-label="How long to stop new jobs"><option value="15">15 min</option><option value="60" selected>1 hour</option><option value="240">4 hours</option></select>
+          <button id="stop-btn" class="btn" type="button">Stop new jobs</button>
+        </span></div>
+      <ul id="waiting" class="rows"></ul>
+      <p id="waiting-empty" class="empty">Reading the queue...</p>
+    </section>
+
+    <section aria-labelledby="outside-h">
+      <details id="outside" class="outside">
+        <summary class="sec-head"><h2 id="outside-h">Outside the queue</h2><span id="outside-count" class="count"></span><span class="hint">what else uses the machine</span></summary>
+        <p id="outside-line" class="outside-line">Reading what runs outside the queue...</p>
+        <p id="outside-error" class="outside-error" hidden></p>
+        <p id="end-why" class="end-why" hidden></p>
+        <ul id="groups" class="rows groups"></ul>
+      </details>
+    </section>
+  </div>
+</main>
+</body>
+</html>

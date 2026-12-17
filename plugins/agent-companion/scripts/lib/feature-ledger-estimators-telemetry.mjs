@@ -28,7 +28,7 @@
 //   projectTierGuardrail : telemetry.spawns, telemetry.reviewVerdicts
 //
 // Units: read_cap uses keptOutUnits() from feature-ledger-units.mjs (a leaf module; the lib imports this file, so it must not import the lib).
-import { keptOutUnits, median } from './feature-ledger-units.mjs';
+import { keptOutUnits, median, R_RATE } from './feature-ledger-units.mjs';
 
 const CHARS_PER_LINE = 54.2; // same constant savingEvents() uses for read_budget
 const t = (s) => { const n = Date.parse(s || ''); return Number.isFinite(n) ? n : null; };
@@ -138,10 +138,41 @@ export function projectTierGuardrail(telemetry) {
   return { high_risk_unreviewed: n };
 }
 
+// ---- notice_hold ---------------------------------------------------------------------------------------------
+// A held paused-worker notice (telemetry/notice-hold.jsonl, kind 'hold') starts no model turn, so the lead's whole context (the row's
+// contextTokens) is not re-read once: contextTokens at the cache-read price. The text handed over later is NOT taken off here:
+// it carries its own marker ("Notices held earlier ...", see the injection markers in feature-ledger-lib.mjs), so the ledger already
+// charges it as a cost there, and subtracting it again would count it twice. The counts and token figures are measured; the pricing
+// makes it a priced estimate, because the turn the notice would have started is never seen.
+export function noticeHoldEvents({ scan, telemetry }) {
+  const rows = arr(telemetry.noticeHold);
+  const out = [];
+  for (const r of rows) {
+    if (r.kind !== 'hold' || !Number.isFinite(r.contextTokens)) continue;
+    const e = { feature: 'notice_hold', sid: r.session_id, project: projOf(scan, r.session_id), saving: (r.contextTokens * R_RATE) / 1e6 };
+    out.push(e);
+  }
+  return out;
+}
+
+// The counts the ledger prints beside the row: held, let through by reason, texts handed over, texts dropped or never confirmed.
+export function noticeHoldStats(telemetry) {
+  const n = (r) => (Number.isFinite(r.count) ? r.count : 1);
+  const s = { held: 0, let_through: {}, handed_over: 0, confirmed: 0, dropped: 0, repeated: 0 };
+  for (const r of arr(telemetry?.noticeHold)) {
+    if (r.kind === 'hold') s.held++;
+    else if (r.kind === 'let-through') { const w = r.why || 'other'; s.let_through[w] = (s.let_through[w] || 0) + 1; }
+    else if (r.kind === 'handover') { s.handed_over += n(r); s.repeated += Number(r.repeated) || 0; }
+    else if (r.kind === 'confirmed') s.confirmed += n(r);
+    else if (r.kind === 'dropped') s.dropped += n(r);
+  }
+  return s;
+}
+
 // ---- entry point -----------------------------------------------------------------------------------------------
 export function savingEventsExtra({ scan, telemetry }) {
   const tel = telemetry || {};
-  return [...apiBudgetEvents({ scan, telemetry: tel }), ...readCapEvents({ scan, telemetry: tel }), ...projectTierEvents({ scan, telemetry: tel })];
+  return [...apiBudgetEvents({ scan, telemetry: tel }), ...readCapEvents({ scan, telemetry: tel }), ...noticeHoldEvents({ scan, telemetry: tel }), ...projectTierEvents({ scan, telemetry: tel })];
 }
 
 // ---- benefit filters (E1 `benefit.source.where`) -----------------------------------------------------------------

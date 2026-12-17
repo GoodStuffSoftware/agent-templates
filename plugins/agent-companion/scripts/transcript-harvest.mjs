@@ -63,6 +63,7 @@
 //   node transcript-harvest.mjs --churn               # session-churn.jsonl aggregate only (see lib/session-churn.mjs)
 
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { unreadNote } from './lib/read-lines.mjs';
 import { join, dirname, resolve } from 'node:path';
 import { dataDir } from '../hooks/lib/context.mjs';
 import {
@@ -117,14 +118,20 @@ if (args.values['--since']) {
 if (args.flags.has('--churn')) {
   const churn = await import('./lib/session-churn.mjs');
   const { rows, stats } = await churn.scanChurn();
-  const merged = churn.mergeChurnRows(churn.readChurnRows(), rows);
-  churn.writeChurnRows(merged);
+  const unreadChurn = unreadNote(stats.unread);
+  const oldUnread = [];
+  const old = churn.readChurnRows(undefined, { unread: oldUnread });
+  // An unreadable history file is left alone: writing now would drop the older rows it holds.
+  if (!oldUnread.length) churn.writeChurnRows(churn.mergeChurnRows(old, rows));
   const churning = rows.filter((r) => churn.churnReasons(r).length).length;
   const cap = [
-    stats.dropped ? `${stats.dropped} older transcript(s) dropped by the file/byte cap` : '',
-    stats.timedOut ? `${stats.unscanned} left unscanned by the time cap` : '',
+    stats.scope?.sentence || '',
+    stats.timedOut ? 'stopped at the time limit' : '',
   ].filter(Boolean).join(', ');
-  console.log(`transcript-harvest --churn: ${stats.scanned}/${stats.found} transcript(s) scanned, newest first${cap ? ` (${cap})` : ''}; ${rows.length} session-day row(s), ${churning} over a threshold; wrote ${churn.churnFile()}`);
+  console.log(`transcript-harvest --churn: ${stats.scanned}/${stats.found} transcript(s) scanned, newest first${cap ? ` (${cap})` : ''}; ${rows.length} session-day row(s), ${churning} over a threshold; ${oldUnread.length ? "did not write" : "wrote"} ${churn.churnFile()}`);
+  if (unreadChurn) console.log(`  ${unreadChurn}`);
+  if (stats.spawnsUnread) console.log('  review_rounds and writer_spawns rest on spawns.jsonl, which was not read: they are missing from these rows');
+  if (oldUnread.length) console.log(`  ${unreadNote(oldUnread)}; session-churn.jsonl was not rewritten, so its older rows stay as they are`);
   process.exit(0);
 }
 
@@ -179,6 +186,7 @@ async function scanFile(file, stats, onSummary) {
     }
   } finally {
     stats.bytesRead += fileStats.bytes || 0;
+    if (fileStats.failed) stats.unread.push({ file: file.path, why: fileStats.failed });
   }
 }
 
@@ -199,6 +207,7 @@ const stats = {
   filesScanned: 0,
   totalCandidates: candidates.length,
   bytesRead: 0,
+  unread: [],
   summaries: [],
   startedAt: Date.now(),
 };
@@ -258,13 +267,14 @@ if (statsOnly) {
   console.log(`  bytes read        : ${stats.bytesRead} (${(stats.bytesRead / (1024 * 1024)).toFixed(1)} MB)`);
   console.log(`  summaries found   : ${stats.summaries.length}${stats.summaries.length >= limit && limit !== Infinity ? ' (stopped: --limit reached)' : ''}`);
   console.log(`  elapsed           : ${(elapsedMs / 1000).toFixed(2)}s`);
+  if (unreadNote(stats.unread)) console.log(`  not read          : ${unreadNote(stats.unread)}`);
   process.exit(0);
 }
 
 // --- Write the digest ---------------------------------------------------
 
 if (stats.summaries.length === 0) {
-  console.log(`transcript-harvest: no compaction summaries found (scanned ${stats.filesScanned} transcript(s), ${(elapsedMs / 1000).toFixed(2)}s). Nothing written.`);
+  console.log(`transcript-harvest: no compaction summaries found (scanned ${stats.filesScanned} transcript(s), ${(elapsedMs / 1000).toFixed(2)}s${unreadNote(stats.unread) ? `; ${unreadNote(stats.unread)}` : ''}). Nothing written.`);
   process.exit(0);
 }
 
@@ -298,6 +308,7 @@ const header = [
   `Summaries found: ${stats.summaries.length}${stats.summaries.length >= limit && limit !== Infinity ? ' (--limit reached; more may exist)' : ''}`,
   `Bytes read: ${stats.bytesRead} (${(stats.bytesRead / (1024 * 1024)).toFixed(1)} MB)`,
   `Elapsed: ${(elapsedMs / 1000).toFixed(2)}s`,
+  ...(unreadNote(stats.unread) ? [`Not read: ${unreadNote(stats.unread)}`] : []),
   '',
   '**This digest was written by transcript-harvest.mjs. It is a review aid, not a',
   'memory file, and this script never writes to a memory/ directory.** Every',
@@ -340,12 +351,14 @@ writeFileSync(jsonPath, JSON.stringify({
   filesScanned: stats.filesScanned,
   totalCandidates: stats.totalCandidates,
   bytesRead: stats.bytesRead,
+  unreadFiles: stats.unread,
   elapsedMs,
   note: 'Review aid only — model-written recollections, not primary sources. Never written as a memory file.',
   summaries: stats.summaries,
 }, null, 2), 'utf8');
 
 console.log(`transcript-harvest: wrote ${stats.summaries.length} summar${stats.summaries.length === 1 ? 'y' : 'ies'} from ${stats.filesScanned} transcript(s) (${(elapsedMs / 1000).toFixed(2)}s)`);
+if (unreadNote(stats.unread)) console.log(`  ${unreadNote(stats.unread)}`);
 console.log(`  digest: ${mdPath}`);
 console.log(`  json  : ${jsonPath}`);
 console.log('Next: read the digest, verify anything worth keeping, then propose it through the normal memory-writing path (do not copy it in directly).');

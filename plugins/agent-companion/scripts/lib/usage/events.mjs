@@ -21,16 +21,16 @@
 // loadEventSources(root) wires the file-backed ones, reading only below `root`.
 
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { floorHour } from './days.mjs';
 import { settingInstant, readJournal, JOURNAL_FILE } from '../../../hooks/lib/settings-journal.mjs';
 import { configFilePath } from '../../../hooks/lib/context.mjs';
 import { gitClean } from '../git-env.mjs';
+import { readLinesCounted } from '../read-lines.mjs';
 
 export const CONFIG_JOURNAL_FILE = 'usage-config-digests.jsonl';
 export const EVENT_KINDS = ['rollout', 'decision', 'release', 'cli', 'setting', 'tag', 'config'];
-const MAX_JSONL_BYTES = 32 * 1024 * 1024;
 
 const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?Z)?$/;
 const val = (x) => (typeof x === 'function' ? x() : x);
@@ -205,13 +205,15 @@ export function configChangeMs(rows, scenario) {
 
 // -------------------------------------------------------------- file-backed sources --
 
-function readJsonl(file) {
-  try {
-    if (statSync(file).size > MAX_JSONL_BYTES) return [];
-    return readFileSync(file, 'utf8').split('\n').filter((l) => l[0] === '{').flatMap((l) => {
-      try { return [JSON.parse(l)]; } catch { return []; }
-    });
-  } catch { return []; }
+// A missing file is no rows. A file that cannot be read to its end adds { file, why } to `unread` (when given); the rows read before the error stand.
+function readJsonl(file, unread = null) {
+  // 0.36.21: no size limit (spawns.jsonl passed the old 32 MiB cap and was read as empty); line by line, so a big file costs no big string.
+  const out = [];
+  for (const l of readLinesCounted(file, { unread })) {
+    if (l[0] !== '{') continue;
+    try { out.push(JSON.parse(l)); } catch { /* torn or corrupt line */ }
+  }
+  return out;
 }
 
 function readJsonFile(file) {
@@ -239,7 +241,7 @@ export function makeGitTagTime(environment = {}, { git = gitClean } = {}) {
  * telemetry/settings-changes.jsonl, config/decision-register.json and state/usage-config-digests.jsonl.
  * Every file is read lazily, once, and only when a reference needs it. Nothing is written.
  */
-export function loadEventSources(root, { environment = {}, git } = {}) {
+export function loadEventSources(root, { environment = {}, git, unread = null } = {}) {
   const memo = {};
   const once = (k, fn) => () => (k in memo ? memo[k] : (memo[k] = fn()));
   const rolloutTable = once('rollout', () => {
@@ -251,9 +253,9 @@ export function loadEventSources(root, { environment = {}, git } = {}) {
   return {
     rolloutMs: (id) => (Object.prototype.hasOwnProperty.call(rolloutTable(), id) ? rolloutTable()[id] : null),
     decisions: once('decisions', () => { const r = readJsonFile(join(root, 'config', 'decision-register.json')); return isObj(r) && Array.isArray(r.decisions) ? r.decisions : []; }),
-    spawnRows: once('spawns', () => readJsonl(join(root, 'telemetry', 'spawns.jsonl'))),
+    spawnRows: once('spawns', () => readJsonl(join(root, 'telemetry', 'spawns.jsonl'), unread)),
     settingsRows: once('settings', () => readJournal(join(root, 'telemetry', JOURNAL_FILE))),
-    configRows: once('config', () => readJsonl(join(root, 'state', CONFIG_JOURNAL_FILE))),
+    configRows: once('config', () => readJsonl(join(root, 'state', CONFIG_JOURNAL_FILE), unread)),
     cliVersions: [],
     tagTimeMs: makeGitTagTime(environment, { git }),
   };

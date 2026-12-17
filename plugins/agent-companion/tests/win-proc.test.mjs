@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn as spawnChild } from 'node:child_process';
 import {
-  AC_PROC_SOURCE, parseRows, toProcessTable, ensureHelper, helperPath, resetHelperState, sharedSnapshot, startHelper, snapOnce, sourceHash, jobPidsOnce, makeJobMeter,
+  AC_PROC_SOURCE, parseRows, toProcessTable, ensureHelper, helperPath, resetHelperState, sharedSnapshot, startHelper, snapOnce, sourceHash, jobPidsOnce, makeJobMeter, setHelperClock, nativeFallbackReason,
 } from '../scripts/lib/win-proc.mjs';
 import { parseWinJson } from '../scripts/lib/reaper.mjs';
 import { processTable, listeningPorts, nativeSamplerOn } from '../scripts/lib/resource-rules.mjs';
@@ -358,6 +358,53 @@ test('live: a second helper lists the members of a job another helper made (Wind
   } finally { kid.kill(); owner.close(); resetHelperState(); }
 });
 
+test('live: keepMembers takes kill-on-close off the holder\'s own Node job once; the holder\'s child then outlives it (Windows only)', { skip: !WIN }, async () => {
+  resetHelperState();
+  const env = { ...process.env, AGENT_COMPANION_STATE_DIR: tmp('wp-keep-') };
+  const exe = ensureHelper({ env });
+  if (!exe) { resetHelperState(); return; } // no csc here: the fallback is covered above
+  // the holder starts one non-detached child, which makes libuv's job (kill on close) with the holder in it
+  const holder = spawnChild(process.execPath, ['-e', "const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true }); console.log(c.pid); setInterval(() => {}, 1000)"], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  const helper = startHelper({ env });
+  let kidPid = 0;
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+  try {
+    kidPid = await new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('the holder never reported its child')), 15_000);
+      holder.stdout.on('data', (d) => { buf += d; const n = Number(buf.trim()); if (n > 0 && /\n/.test(buf)) { clearTimeout(timer); resolve(n); } });
+      holder.on('exit', () => { clearTimeout(timer); reject(new Error('the holder ended early')); });
+    });
+    const first = await helper.keepMembers(holder.pid);
+    assert.deepEqual(first, { ok: true, cleared: 1 });
+    const second = await helper.keepMembers(holder.pid);
+    assert.deepEqual(second, { ok: true, cleared: 0 }, 'nothing left to clear');
+    const gone = new Promise((resolve) => holder.on('exit', resolve));
+    holder.kill();
+    await gone;
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(alive(kidPid), true, 'the holder\'s child outlives the holder');
+    const none = await helper.keepMembers(2_000_000_000);
+    assert.equal(none?.ok, false, 'no such process: a named reason, nothing cleared');
+  } finally {
+    try { holder.kill(); } catch { /* gone */ }
+    if (kidPid > 0) { try { process.kill(kidPid); } catch { /* gone */ } }
+    helper.close(); resetHelperState();
+  }
+});
+
+test('the helper source clears only the kill-on-close bit, on a job with libuv\'s flags that holds the wrapper', () => {
+  assert.match(AC_PROC_SOURCE, /a\[0\] == "keepmembers" && a\.Length == 2/);
+  assert.match(AC_PROC_SOURCE, /LIBUV_JOB_FLAGS = 0x3000/);
+  assert.match(AC_PROC_SOURCE, /JOB_LIMIT_KILL_ON_CLOSE = 0x2000/);
+  const body = /static string KeepMembers[\s\S]*?\n    \}\n/.exec(AC_PROC_SOURCE)?.[0] ?? '';
+  assert.ok(body.length > 200, 'found KeepMembers');
+  assert.match(body, /\(flags & LIBUV_JOB_FLAGS\) != LIBUV_JOB_FLAGS\) continue/);
+  assert.match(body, /IsProcessInJob\(p, h, out member\) \|\| !member\) continue/);
+  assert.match(body, /flags & ~JOB_LIMIT_KILL_ON_CLOSE/);
+  assert.doesNotMatch(body, /JOB_OBJECT_TERMINATE|TerminateJobObject|TerminateProcess/);
+});
+
 // ---------------------------------------------------------------- jobrate (ADR 0015): the meter's setRate
 
 const rateHelper = (replies) => {
@@ -407,4 +454,53 @@ test('setRate: a refused or unanswered request is a value with its reason, keeps
   await old.start();
   assert.equal((await old.setRate({ weight: 1 })).ok, false);
   assert.equal((await makeJobMeter(null, { name: 'x' }).setRate({ weight: 1 })).ok, false);
+});
+
+// ---------------------------------------------------------------- the helper is tried again after a growing pause
+
+test('after repeated failures the helper is tried again after a pause that grows to 5 minutes, one new process per try, and a good answer ends the pause', async () => {
+  resetHelperState();
+  const clock = { t: 1_000_000 };
+  setHelperClock(() => clock.t);
+  const { env } = winEnv();
+  const exe = helperPath(env);
+  mkdirSync(join(exe, '..'), { recursive: true });
+  writeFileSync(exe, 'MZ');
+  const spawned = [];
+  const stand = (reply) => () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.kill = () => {}; child.pid = 100 + spawned.length;
+    child.stdin.on('data', () => child.stdout.write(`${reply}\n`));
+    spawned.push(child);
+    return child;
+  };
+  const start = (reply) => startHelper({ env, ensureOpts: { platform: 'win32' }, spawn: stand(reply) });
+  const failOnce = async () => { const h = start('{"error":"boom"}'); assert.ok(h, 'a new helper process was started'); await h.snap(); h.close(); };
+  // three bad answers in a row: the helper is given up for a pause
+  for (let i = 0; i < 3; i += 1) await failOnce();
+  assert.equal(spawned.length, 3);
+  assert.equal(start('{"ok":true}'), null, 'inside the pause nothing is started');
+  assert.equal(spawned.length, 3);
+  assert.match(nativeFallbackReason() ?? '', /next try/);
+  clock.t += 4_900;
+  assert.equal(start('{"ok":true}'), null);
+  clock.t += 200; // 5 s since the last failure
+  await failOnce(); // one new process, and it failed again
+  assert.equal(spawned.length, 4);
+  clock.t += 9_000;
+  assert.equal(start('{"ok":true}'), null, 'the pause has doubled');
+  assert.equal(spawned.length, 4);
+  // many failures: the pause stops growing at 5 minutes
+  for (let i = 0; i < 12; i += 1) { clock.t += 400_000; await failOnce(); }
+  clock.t += 299_000;
+  assert.equal(start('{"ok":true}'), null);
+  clock.t += 2_000;
+  const good = start('{"ok":true}');
+  assert.ok(good, 'tried again after at most 5 minutes');
+  assert.deepEqual(await good.self(), { ok: true });
+  assert.equal(good.dead, false);
+  const again = start('{"ok":true}');
+  assert.ok(again, 'a good answer cleared the failures');
+  again.close(); good.close();
+  resetHelperState();
 });

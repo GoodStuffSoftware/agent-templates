@@ -84,23 +84,12 @@ export async function grepContext(p) {
     } finally { h.closeQuiet(db); }
   } catch { return ''; }
 }
-// Code-graph nudge (lib/code-graph-nudge.mjs, opt-in): context only, never a deny. Off costs one option read. While the code index is on, a repo listed in
-// code_index_projects gets no code-graph output (the code index wins); the guard imports nothing while code_graph is off.
-export async function codeGraphUnlessIndexed(p) {
-  try {
-    if (String(opt('code_graph', 'off')).trim().toLowerCase() !== 'nudge') return '';
-    const { indexActiveFor } = await import('./lib/code-index-hook.mjs');
-    if (indexActiveFor(p?.cwd)) return '';
-    const { codeGraphBeforeTool } = await import('./lib/code-graph-nudge.mjs');
-    return await codeGraphBeforeTool(p);
-  } catch { return ''; }
-}
 if (IS_MAIN) try {
   const p = readStdin();
   // Knowledge action triggers (lib/knowledge-hook.mjs, docs/KNOWLEDGE.md section B): runs for the lead too, so the lead's early exit is below it.
   const kd = await knowledgeBeforeTool(p);
-  // Code-graph nudge (guarded: not for a repo in code_index_projects) and code index definitions for a definition-shaped Grep: context only, never a deny.
-  const cg = [await codeGraphUnlessIndexed(p), await grepContext(p)].filter(Boolean).join('\n');
+  // Code index definitions for a definition-shaped Grep: context only, never a deny.
+  const cg = await grepContext(p);
   if (!callerIsSubagent(p)) {
     if (kd.deny) deny(kd.deny);
     const leadContext = [kd.context, cg].filter(Boolean).join('\n');

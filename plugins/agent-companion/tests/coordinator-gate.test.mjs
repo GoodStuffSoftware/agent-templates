@@ -4,13 +4,15 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, decisionOf, readJsonl, PLUGIN_ROOT } from './helpers.mjs';
 import {
   tagOf, TAGS, DENY_REASON, modeFrom, sessionRecord, parentOf, resolveTargetSession, sessionForAddress, STANDING_RULE_TEXT,
+  lookupRecord, recordFiles, LOOKUP_BUDGET,
 } from '../hooks/lib/coordinator-gate.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
+import { stateFile } from '../hooks/lib/context.mjs';
 
 const COORD = 'local_orchard-coord-0001'; // the coordinator
 const CHILD = 'local_orchard-child-0002'; // started by COORD
@@ -391,4 +393,153 @@ test('rule: it is two lines, short, and inside the standing-rules budget alongsi
   const rendered = renderRules(all, { maxChars: 3000 });
   assert.ok(!/more rules? dropped/.test(rendered), 'nothing is dropped at the shipped budget');
   assert.match(defaultRules().find((r) => r.id === 'child-coordinator-messages').note, /^Origin: /);
+});
+
+// ---- the lookup budget ----------------------------------------------------------------------------------
+// Time is never measured: the budgets are counted in files read, and the clock is a fake that only moves when a test says so.
+
+const LONG_AGO = new Date('2026-01-01T00:00:00Z');
+// `n` small records that name nobody we ask for, all older than anything the world() wrote.
+function filler(w, n) {
+  for (let i = 0; i < n; i++) {
+    const p = join(w.sessions, `local_filler-${String(i).padStart(5, '0')}.json`);
+    writeFileSync(p, JSON.stringify({ sessionId: `local_filler-${i}`, cliSessionId: `cli-filler-${i}` }));
+    utimesSync(p, LONG_AGO, new Date(LONG_AGO.getTime() + i * 1000));
+  }
+}
+const countingRead = () => { const f = (p, enc) => { f.n += 1; return readFileSync(p, enc); }; f.n = 0; return f; };
+function withRoot(w, fn) {
+  const prev = process.env.AGENT_COMPANION_CODE_SESSIONS_DIR;
+  process.env.AGENT_COMPANION_CODE_SESSIONS_DIR = join(w.fx.dir, 'code-sessions');
+  try { return fn(); } finally { if (prev === undefined) delete process.env.AGENT_COMPANION_CODE_SESSIONS_DIR; else process.env.AGENT_COMPANION_CODE_SESSIONS_DIR = prev; }
+}
+
+test('budget: 2000 records and an unknown id: few files are read and the answer is unknown, cached for two minutes', () => {
+  const w = world();
+  try {
+    filler(w, 2000);
+    withRoot(w, () => {
+      const read = countingRead();
+      assert.equal(parentOf('cli-not-yet-written', { now: 1_000_000, budget: { read } }), null);
+      assert.ok(read.n > 0 && read.n <= LOOKUP_BUDGET.maxFiles, `read ${read.n} files, at most ${LOOKUP_BUDGET.maxFiles}`);
+      const cache = JSON.parse(readFileSync(stateFile('coordinator-parent.json'), 'utf8'));
+      assert.equal(cache['cli-not-yet-written'].parent, null);
+      const again = countingRead();
+      assert.equal(parentOf('cli-not-yet-written', { now: 1_000_000 + 60_000, budget: { read: again } }), null);
+      assert.equal(again.n, 0, 'remembered for a minute: nothing read');
+      parentOf('cli-not-yet-written', { now: 1_000_000 + 3 * 60_000, budget: { read: again } });
+      assert.ok(again.n > 0, 'looked up again after two minutes');
+    });
+  } finally { w.fx.cleanup(); }
+});
+
+test('budget: a known child among the newest records is found with its parent, in a folder bigger than the file budget', () => {
+  const w = world();
+  try {
+    filler(w, 2000);
+    withRoot(w, () => {
+      const read = countingRead();
+      assert.equal(parentOf(CHILD_CLI, { now: 1000, budget: { read } }), COORD);
+      assert.ok(read.n <= 5, `found among the first few files (${read.n} read)`);
+    });
+  } finally { w.fx.cleanup(); }
+});
+
+test('budget: the newest record wins after sorting, not the first one the walk meets', () => {
+  const w = world();
+  try {
+    const dup = (name, parent, when) => {
+      const p = join(w.sessions, name);
+      writeFileSync(p, JSON.stringify({ sessionId: name.slice(0, -5), cliSessionId: 'cli-twice', spawnedFrom: { sessionId: parent } }));
+      utimesSync(p, when, when);
+    };
+    filler(w, 60);
+    dup('local_a-old.json', 'local_old-parent', new Date(Date.now() + 3600_000)); // sorts first by name, older
+    dup('local_z-new.json', 'local_new-parent', new Date(Date.now() + 7200_000));
+    const root = join(w.fx.dir, 'code-sessions');
+    assert.equal(lookupRecord('cli-twice', root, { maxFiles: 2 }).rec.parent, 'local_new-parent');
+    assert.equal(recordFiles(root).indexOf(join(w.sessions, 'local_z-new.json')) < recordFiles(root).indexOf(join(w.sessions, 'local_a-old.json')), true, 'newer first in the list');
+  } finally { w.fx.cleanup(); }
+});
+
+test('budget: the millisecond limit ends the search too (fake clock), and the file limit counts only files read', () => {
+  const w = world();
+  try {
+    filler(w, 300);
+    const root = join(w.fx.dir, 'code-sessions');
+    let t = 0;
+    const read = countingRead();
+    const r = lookupRecord('cli-nobody', root, { maxMs: 1000, clock: () => (t += 1), read }); // 1 ms per look at the clock
+    assert.equal(r.rec, null);
+    assert.equal(r.spent, null, 'a short folder is searched to its end: that is "no record", not "unknown"');
+    t = 0;
+    const slow = lookupRecord('cli-nobody', root, { maxMs: 400, clock: () => (t += 1), read: countingRead() });
+    assert.ok(slow.spent && slow.spent.files < 300, `cut short after ${slow.spent && slow.spent.files} files`);
+    t = 0;
+    const inWalk = lookupRecord('cli-nobody', root, { maxMs: 100, clock: () => (t += 1), read: countingRead() });
+    assert.deepEqual(inWalk.spent && inWalk.spent.files, 0, 'out of time while listing: nothing read, answer unknown');
+    const capped = lookupRecord('cli-nobody', root, { maxFiles: 7, read: countingRead() });
+    assert.equal(capped.spent.files, 7);
+  } finally { w.fx.cleanup(); }
+});
+
+// ---- the session-start matching ---------------------------------------------------------------------------
+
+test('start: a gate that throws, or one that spends the shared budget, silences only the rules behind it', async () => {
+  const w = world();
+  try {
+    const { matchRules, gateSatisfied } = await import('../hooks/lib/rules.mjs');
+    const ids = (extra = {}) => matchRules({ scope: 'session-start', sessionId: CHILD_CLI, assumeChild: true, ...extra }).map((r) => r.id);
+    const base = ids();
+    assert.ok(base.includes('child-coordinator-messages'), 'the child rule is in the plain list');
+    const others = base.filter((id) => id !== 'child-coordinator-messages');
+    assert.ok(others.length > 3, 'and so are other rules');
+
+    const slow = [];
+    const thrower = (g, ...rest) => { if (g === 'child_session') throw new Error('boom'); return gateSatisfied(g, ...rest); };
+    assert.deepEqual(ids({ gate: thrower, slow }), others, 'every other rule, in the same order');
+    assert.deepEqual(slow, [], 'a throw is not a budget row');
+
+    // The child_session gate takes longer than the whole shared budget: the next slow gate is not asked at all.
+    let now = 0;
+    const asked = [];
+    const hog = (g, ...rest) => { asked.push(g); if (g === 'child_session') now += 10_000; return gateSatisfied(g, ...rest); };
+    const got = ids({ gate: hog, clock: () => now, slow });
+    assert.ok(!asked.includes('cloud-test-runners'), 'out of budget: that gate never ran');
+    assert.deepEqual(slow.map((s) => [s.gate, s.files]), [['cloud-test-runners', 0]]);
+    assert.ok(slow[0].ms >= 10_000);
+    assert.deepEqual(got, base.filter((id) => !id.startsWith('cloud-test')), 'only the rules behind the skipped gate are gone');
+  } finally { w.fx.cleanup(); }
+});
+
+test('start: a records lookup cut short by its budget is reported once with its files, and its rule stays silent', async () => {
+  const w = world();
+  try {
+    const { matchRules } = await import('../hooks/lib/rules.mjs');
+    filler(w, 50);
+    const slow = [];
+    const gate = (g, sid, ...rest) => {
+      const budget = rest[rest.length - 1]; // the shared { until, clock } object the matching hands every slow gate
+      return g === 'child_session' && !!withRoot(w, () => parentOf('cli-not-written-yet', { now: 1, budget: Object.assign(budget, { maxFiles: 3 }) }));
+    };
+    const got = matchRules({ scope: 'session-start', sessionId: 'cli-not-written-yet', gate, slow }).map((r) => r.id);
+    assert.ok(!got.includes('child-coordinator-messages'));
+    assert.equal(slow.length, 1);
+    assert.equal(slow[0].gate, 'child_session');
+    assert.equal(slow[0].files, 3);
+    assert.ok(Number.isInteger(slow[0].ms));
+  } finally { w.fx.cleanup(); }
+});
+
+// ---- the send gate with many records ----------------------------------------------------------------------
+
+test('send gate: an untagged message of a child whose record is among the newest is still blocked, with 500 older records', () => {
+  const w = world();
+  try {
+    filler(w, 500);
+    const r = w.send({ tool_input: { to: COORD, message: 'still working on it' } });
+    assert.equal(decisionOf(r.json), 'deny');
+    const ok = w.send({ tool_input: { to: COORD, message: 'DONE: finished' } });
+    assert.equal(ok.stdout.trim(), '');
+  } finally { w.fx.cleanup(); }
 });

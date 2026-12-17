@@ -373,7 +373,7 @@ Written by `hooks/coordinator-gate.mjs` (option `coordinator_message_gate`, 0.31
 | `agent_type` | string \| absent | the payload's `agent_type`; absent on a main-thread call, which carries none |
 | `agent_id` | string \| absent | the payload's `agent_id`, present only on a row written for a subagent's own call (0.31.35), so a test probe's rows can be told apart from a lead's |
 | `tool_name` | string \| null | the tool the call was for (`Agent`, `Bash`, …) |
-| `guard` | string | `delegation`, `fit`, `warrant`, `premium-cap`, `foreground`, `inherit` (`inherit_guard: block`), `review-recursion` (a reviewer spawning a reviewer, `review_recursion_guard`), `type-required` (a ladder-rung spawn with no `TYPE:`, `WEIGHT:` or `KIND:` line, `type_line_required`), or `python-stdin` (a Bash call that would start Python reading its program from a NUL stdin, `python_stdin_guard`; `outcome: "warn"` in warn mode; `detail` is the command text, cut with the rest at 300 chars), `push-delete` (a Bash or PowerShell `git push` that deletes remote refs without `# guard-ack: destructive-git`; `detail` is the command text), `opus-code-edit` (0.31.61: an Opus subagent declaring `ROLE: operate` or `other` tried to Write or Edit a code file in a git repo; `opus_writer_policy`; `detail` is the path), or `worker-wait` (a subagent's repeat sleep, poll or watch loop within `worker_wait_repeat_window_minutes` of its previous match, `worker_wait_guard: deny-repeat`; `detail` names the match kind and the window, not the command), `kill-by-name` (a Bash or PowerShell call that kills processes by image name: `taskkill` without `/PID` or with `/IM`, `pkill`, `killall`, `Stop-Process -Name`, and the like, `kill_by_name_guard`; `outcome: "warn"` in warn mode; `detail` is the command text, cut at 300 chars), `plugin-uninstall` (`claude plugin uninstall`, `remove` or `rm` in any wrapper; no switch; `detail` is the command text), `routing-autofix` (0.31.35, `project_route_guard`; also carries `subagent_type`, `declared_type`, `from_model`, `to_model`; `outcome` `autofix` when a project agent pinned to Opus was silently rewritten to the table's model for its `TYPE:`, `warn` in warn mode, `untyped` when the brief had no usable `TYPE:` and was left alone; `detail` names the agent, the type and the models), `redo-alert` (0.31.35: the redo note went out on a spawn; `outcome: "note"`; `detail` is the count of earlier close matches, the `TYPE` and the spawn's agent type and name), `gh-watch` (0.36.16, `gh_watch_guard`: a second `gh run watch` or `gh pr checks --watch` on a target another call is already watching, or two watches of one target in one command; `detail` names which, never the command), `poll-guard` (0.31.61: the advisory poll-guard fired on a subagent wait loop; `outcome: "warn"`), `resume-guard` (0.31.61: the resume guard fired; `outcome: "warn"`), or `env-dump` (a bulk environment dump or the printing of a secret-named variable, `env_dump_guard`; `outcome: "warn"` in warn mode; `detail` is the kind and the program word only, such as `secret: echo`: not the command, no inline literal and never an environment value) |
+| `guard` | string | `delegation`, `fit`, `warrant`, `premium-cap`, `foreground`, `inherit` (`inherit_guard: block`), `review-recursion` (a reviewer spawning a reviewer, `review_recursion_guard`), `type-required` (a ladder-rung spawn with no `TYPE:`, `WEIGHT:` or `KIND:` line, `type_line_required`), or `python-stdin` (a Bash call that would start Python reading its program from a NUL stdin, `python_stdin_guard`; `outcome: "warn"` in warn mode, `"rewrite"` when an empty heredoc on `python3 -` was corrected to `python3 -c ''` instead of refused; `detail` is the command text, cut with the rest at 300 chars), `push-delete` (a Bash or PowerShell `git push` that deletes remote refs without `# guard-ack: destructive-git`; `detail` is the command text), `opus-code-edit` (0.31.61: an Opus subagent declaring `ROLE: operate` or `other` tried to Write or Edit a code file in a git repo; `opus_writer_policy`; `detail` is the path), or `worker-wait` (a subagent's repeat sleep, poll or watch loop within `worker_wait_repeat_window_minutes` of its previous match, `worker_wait_guard: deny-repeat`; `detail` names the match kind and the window, not the command), `kill-by-name` (a Bash or PowerShell call that kills processes by image name: `taskkill` without `/PID` or with `/IM`, `pkill`, `killall`, `Stop-Process -Name`, and the like, `kill_by_name_guard`; `outcome: "warn"` in warn mode; `detail` is the command text, cut at 300 chars), `plugin-uninstall` (`claude plugin uninstall`, `remove` or `rm` in any wrapper; no switch; `detail` is the command text), `routing-autofix` (0.31.35, `project_route_guard`; also carries `subagent_type`, `declared_type`, `from_model`, `to_model`; `outcome` `autofix` when a project agent pinned to Opus was silently rewritten to the table's model for its `TYPE:`, `warn` in warn mode, `untyped` when the brief had no usable `TYPE:` and was left alone; `detail` names the agent, the type and the models), `redo-alert` (0.31.35: the redo note went out on a spawn; `outcome: "note"`; `detail` is the count of earlier close matches, the `TYPE` and the spawn's agent type and name), `gh-watch` (0.36.16, `gh_watch_guard`: a second `gh run watch` or `gh pr checks --watch` on a target another call is already watching, or two watches of one target in one command; `detail` names which, never the command), `poll-guard` (0.31.61: the advisory poll-guard fired on a subagent wait loop; `outcome: "warn"`), `resume-guard` (0.31.61: the resume guard fired; `outcome: "warn"`), or `env-dump` (a bulk environment dump or the printing of a secret-named variable, `env_dump_guard`; `outcome: "warn"` in warn mode; `detail` is the kind and the program word only, such as `secret: echo`: not the command, no inline literal and never an environment value) |
 | `outcome` | string | `deny`, `autofix`, `untyped` or `note` for the guards named above, or `warn` for a `delegation_guard: warn` firing (the guard matched and did not stop the call). A consumer counting blocked calls filters on `deny`; any row proves the guard still fires |
 | `detail` | string | short reason, truncated to 300 chars. A `delegation` row ends with the scope and what the call's env said for `CLAUDE_CODE_SESSION_ATTENDED` (`scope attended, attended 1`) |
 
@@ -488,6 +488,10 @@ Written by `hooks/subagent-context.mjs` (and, for `end-block` and `return`, `hoo
 
 **Planned handoffs in release-watch (0.36.20).** The post-release check reads each finished worker's transcript and this log. A partial worker that handed off as its ending is a planned handoff: it is left out of the partial share (neither partial nor in the count of workers) and shown as `planned` beside it. A worker that hit a soft, hard or end-block limit of its own (a row here, not the `return` row) and wrote a handoff file as its last work counts even when its closing message gives no path. A worker whose handoff write failed, that never wrote the file it declared, that did work after its closing report, or that stopped at the lead's own line with prose only stays partial. The rule is in the README ("What counts as handed off"); the measured effect is in the 0.36.20 changelog.
 
+### `handoff-file.jsonl`: one record per report that declares a handoff file (0.36.21)
+
+Written by `hooks/runaway-check.mjs` at SubagentStop, only when the worker's closing report declares a `.md` file (the exact `DONE: partial, handoff at <path>` words or a `Handoff:` label). One stat of that file, no scan. Release-watch reads it to count a handoff the transcript does not show being written (a write by inline Python or by a script). Fields: `at`, `session_id`, `agent_id`, `agent_type`, `path` (as the report gave it), `found` (the file exists), `changed` (its modified time is from the worker's start to 5 seconds after its end), `mtime`, `start`. For the plugin's own automatic record, `changed` also needs a modified time later than the file's creation time, because the plugin writes that file itself during the run. Only `changed: true` counts, and release-watch uses it only when at least one write-capable call of the worker that is not a plain look (a program, `cp`, a script) names the file; a Read, `cat` or `tail` does not, nor does a change by someone else. A missing row means the transcript alone decides.
+
 ### `long-runs.jsonl` (in `state/`, not `telemetry/`): one record per long-run crossing, plus one summary per ended long run
 
 Written by `hooks/lib/long-run.mjs` when a subagent's tool-call count first reaches 150 and each further 100. It is a record, not a cap: nothing is stopped. Fields: `ts` (ISO), `sessionId`, `agentId`, `agentType` (string or null), `steps` (number), `startedAt` (ISO or null, the transcript's first timestamp), `durationMin` (number or null), `description` (first line of the brief, or null), `transcriptPath` (string or null). The lead session is told once per crossing from this log (the `Long run: ...` line, never shown to the worker).
@@ -574,6 +578,28 @@ The dispatcher also writes one row per run with `hook: "dispatch"`. It has the c
 
 **Cut-off notice rows (0.36.16).** When a later dispatcher finds a PreToolUse dispatcher that was killed before it replied, the tool call ran without those checks. The sweep queues one notice for that session (and agent) in `state/runaway-queue/<sid>[.agent-<id>].cutoff.jsonl` and writes a row with `hook: "cutoff-notice"`, `handler: "cutoff-notice"`, `outcome: "queued"`, `event` and `tool` of the cut call, `chars` the notice length and `wall_ms` 0. The next PostToolUse of that session or agent delivers it (`hooks/advisory-b.mjs`) and writes a second row, `outcome: "delivered"`. The notice names the hook, the tool and a redacted 60-character head of the command, and says it was stopped after N seconds by a stall or an abort. A `queued` with no `delivered` is a session that made no further tool call. Counting `outcome: "aborted"` rows still counts every killed or aborted dispatcher; the cut-off rows count the notices.
 
+### `slow-hook.jsonl` and `hook-slow-daily.json`: slow hook runs (0.36.21)
+
+When the dispatcher takes over 2 seconds, or ends a handler at its time-out, the time was spent waiting, not computing. Two causes fit: waiting on file access (disk, antivirus), or waiting for the processor or for memory. `slow-hook.jsonl` keeps what is needed to tell them apart, for slow runs only. A fast run writes nothing, starts no process, and costs a few microseconds (one 50 ms timer, cleared at the end; timed in-process, 0.002 ms a run). The dispatcher's reply and exit code are the same with or without it, and every failure of the record is silent. `AC_SLOW_HOOK_RECORD=0` switches it off. Bounded: at 256 KiB the file moves to `slow-hook.1.jsonl` (about 1,000 records each).
+
+| `kind` | when it is written | fields beyond the common ones |
+|---|---|---|
+| `probe` | the run reaches 2 s and is still going (from a timer in the main thread; handlers run in worker threads or child processes) | `timer_late_ms` (the worst lateness of a 50 ms timer so far), `file_ms` (one read of a small file, timed), `cpu_ms`, `free_mb`, `total_mb`, `load1` (not on Windows), `running` (handlers still going), `slowest` (the slowest finished handler) |
+| `cutoff` | 500 ms before the hook's own time-out, if handlers are still running | `limit_s`, `running`: the handlers Claude Code is about to kill. Its kill leaves no code behind, so this is the only record of what was cut off |
+| `end` | after the reply, for a run over 2 s or with a handler ended at its time-out | `slowest` (`handler`, `ms`), `cutoff` (handlers ended at their time-out), `deadline` and `forced` when set |
+
+Every record has `at`, `kind`, `id` (one per dispatcher run: the three kinds of one run share it), `version`, `event`, `group`, `session_id` and `wall_ms` (since the process started). An example probe:
+
+```json
+{"at":"2026-12-14T10:00:02.015Z","kind":"probe","id":"4120-1765706400000","version":"0.36.21","event":"PreToolUse","group":null,"session_id":"…","wall_ms":2003.2,"timer_late_ms":4.1,"file_ms":412.6,"cpu_ms":310.5,"free_mb":9120,"total_mb":65400,"running":["pretooluse.bash-tail"],"slowest":{"handler":"pretooluse.spawn-guard","ms":380.2}}
+```
+
+How the two causes are told apart. The timer and the read are both in the main thread, which is free while handlers run elsewhere. A slow read (`file_ms` 50 or more) with a timely timer (`timer_late_ms` under 100) is waiting on files. A late timer with a quick read is waiting for the processor or memory. Both slow, neither slow, or a run with no probe (the main thread was blocked, so only the `end` record exists) is unclear. `node scripts/hook-timing.mjs` prints one line with the three counts for its window.
+
+`hook-slow-daily.json` keeps one row per day, plugin version and handler, so versions can be compared after `hook-timing.jsonl` (about 5 hours) has rolled over: `[day, version, handler, runs, runs over 2 s, time-outs, slowest ms]`, 60 days, a few hundred kilobytes at most. The dispatcher's own rows count under the handler name `(dispatch)`, and a dispatcher found aborted counts as a time-out there. It is built from the rotated timing files, each counted once (told apart by its first line, so a file moving from `.1` to `.2` is not counted again), about an hour after its rows were written. The live file is not counted.
+
+Who builds it. Never a hook: counting one full timing file takes about 50 ms, so a hook only checks, at rotation, that the file it is about to overwrite is already counted, and when it is not, renames it to `hook-timing.parked.<n>.jsonl` (at most 3 at a time) so no row is lost. The release watch tick (every 10 minutes) and `node scripts/hook-timing.mjs` do the counting, take a lock (`hook-slow-daily.lock`, taken over after 30 s) so two processes never write at once, replace the summary as a whole, and remove the parked files they counted. No new scheduled job. Without either running, up to 3 parked files wait and a fourth rotation drops the oldest, as before.
+
 ### `memory-search.jsonl`: one record per memory search
 
 Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time memory brief, which calls the engine in-process). A write failure is silent and never changes the output or exit code. Read with `node scripts/memory-search.mjs stats [--since 7d]`.
@@ -592,25 +618,13 @@ Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time
 | `duration_ms` | number | wall time of the search |
 | `session_id` | string \| absent | `CLAUDE_CODE_SESSION_ID` from the Bash tool environment, when set |
 
-### `code-graph.jsonl`: the opt-in code graph (0.32.0)
+### `code-graph.jsonl`: retired (0.36.21)
 
-Written only while option `code_graph` is on for a repo; nothing is written while it is off. Rows come from `scripts/code-graph.mjs` (status, build, update, query and the background worker) and from the SessionStart and PreToolUse hooks (session-start notes and nudges). A write failure is silent and never changes behaviour. Read with `node scripts/code-graph.mjs stats [--since 7d]`. Every row has `v` (schema version), `ts` (ISO 8601), `action` and `repo` (the graph key: the main checkout's folder name plus a short hash of the worktree or clone root); `session` and `session_id` carry the Claude Code session id when known. Rows of a calibration or fixture session follow the usual rules for telemetry (see Fixtures). Rows are told apart by `action`.
-
-| `action` | other fields | meaning |
-|---|---|---|
-| `status`, `build`, `update`, `query` | `durationMs`, `outcome` (`ok`, `failed`, `locked`, `no-bin`, `no-graph`, `exit-N`) | one run of the script by hand, by the worker, or a query; `durationMs` is the wall time |
-| `build`, `update` with `outcome: "started"` | `durationMs: 0`, `background: true` | a hook or the CLI started a detached, hidden run; the run's own row follows when it ends |
-| `build`, `update` with `outcome: "too-large"` (0.32.2) | `bytes` | the run did nothing because the graph is over graphify's size cap and the excludes did not change |
-| `workspace` with `outcome: "started"` (0.32.2) | `repo: "workspace"`, `repos` (matched repo count), `durationMs: 0`, `background: true` | a session started in a plain folder holding matching repos and the hook started one detached worker that builds or updates them one at a time (each repo's own run row follows) |
-| `status` with `repo: "workspace"` (0.32.2) | `repos`, `durationMs`, `outcome` | `status` run in a plain folder, listing every matched repo |
-| `nudge` | `outcome: "shown"` (or `"too-large"` once per agent per session, 0.32.2), `session`, `agent` (`""` for the lead, else the subagent id), `tool`, `term`, `n` | a PreToolUse context line was added; `tool` is the tool that triggered it, `term` the search term the line suggested, `n` the count so far for that agent in the session; in a workspace `repo` lists the matched repos' keys |
-| `session-start` | `outcome` (`ready`, `building`, `refreshing`, `backoff`, `no-bin`, `kick-failed`, `too-large`), `session`, `stale` (boolean), `reason` (`""`, `no-graph`, `excludes`, `head-moved`, `age`), `kicked` (`build`, `update`, `workspace` or null), `repos` and `repo: "workspace"` for a workspace folder, `bytes` with `too-large` | the lead's SessionStart note and what the hook did about a missing or stale graph. After a failed run or a failed start (`backoff`, `kick-failed`) the hook starts nothing: a stale graph still gets its "ready" line, a missing one prints nothing. `kicked` is present only when a start was tried (null when it did not start) |
-
-`stats` also reads the session transcripts (the lead's `<session>.jsonl` and `<session>/subagents/agent-<id>.jsonl`) for the **follow-up rate**: the share of nudges followed by a code-graph query from the same agent within its next 5 tool calls. The 5 is a starting guess. The per-agent nudge counters and the refresh markers are state files under `state/`, not telemetry.
+The opt-in code graph was removed in 0.36.21 and nothing writes this file any more. An existing `telemetry/code-graph.jsonl` stays where it is for ledger history.
 
 ### `code-index.jsonl`: the code index, lesson recall and the code store (0.36.0)
 
-The hooks write rows only while their option is on (`code_store`, `code_index`, `lesson_recall`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). `code-graph.jsonl` (0.32.0, above) is still written in 0.36.0 for repos in the code-graph trial; its removal is deferred to a later release.
+The hooks write rows only while their option is on (`code_store`, `code_index`, `lesson_recall`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). The code graph's own file is retired: see [`code-graph.jsonl`: retired](#code-graphjsonl-retired-03621).
 
 Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows: `""` for the lead, else the subagent id; the CLI rows listed under [who asked and where the answer came from](#who-asked-and-where-the-answer-came-from) carry `agent` too: the worker's id, or `null`; other CLI rows carry none), `feature` (`code_index`, or `lesson_recall` on `recall` rows) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
 
@@ -618,7 +632,7 @@ Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), 
 |---|---|---|
 | `line` | `where` (`session-start` or `spawn`), `chars` | the plugin added its one line to the context: the session-start line from `hooks/code-store.mjs`, or the spawn line in a subagent brief. `chars` is its size. |
 | `rewrite` | `tool` (`Bash`, `Read`, `Grep`), `kind` (`grep-compat`, `read-narrow`, `grep-context`), `outcome`, `ms`; also `candidates` (files the index offered), `fresh` (Bash rewrites), `path` (`read-narrow`, a `hashId` of the file) | a hook looked at a tool call. `outcome` is `rewritten`, or `pass:<reason>` when the call ran as written. The reasons are listed below. A rewrite that passes the hook can still fall back at run time: that is a `fallback-exec` row. |
-| `query` | `kind` (`def`, `refs`, `text`, `file`, `transcript`, `memory`, `any`, or `grep`), `scope`, `hits`, `ambiguous`, `empty`, `has_more`, `out_chars`, `budget`, `ms`, `source` (`cli` or `rewrite`); and, since 0.36.20, `agent`, `folder`, `from`, `kick`, `wait_ms`, `wait_why` (below; a transcript search carries `agent` only) | one answer from `code-index.mjs search` or from a rewritten grep. |
+| `query` | `kind` (`def`, `refs`, `text`, `file`, `transcript`, `memory`, `any`, or `grep`), `scope`, `hits`, `ambiguous`, `empty`, `has_more`, `out_chars`, `budget`, `ms`, `source` (`cli` or `rewrite`); since 0.36.21 an answer that came from the names in a several-word search also has `name_fallback` (`answered` when the names found something, `empty` when they did not) and `names` (how many names were searched; `code-index.mjs stats` counts both); and, since 0.36.20, `agent`, `folder`, `from`, `kick`, `wait_ms`, `wait_why` (below; a transcript search carries `agent` only) | one answer from `code-index.mjs search` or from a rewritten grep. |
 | `outline` | `outcome`, `out_chars`, `ms`; `agent`, `folder`, `from`, `kick`, `wait_ms`, `wait_why` (below) | one answer from `code-index.mjs outline` (0.36.20). Its own action, so the query counts of the ledger do not change. |
 | `fallback-exec` | `reason`; `agent`, `folder`, `from` (always `none`), `kick` (below) | a rewritten grep could not be answered and ran the original command. `reason` is listed below the table. |
 | `shadow` | `result` (`match` or `mismatch`), `missing` | the check of one rewrite in 20: the real grep ran in the background and its lines were compared with the index answer, order-insensitively. `missing` is the number of real-grep lines the index answer lacked. |
@@ -886,6 +900,8 @@ Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the br
 
 Written by `hooks/standing-rules.mjs` at a session start whose rule block did not fit the session-start budget (`standing_rules_session_start_max_chars`, else `standing_rules_max_chars`). The same session also gets a "WARNING, standing rules lost" line first in its rule block. Nothing is written when every rule fits.
 
+A second kind of row, `session-start-gate-slow`, is written when a rule's gate ran out of its time budget at a session start. Gates that read files outside the plugin's own state (`child_session`, which looks the session up in the desktop app's records, and `cloud-test-runners`) share a budget of 3 seconds, and the records lookup also stops after 400 files or 2 seconds. A gate that runs out only silences the rules behind it; every other rule prints. The row has `session_id`, `gate`, `ms` (time spent) and `files` (records read); nothing is written when no gate runs out.
+
 | field | type | meaning |
 |---|---|---|
 | `v` | number | schema version |
@@ -913,6 +929,10 @@ Written by `hooks/lib/regex-safety.mjs` (shared `appendLog`, append-only, a fail
 | `reason` | string | `timeout` (the 50 ms per-call cap), `budget` (the 1 s per-hook evaluation budget was spent, so it did not run) or `error` (a direct test of a safe pattern threw) |
 | `ms` | number | time spent on this evaluation; 0 for `budget` |
 
+### Usage analysis day results: unread transcripts
+
+A day result in `state/usage-analysis/` is marked `incomplete` (files, fields, why, the unread files) when a lead transcript could not be read. Only the lead compaction counts are too low then; every other figure reads other files. The summary line, the report, the latest file, the status file and the scheduled run's JSON each add one short note, and nothing when no file is unread. The note is not part of the text a session gets at its start. A recompute that changes a headline figure adds an entry to `valueHistory` (`was`, `now`) and the summary says "was X, now Y" once. The trailing-7 figure, the only combined figure that reads the lead compaction counts, names the incomplete days it uses in `combinedIncomplete`. Days stored by older code carry only the count and are reported the same way.
+
 ### `standing-rules-fires.jsonl`: every standing rule injected (0.31.93)
 
 Written by `hooks/standing-rules.mjs` (session-start, user-prompt) and the spawn guard (`hooks/lib/sg-finish.mjs`), one row per rule laid out for injection, same shape as `knowledge-fires.jsonl`. Append-only, nothing read, a failed write is ignored. A rule refused as invalid is never matched and writes nothing; a turn that injects nothing writes nothing. There is no rotation (the knowledge fire log has none either). Off: option `standing_rules_fire_log` (default on).
@@ -926,7 +946,8 @@ Written by `hooks/standing-rules.mjs` (session-start, user-prompt) and the spawn
 | `id` | string | the rule |
 | `scope` | string | `session-start`, `always`, `user-prompt`, `event-turn` or `spawn` |
 | `chars` | number | characters the rule added (its `"\n- "` line); 0 when dropped |
-| `dropped` | boolean | true when the character cap (`standing_rules_max_chars`, or the session-start cap) cut the rule |
+| `dropped` | boolean | true when the character cap (`standing_rules_max_chars`, or the session-start cap) cut the rule. The operator's own rules are placed before built-in ones, so a built-in rule is cut first |
+| `operator` | boolean | true when the rule or its wording is the operator's own (rows before 0.36.21 lack it) |
 
 ### Knowledge records: files written (0.31.92)
 
@@ -956,9 +977,10 @@ In `state/`:
 | `knowledge-public-proposals.json` | `knowledge.mjs export-public` | sanitized proposals from active global records; never written into a repo |
 | `knowledge-digest-shown.json` | the session-start digest line | what was last shown, so the line appears once per session and only when its text changed |
 | `ledger/repeats-<date>.json` | the weekly background run, before the feature ledger | the repeat list of that week: at most ten problems that two or more lead sessions reported, with counts, cost and a suggested fix ([KNOWLEDGE.md](KNOWLEDGE.md#the-repeat-list)) |
+| `ledger/repeats-failed.json` | the weekly background run, when the repeat list failed | time and reason; the scout shows one sentence from it; the next good run removes it ([KNOWLEDGE.md](KNOWLEDGE.md#the-repeat-list)) |
 | `knowledge-drops-seen.json` | the store | which dropped records were already logged, so `knowledge-drops.jsonl` gets one row per record |
 
-Beside `knowledge.json` in `config/`: `knowledge-lessons.jsonl`, one row per `LESSON:` line of a worker (`at`, `session`, `agent_id`, `agent_type`, `role`, `project`, `text`, and `record` for a moved old record), and `knowledge-fixes.jsonl`, one row per fix recorded with `knowledge.mjs repeats --fixed`. No hook reads them back.
+Beside `knowledge.json` in `config/`: `knowledge-lessons.jsonl`, one row per `LESSON:` line of a worker (`at`, `session`, `agent_id`, `agent_type`, `project`, `text`, `role` when the worker's brief has a `ROLE:` line, and `record` for a moved old record), and `knowledge-fixes.jsonl`, one row per fix recorded with `knowledge.mjs repeats --fixed`. No hook reads them back.
 
 ### `unknown-agent-types.jsonl`: harness drift signal
 
@@ -1187,6 +1209,20 @@ Written by `hooks/session-delta.mjs` on UserPromptSubmit. `session_signals` has 
 - `resource-gate.jsonl` is unchanged. The gate's benefit is not read from it: the ledger reads the resource queue's `grants.jsonl` and counts only grants that were actually blocked (`limiting` non-empty and the total of `waitedBy` at least 1000 ms). `grants.jsonl` keeps 20 rotated generations of 512 KB each (about 40 days; it kept one before), so a 28-day window is covered; rotation is in `scripts/lib/resource-rules.mjs` (`appendRotatingJsonl`, `keep`). See docs/resource-queue.md.
 - `denials.jsonl`: a new `guard` value, `routine-pin` (written by `hooks/cloud-routine-pin.mjs`): a routine create or update with no model pin was denied.
 
+## Held notices (`telemetry/notice-hold.jsonl`)
+
+Written by the dispatcher when `notice_hold` is on. Every row has `v`, `at`, `session_id` and a `kind`:
+
+| `kind` | meaning | extra fields |
+|---|---|---|
+| `hold` | a paused-worker notice was held (no model turn) | `why`, `agent_id` (`agent_ids` when several), `contextTokens` (the lead's context), `chars` |
+| `let-through` | a prompt that was not held went on as usual | `why` (the reason), as above |
+| `handover` | held texts were handed over with a prompt | `batch`, `count` (texts), `repeated`, `spilled`, `chars` |
+| `confirmed` | handed-over texts were seen in the transcript | `count` |
+| `dropped` | a text was given up after repeated tries without confirmation | `why`, `batch`, `count`, `attempts` |
+
+The feature ledger reads this file (`scripts/feature-ledger.mjs`, row `notice_hold`): the saving per held notice is `contextTokens` at the cache-read price. The handed-over text is charged once, as a cost, through its text marker, so it is not subtracted again.
+
 ## Spawn nesting depth: NOT logged, and why
 
 `spawns.jsonl` does not carry a `depth` field (how many spawn-levels deep this
@@ -1243,9 +1279,11 @@ against `spawns.jsonl` day by day:
 
 Surfaced two ways: the `telemetry-coverage` audit check (`node
 scripts/audit.mjs --only telemetry-coverage`), and the `enforcement_silent`
-scout signal in `scripts/detect.mjs` (capped at 20s / 5,000 files / 2GB so
-the daily scout's quiet-day fast path stays fast; `truncated: true` when a
-cap applies).
+scout signal in `scripts/detect.mjs`. Neither has a file or byte limit; the
+scout reads the newest files first under a 60 s time limit so its quiet-day
+fast path stays fast. When the time limit leaves files out, the days they could
+still add to are `status: 'unknown'` (never a signal) and the output says
+what was left out (`scope.sentence`).
 
 ## Reading these files
 
@@ -1278,7 +1316,7 @@ At SessionStart, once per session and eligible feature, one row is appended: `{v
 
 What the ledger counts of a session. The row's `at` is the moment the session was put in its arm: the first row ever for that feature and session, even when a resume row falls inside the window and the first one does not. A session counts from `at` if it began then (its first call ever is not earlier than `at`, give or take two minutes; again the first call of the whole transcript, not the first inside the window). A session that was already running carries the feature's rules in its context, in the held-out arm too, so it counts only from its first compaction after `at`, the main session and its workers alike. Usage, corrections, denies, outcome counters and review rows before that moment are dropped. A session with no such moment (running, never compacted since; no transcript; no activity after the moment) is left out, and each trial lists how many were left out and why (`left_out` in the ledger, and in the status reason). The ledger reads a session's holdout rows only when it has one inside the window, plus its first row ever.
 
-Both groups need the minimum. Only sessions from projects that have sessions in both groups count (the interval uses no others), and the held-out group and the normal group each need 30 of them (`paired` in the ledger holds the two counts). Below that the status is `unproven`, as for too few held-out sessions, and the reason shows both counts (`30 held-out and 2 normal sessions, 30 of each needed`). Without this, 30 held-out sessions against 2 normal ones, with no real effect, read "loses" 9% of the time and "wins" 24% of the time.
+Both groups need the minimum. Only sessions from projects that have sessions in both groups count (the interval uses no others), and the held-out group and the normal group each need 30 of them (`paired` in the ledger holds the two counts). A trial decided by a rate, such as review fixes per review, counts the reviewed sessions of projects that have reviewed sessions in both groups; the minimum, the reason, the status line, the page and the interval all use that one set, and so does its count of sessions with an event (at least 5 are needed). Below that the status is `unproven`, as for too few held-out sessions, and the reason shows both counts (`30 held-out and 2 normal sessions, 30 of each needed`). Without this, 30 held-out sessions against 2 normal ones, with no real effect, read "loses" 9% of the time and "wins" 24% of the time.
 
 The code index and lesson recall trials do not use the rules above yet: they count a session whole, from its first call, and do not tally sessions left out. Until they do, they say `cant-tell` with that reason and are never mature, whatever the sample.
 

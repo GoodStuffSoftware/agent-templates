@@ -186,3 +186,96 @@ test('an invalid store is refused and left alone; --apply with --undo is refused
     assert.equal(undoArchive({ file: f.store }).ok, true);
   } finally { f.done(); }
 });
+
+// ---- a file that exists but cannot be read is named and stops the run; nothing is written ----------------------------
+// A folder where a file is expected gives EISDIR on every platform (chmod does nothing on Windows).
+function snapshot(dir) {
+  const out = {};
+  const walk = (d, rel) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name); const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) { out[`${r}/`] = 'dir'; walk(p, r); } else out[r] = readFileSync(p).toString('base64');
+    }
+  };
+  walk(dir, '');
+  return out;
+}
+
+test('apply: a log that cannot be read is named, the exit code is 1, and no file or folder changes', async () => {
+  const f = fx(mixed());
+  try {
+    mkdirSync(f.log); // EISDIR on read
+    const before = snapshot(f.dir);
+    const r = await cli('archive-lessons', '--apply', '--store', f.store);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /1 file not read: knowledge-lessons\.jsonl \(E[A-Z]+\)/);
+    assert.match(r.err, /nothing was written/);
+    assert.deepEqual(snapshot(f.dir), before);
+    const dry = await cli('archive-lessons', '--store', f.store);
+    assert.equal(dry.code, 1);
+    assert.match(dry.err, /knowledge-lessons\.jsonl/);
+    assert.deepEqual(snapshot(f.dir), before);
+  } finally { f.done(); }
+});
+
+test('apply: called directly, an unreadable log gives ok:false and no backup folder', () => {
+  const f = fx(mixed());
+  try {
+    mkdirSync(f.log);
+    const before = snapshot(f.dir);
+    const r = applyArchive({ file: f.store });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /knowledge-lessons\.jsonl/);
+    assert.equal(r.backup, null);
+    assert.deepEqual(snapshot(f.dir), before);
+  } finally { f.done(); }
+});
+
+test('undo: an unreadable log, an unreadable store and an unreadable manifest each stop it with every file as it was', async () => {
+  // log
+  let f = fx(mixed());
+  try {
+    mkdirSync(f.log);
+    const before = snapshot(f.dir);
+    const r = await cli('archive-lessons', '--undo', '--store', f.store);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /knowledge-lessons\.jsonl \(E[A-Z]+\)/);
+    assert.deepEqual(snapshot(f.dir), before);
+  } finally { f.done(); }
+  // store: archived rows exist and the store path is a folder
+  f = fx(mixed());
+  try {
+    assert.equal(applyArchive({ file: f.store }).ok, true);
+    rmSync(f.store);
+    mkdirSync(f.store);
+    const before = snapshot(f.dir);
+    const r = await cli('archive-lessons', '--undo', '--store', f.store);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /knowledge\.json \(E[A-Z]+\)/);
+    assert.deepEqual(snapshot(f.dir), before);
+  } finally { f.done(); }
+  // manifest of an earlier backup
+  f = fx(mixed());
+  try {
+    const a = applyArchive({ file: f.store });
+    assert.equal(a.ok, true);
+    rmSync(join(a.backup, 'manifest.json'));
+    mkdirSync(join(a.backup, 'manifest.json'));
+    const before = snapshot(f.dir);
+    const r = await cli('archive-lessons', '--undo', '--store', f.store);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /manifest\.json \(E[A-Z]+\)/);
+    assert.deepEqual(snapshot(f.dir), before);
+  } finally { f.done(); }
+});
+
+test('a missing log is no data, not an error: dry run, apply and undo work as before', async () => {
+  const f = fx(mixed());
+  try {
+    assert.equal((await cli('archive-lessons', '--store', f.store)).code, 0);
+    assert.equal((await cli('archive-lessons', '--undo', '--store', f.store)).code, 0); // nothing archived yet
+    const r = await cli('archive-lessons', '--apply', '--store', f.store);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(readLessons(f.log).length, 4);
+  } finally { f.done(); }
+});

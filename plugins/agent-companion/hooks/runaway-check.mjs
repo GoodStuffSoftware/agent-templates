@@ -29,6 +29,8 @@ import { readStdin, opt, passthrough, appendLog } from './lib/context.mjs';
 import {
   HANDOFF_LOG, handoffThreshold, handoffConfig, handoffActive, handoffReturnPath, handoffReturn, nearLimit, handoffContinueText, finalIsComplete, readHandoffEvidence, endGuardText, handoffRow,
 } from './lib/handoff-limit.mjs';
+import { declaredHandoffPath } from './lib/handoff-final.mjs';
+import { handoffFileRow, HANDOFF_FILE_LOG } from './lib/handoff-file.mjs';
 import { noticeVariant } from './lib/subagent-context.mjs';
 import { readBrief } from './lib/step-budget.mjs';
 import { existingAutoHandoff } from './lib/auto-handoff.mjs';
@@ -167,9 +169,20 @@ function handoffStopGuard(p, path) {
   return { decision: 'block', reason: endGuardText(noticeVariant(brief, p.agent_type), opt('subagent_auto_handoff', true) !== false ? existingAutoHandoff(p, brief) : null) };
 }
 
+// 0.36.21: a report that gives a handoff file is checked once, here, while the run has just ended: was the file changed during the run? The result is stored (handoff-file.jsonl)
+// so the count in release-watch gives the same answer whenever it runs. One stat; a report that names no file costs one regex.
+function handoffFileCheck(p, path) {
+  if (!p.agent_id || typeof p.last_assistant_message !== 'string') return;
+  const declared = declaredHandoffPath(p.last_assistant_message);
+  if (!declared) return;
+  const row = handoffFileRow(p, declared, path);
+  if (row) appendLog(HANDOFF_FILE_LOG, row);
+}
+
 try {
   const p = readStdin();
   const path = resolveAgentTranscript(p);
+  try { handoffFileCheck(p, path); } catch { /* fail open */ }
   try { handoffReturnCheck(p, path); } catch { /* fail open */ }
   try { runawayCheck(p, path); } catch { /* fail open */ }
   try { contextCheck(p, path); } catch { /* fail open */ }

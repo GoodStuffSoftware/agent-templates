@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.20",
+  "version": "0.36.21",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -58,7 +58,7 @@
     "python_stdin_guard": {
       "type": "string",
       "title": "Refuse Python reading its program from an empty stdin (Windows)",
-      "description": "On Windows, Python 3.14 started with no program argument (python3 -, bare python3) while stdin is the NUL device (< /dev/null, an empty heredoc, or the Bash tool background stdin) takes NUL for a terminal, starts the REPL and spins at about 1 MB/s of stderr forever. \"deny\" (default): refuse such a Bash command; the message names the safe forms (-c, -m, a script file, a heredoc with a body, a pipe). \"warn\": allow it with a note. \"off\": silent. Append # guard-ack: python-stdin to a single command to override. Windows and the Bash tool only.",
+      "description": "On Windows, Python 3.14 started with no program argument (python3 -, bare python3) while stdin is the NUL device (< /dev/null, an empty heredoc, or the Bash tool background stdin) takes NUL for a terminal, starts the REPL and spins at about 1 MB/s of stderr forever. \"deny\" (default): an empty heredoc alone on python3 - is rewritten to python3 -c '' and runs at once; any other such Bash command is refused; the message names the safe forms (-c, -m, a script file, a heredoc with a body, a pipe). \"warn\": allow it with a note. \"off\": silent. Append # guard-ack: python-stdin to a single command to override. Windows and the Bash tool only.",
       "default": "deny"
     },
     "kill_by_name_guard": {
@@ -96,6 +96,12 @@
       "title": "Memory budget (tokens)",
       "default": 3000,
       "description": "Token ceiling for a single always-loaded instruction file before the doctor flags it. The session-start notice that used it was cut in 0.36.1."
+    },
+    "notice_hold": {
+      "type": "boolean",
+      "title": "Hold paused-worker notices",
+      "description": "When a worker pauses on its own background work, the app sends its lead a notice that starts a model turn for nothing. On (default): the dispatcher holds that notice (no model turn), stores its text, and hands it over with the next prompt that runs. Off: nothing is held; notices stored earlier are still handed over. Log: telemetry/notice-hold.jsonl.",
+      "default": true
     },
     "spawn_telemetry": {
       "type": "boolean",
@@ -490,13 +496,13 @@
     "weekly_limit_units": {
       "type": "number",
       "title": "Daily checkup: weekly limit in plan units",
-      "description": "What 100% of the weekly plan limit is, in the plan units the daily checkup uses (every request priced at the Sonnet price vector, times the model's plan weight). Default 0: derive it from config/plan-weights.json (100 x units per 1%, 2860 shipped, so 1% = 28.6 units), the same figure the session budget notice uses; set a number above 0 to override it. Weeks reset Friday 16:00Z.",
+      "description": "What 100% of the weekly plan limit is, in the plan units the daily checkup uses (every request priced at the Sonnet price vector, times the model's plan weight). One answer for every reader (budget line, daily checkup, usage report, BUDGET allowances), the first that exists: the limit typed for the account in claude_accounts, this option when above 0, the account's fitted figure in config/plan-weights.json, its plan's figure, the shipped default (2860, so 1% = 28.6 units). A typed limit wins; when it is more than 10% from the fitted figure, each output says so. Default 0. Weeks reset Friday 16:00Z.",
       "default": 0
     },
     "claude_accounts": {
       "type": "string",
       "title": "Usage: claude.ai accounts, each with its own weekly reset and limit",
-      "description": "JSON array naming the claude.ai accounts you switch between, for usage analysis and budget notices that assume one week and one limit: [{\"id\":\"<account id as in the session-sync switch history>\",\"label\":\"<short name>\",\"weekResetUtc\":\"Wed 22:00\",\"weeklyLimitUnits\":2860,\"limitChanges\":[{\"from\":\"<ISO time of a plan change>\",\"weeklyLimitUnits\":2860}]}]. weekResetUtc is that account's weekly reset (UTC, \"Fri 16:00\" form); weeklyLimitUnits is its limit before the first change (omitted: the weekly_limit_units figure) and each limitChanges entry sets the limit from its time on. Each usage fact counts for the account active at that time (the switch history), and the daily checkup line, the usage report and the session budget notice give % of week and pace per account against that account's own week. Empty (default) = one account, one weekly reset (Fri 16:00Z) and one limit: behaviour is unchanged.",
+      "description": "JSON array naming the claude.ai accounts you switch between, for usage analysis, budget notices and allowances that assume one week and one limit: [{\"id\":\"<account id as in the session-sync switch history>\",\"label\":\"<short name>\",\"weekResetUtc\":\"Wed 22:00\",\"weeklyLimitUnits\":2860,\"limitChanges\":[{\"from\":\"<ISO time of a plan change>\",\"weeklyLimitUnits\":2860}]}]. weekResetUtc is that account's weekly reset (UTC, \"Fri 16:00\" form); weeklyLimitUnits is its limit before the first change (omitted: the weekly_limit_units figure) and each limitChanges entry sets the limit from its time on. Each usage fact counts for the account active at that time (the switch history), and the daily checkup line, the usage report, the session budget notice and the BUDGET allowances give % of week and pace per account against that account's own week and limit (see weekly_limit_units for the order of limits). Empty (default) = one account, one weekly reset (Fri 16:00Z) and one limit: behaviour is unchanged.",
       "default": ""
     },
     "daily_pace_target_pct": {
@@ -742,7 +748,7 @@
     "memory_search_max_tokens": {
       "type": "number",
       "title": "Memory search output cap (tokens)",
-      "description": "Cap on what scripts/memory-search.mjs prints per call, estimated at 2.4 characters per token. Lower-ranked hits are dropped whole, and the last line says how many were left out and how to raise the cap. 0 means no cap. A single call can set it with --max-tokens N. Each search also appends a row to telemetry/memory-search.jsonl; `node scripts/memory-search.mjs stats` reads it. The default is graphify's default budget, not yet measured here; set it from the stats. Does not apply to the spawn-time memory brief, which bounds its own block.",
+      "description": "Cap on what scripts/memory-search.mjs prints per call, estimated at 2.4 characters per token. Lower-ranked hits are dropped whole, and the last line says how many were left out and how to raise the cap. 0 means no cap. A single call can set it with --max-tokens N. Each search also appends a row to telemetry/memory-search.jsonl; `node scripts/memory-search.mjs stats` reads it. The default is a starting guess, not yet measured here; set it from the stats. Does not apply to the spawn-time memory brief, which bounds its own block.",
       "default": 2000
     },
     "coverage_partial_ratio": {
@@ -802,7 +808,7 @@
     "standing_rules_max_chars": {
       "type": "number",
       "title": "Standing rules budget (characters)",
-      "description": "Ceiling on the rendered rule block per injection. Rules past the ceiling are dropped and the count is stated, so a budget overrun is visible rather than silent.",
+      "description": "Ceiling on the rendered rule block per injection. Rules past the ceiling are dropped and the count is stated, so a budget overrun is visible rather than silent. Your own rules keep their place first; built-in rules fill what is left.",
       "default": 3000
     },
     "standing_rules_session_start_max_chars": {
@@ -814,7 +820,7 @@
     "standing_rules_fire_log": {
       "type": "boolean",
       "title": "Standing rules fire log",
-      "description": "Default on. Every time the standing-rules hook injects a rule (session start, prompt, spawn), one row per rule is appended to telemetry/standing-rules-fires.jsonl (ts, session_id, agent_id, id, scope, chars, dropped), so how often each rule fires and what it costs can be measured. Append-only, no reads, a failed write is ignored. Off writes nothing. Env override: CLAUDE_PLUGIN_OPTION_STANDING_RULES_FIRE_LOG=0.",
+      "description": "Default on. Every time the standing-rules hook injects a rule (session start, prompt, spawn), one row per rule is appended to telemetry/standing-rules-fires.jsonl (ts, session_id, agent_id, id, scope, chars, dropped, operator), so how often each rule fires and what it costs can be measured. Append-only, no reads, a failed write is ignored. Off writes nothing. Env override: CLAUDE_PLUGIN_OPTION_STANDING_RULES_FIRE_LOG=0.",
       "default": true
     },
     "knowledge_check": {
@@ -1603,36 +1609,6 @@
       "description": "Where the dated usage reports (usage-<day>.md) are written. Empty (default) means reports/usage under the agent-companion state root. The --report-dir flag of scripts/usage-analysis.mjs overrides it.",
       "default": ""
     },
-    "code_graph": {
-      "type": "string",
-      "title": "Code graph (graphify)",
-      "description": "Opt-in code-graph support through the open-source graphify tool (PyPI graphifyy, Apache-2.0). \"off\" (default): zero work and zero output. \"nudge\": for a repo listed in code_graph_projects the plugin keeps a code-only graph (no LLM calls) under its own state directory, never inside the repo, refreshed in a hidden, detached, single-flight background run through the machine resource queue, and hooks may point the session at it. Graphs are per worktree or clone. Design and measured cost: docs/adr/0009-code-graph-opt-in.md. CLI: scripts/code-graph.mjs.",
-      "default": "off"
-    },
-    "code_graph_projects": {
-      "type": "string",
-      "title": "Code graph: repos it is on for",
-      "description": "Only consulted when code_graph is not off. Comma, semicolon or space separated. A repo matches when an entry is a case-insensitive prefix of the basename of its root folder, or of the main checkout's folder when the session runs in a linked worktree (so \"app\" matches app, app-2 and app-feature). When a session starts in a plain folder that is not itself in a git repo, the matching repos up to two levels below it count instead. Empty (default) matches nothing.",
-      "default": ""
-    },
-    "code_graph_excludes": {
-      "type": "string",
-      "title": "Code graph: directories left out of the graph",
-      "description": "Only consulted when code_graph is not off. Directories the graph skips, relative to the repo root, for example generated SDK dumps or vendored code that sessions never edit. Separate entries with a semicolon or a line break (names may contain spaces). An entry is \"dir\" (every listed repo) or \"project:dir\" (repos whose folder name starts with project, matched like code_graph_projects). Kept in this option, never in the repo, so a build never changes the repo's git status. Subfolders that are themselves git repos or worktrees are always left out, with no entry needed. Changing the list rebuilds the graph once. Empty (default) = only the nested repos.",
-      "default": ""
-    },
-    "code_graph_bin": {
-      "type": "string",
-      "title": "Code graph: graphify executable",
-      "description": "Absolute path of the graphify executable. Empty (default) looks on PATH, then in the Python user Scripts folders (%APPDATA%/Python/Python3*/Scripts on Windows, ~/.local/bin elsewhere). A .mjs, .cjs or .js file is run with node.",
-      "default": ""
-    },
-    "code_graph_nudge_cap": {
-      "type": "number",
-      "title": "Code graph: nudges per agent per session",
-      "description": "Only used while code_graph is on for the repo. The most code-graph nudges one agent (the lead, or each subagent) gets in one session; the nudge is one context line on a Grep, Glob, grep-like shell command or source-file Read that names the query command. Default 3. 0 = no nudges (the session-start line stays). Starting guess, not measured on this setup: set it from the follow-up rate in `node scripts/code-graph.mjs stats` (share of nudges followed by a code-graph query within the agent's next 5 tool calls).",
-      "default": 3
-    },
     "code_store": {
       "type": "boolean",
       "title": "Code store: keep a local index database",
@@ -1666,13 +1642,13 @@
     "code_index": {
       "type": "boolean",
       "title": "Code index: answer code searches from the store",
-      "description": "Opt-in cross-project code index (replaces code_graph, which stays in this release for repos in the code-graph trial). On: for a repo matched by code_index_projects the plugin adds a session-start line and answers definition and text searches from the store (`node scripts/code-index.mjs search ...`); shell greps may be rewritten to the same answer. Needs code_store. Off (default): zero work and zero output. Eligible for holdout (holdout_features) so the feature ledger can measure discovery tokens per session.",
+      "description": "Opt-in cross-project code index. On: for a repo matched by code_index_projects the plugin adds a session-start line and answers definition and text searches from the store (`node scripts/code-index.mjs search ...`); shell greps may be rewritten to the same answer. Needs code_store. Off (default): zero work and zero output. Eligible for holdout (holdout_features) so the feature ledger can measure discovery tokens per session.",
       "default": false
     },
     "code_index_projects": {
       "type": "string",
       "title": "Code index: repos it is on for",
-      "description": "Only consulted when code_index is on. Comma, semicolon or space separated. A repo matches when an entry is a case-insensitive prefix of the basename of its root folder, or of the main checkout's folder when the session runs in a linked worktree (so \"app\" matches app, app-2 and app-feature). When a session starts in a plain folder that is not itself in a git repo, the matching repos up to two levels below it count instead. Empty (default) matches nothing. While code_store and code_index are on, a repo listed here gets no code-graph output (session-start line, nudges, background build) even while code_graph is on: the code index wins. With code_index off, a listed repo keeps code_graph. Removal of code_graph is deferred to a later release.",
+      "description": "Only consulted when code_index is on. Comma, semicolon or space separated. A repo matches when an entry is a case-insensitive prefix of the basename of its root folder, or of the main checkout's folder when the session runs in a linked worktree (so \"app\" matches app, app-2 and app-feature). When a session starts in a plain folder that is not itself in a git repo, the matching repos up to two levels below it count instead. Empty (default) matches nothing.",
       "default": ""
     },
     "code_index_budget_tokens": {

@@ -225,7 +225,7 @@ function buildThrowawayRepo() {
   ].join('\n'));
   writeFileSync(join(repo, 'scripts', 'ci-local.mjs'), readFileText(SCRIPT));
   mkdirSync(join(repo, 'plugins', 'agent-companion', 'scripts'), { recursive: true });
-  for (const rel of [['scripts', 'ci-budget.mjs'], ['scripts', 'lib', 'resource-rules.mjs'], ['scripts', 'lib', 'reaper.mjs'], ['scripts', 'lib', 'lease-tmp.mjs'], ['scripts', 'lib', 'win-proc.mjs'], ['scripts', 'lib', 'is-main.mjs'], ['scripts', 'lib', 'live-capacity.mjs'], ['scripts', 'lib', 'queue-alerts.mjs'], ['hooks', 'lib', 'context.mjs'], ['hooks', 'lib', 'holdout.mjs'], ['hooks', 'lib', 'hook-io.mjs'], ['hooks', 'lib', 'cloud-runners.mjs'], ['hooks', 'lib', 'routing-profile.mjs'], ['config', 'resource-rules.json']]) { // ci-local imports it
+  for (const rel of [['scripts', 'ci-budget.mjs'], ['scripts', 'lib', 'resource-rules.mjs'], ['scripts', 'lib', 'reaper.mjs'], ['scripts', 'lib', 'run-control.mjs'], ['scripts', 'lib', 'lease-tmp.mjs'], ['scripts', 'lib', 'win-proc.mjs'], ['scripts', 'lib', 'is-main.mjs'], ['scripts', 'lib', 'live-capacity.mjs'], ['scripts', 'lib', 'queue-alerts.mjs'], ['hooks', 'lib', 'context.mjs'], ['hooks', 'lib', 'holdout.mjs'], ['hooks', 'lib', 'hook-io.mjs'], ['hooks', 'lib', 'cloud-runners.mjs'], ['hooks', 'lib', 'routing-profile.mjs'], ['config', 'resource-rules.json']]) { // ci-local imports it
     mkdirSync(dirname(join(repo, 'plugins', 'agent-companion', ...rel)), { recursive: true });
     writeFileSync(join(repo, 'plugins', 'agent-companion', ...rel), readFileText(join(dirname(SCRIPT), '..', 'plugins', 'agent-companion', ...rel)));
   }
@@ -283,12 +283,14 @@ test('a --ci-parity run killed mid-run leaves no ref in the source repo, and its
   const child = spawn(process.execPath, [join(repo, 'scripts', 'ci-local.mjs'), '--ci-parity', '--suite', 'scripts-tests'], {
     cwd: repo,
     env: { ...process.env, CI_LOCAL_LOCK: '0' }, // the copied ci-local must not wait on a real machine-wide run
-    stdio: ['ignore', 'ignore', 'ignore'],
+    stdio: ['ignore', 'ignore', 'pipe'],
     windowsHide: true,
   });
+  let childErr = ''; // a child that dies at once (a file missing from the copied list) says why in the failure below
+  child.stderr.on('data', (d) => { childErr = (childErr + d).slice(-2000); });
 
   const foundDirs = await waitForMatchingTempDir(child.pid, 10_000);
-  assert.ok(foundDirs.length > 0, 'the parity run must have created its temp dir before we kill it (test setup problem otherwise, not a product bug)');
+  assert.ok(foundDirs.length > 0, `the parity run must have created its temp dir before we kill it (test setup problem otherwise, not a product bug). Its stderr: ${childErr || '(empty)'}`);
 
   child.kill(); // a real process kill, mid-run — never reaches ci-local.mjs's `finally`.
   const { code, signal } = await waitForExit(child);

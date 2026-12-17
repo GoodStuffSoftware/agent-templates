@@ -137,8 +137,6 @@ const ALLOWED = [
   { key: 'scripts/lib/ci-status.mjs::defaultExec', why: 'imported for githubOwnerRepoFromUrl and repoCacheKey (string functions); the CI lookup is a CLI' },
   { key: 'scripts/lib/git-env.mjs::gitClean', why: 'reached through publication-sweep for cleanGitEnv (an environment builder); the git helpers are CLI code' },
   { key: 'scripts/lib/git-env.mjs::gitIsolated', why: 'reached through publication-sweep for cleanGitEnv (an environment builder); the git helpers are CLI code' },
-  { key: 'scripts/code-graph.mjs::binVersion', why: 'the `status` command of the code-graph CLI; the hook module calls findBin, graphInfo and findRepoRoot, which read files' },
-  { key: 'scripts/code-graph.mjs::runQuery', why: 'the `query` command of the code-graph CLI; the hook only names that command in its context text' },
   { key: 'scripts/git-brief.mjs::killTree', why: 'text of a child node runner (FETCH_RUNNER), not code of the worker; the parent bounds the runner with a timeout and a SIGKILL' },
   { key: 'scripts/git-brief.mjs::fetchEnv', why: 'text of a child node runner (ORPHAN_KILLER), not code of the worker; it runs after a fetch timeout, outside the git-brief deadline' },
   {

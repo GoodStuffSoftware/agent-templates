@@ -241,6 +241,7 @@ static class AcProc
 
     // ---- lease job (leg B): one Job Object per wrapper, created with no limits at all (no kill on close, no breakaway
     // flags), holding the wrapper itself, so every process the wrapper starts, detached or orphaned or not, is a member.
+    // It nests below the job Node makes for its children, which DOES kill on close: see keepmembers, called at an orderly end.
     static IntPtr job = IntPtr.Zero;
 
     static string Fail(string what, int err)
@@ -364,6 +365,57 @@ static class AcProc
         return JobQuery(true);
     }
 
+    // ---- keepmembers: at an orderly end, take kill-on-close off the job Node (libuv) made for its children. The wrapper
+    // sits in that job (it is the first non-detached spawn's job) and the lease job nests below it, so every lease member
+    // is also a member of it and would die when the wrapper ends and the job closes. Only a job that has libuv's flags
+    // AND holds the wrapper is touched. Reads the wrapper's handle table by value (about 200 handles, 0 to 1 ms).
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DuplicateHandle(IntPtr srcProc, IntPtr src, IntPtr dstProc, out IntPtr dst, int access, bool inherit, int options);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetProcessHandleCount(IntPtr p, out int count);
+    const int PROCESS_DUP_HANDLE = 0x0040;
+    const int JOB_OBJECT_SET_ATTRIBUTES = 0x0002;
+    const int JOB_EXTENDED_LIMIT_CLASS = 9;
+    const int EXT_LIMIT_BYTES = 144; // JOBOBJECT_EXTENDED_LIMIT_INFORMATION, x64
+    const int JOB_LIMIT_KILL_ON_CLOSE = 0x2000;
+    const int LIBUV_JOB_FLAGS = 0x3000; // kill on close + silent breakaway: the job Node makes for its children
+    const int MAX_HANDLE_VALUE = 0x100000;
+    static string KeepMembers(int pid)
+    {
+        IntPtr p = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (p == IntPtr.Zero) return Fail("OpenProcess on the wrapper", Marshal.GetLastWin32Error());
+        IntPtr buf = Marshal.AllocHGlobal(EXT_LIMIT_BYTES);
+        try
+        {
+            int open, seen = 0, cleared = 0;
+            if (!GetProcessHandleCount(p, out open)) return Fail("GetProcessHandleCount", Marshal.GetLastWin32Error());
+            for (int v = 4; v < MAX_HANDLE_VALUE && seen < open; v += 4)
+            {
+                IntPtr h;
+                if (!DuplicateHandle(p, new IntPtr(v), new IntPtr(-1), out h, JOB_OBJECT_QUERY | JOB_OBJECT_SET_ATTRIBUTES, false, 0))
+                {
+                    if (Marshal.GetLastWin32Error() != 6) seen++; // 6 = no handle with this value
+                    continue;
+                }
+                seen++;
+                try
+                {
+                    int ret; bool member;
+                    if (!QueryInformationJobObject(h, JOB_EXTENDED_LIMIT_CLASS, buf, EXT_LIMIT_BYTES, out ret)) continue; // not a job
+                    int flags = Marshal.ReadInt32(buf, 16); // BasicLimitInformation.LimitFlags
+                    if ((flags & LIBUV_JOB_FLAGS) != LIBUV_JOB_FLAGS) continue;
+                    if (!IsProcessInJob(p, h, out member) || !member) continue;
+                    Marshal.WriteInt32(buf, 16, flags & ~JOB_LIMIT_KILL_ON_CLOSE);
+                    if (!SetInformationJobObject(h, JOB_EXTENDED_LIMIT_CLASS, buf, EXT_LIMIT_BYTES)) return Fail("SetInformationJobObject (kill on close)", Marshal.GetLastWin32Error());
+                    cleared++;
+                }
+                finally { CloseHandle(h); }
+            }
+            return "{\"ok\":true,\"cleared\":" + cleared + "}";
+        }
+        finally { Marshal.FreeHGlobal(buf); CloseHandle(p); }
+    }
+
     // Read-only: open a job by name (any process in the session can, for the Local\ namespace) and list its members.
     static string JobPidsByName(string name)
     {
@@ -374,13 +426,100 @@ static class AcProc
         finally { CloseHandle(h); }
     }
 
+    // ---- end: stop vetted processes. Arguments: pid:start[:job] ..., in the order given. Per entry the process is opened
+    // ONCE; its start time is read on that handle (epoch ms, the same figure the snapshot gives, 1 ms of slack for rounding),
+    // the optional job membership is checked on that handle, and the same handle is used to end it. One reply row per entry:
+    // r = ended | gone | other_start | not_in_job | no_rights | failed | refused | bad_entry, err = Win32 error when there is one.
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetProcessTimes(IntPtr h, out long create, out long exit, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateProcess(IntPtr h, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool IsProcessInJob(IntPtr p, IntPtr job, out bool result);
+
+    static bool StillRunning(IntPtr h)
+    {
+        uint code;
+        return !GetExitCodeProcess(h, out code) || code == 259;
+    }
+
+    static string EndRow(long pid, string r, int err, long seen)
+    {
+        string s = "{\"p\":" + pid + ",\"r\":\"" + r + "\"";
+        if (err != 0) s += ",\"err\":" + err;
+        if (seen != 0) s += ",\"s\":" + seen;
+        return s + "}";
+    }
+
+    static string EndOne(string entry)
+    {
+        string[] f = entry.Split(':');
+        long pid, start;
+        if (f.Length < 2 || f.Length > 3 || !long.TryParse(f[0], out pid) || !long.TryParse(f[1], out start)) return EndRow(0, "bad_entry", 0, 0);
+        if (pid <= 4 || pid > int.MaxValue) return EndRow(pid, "refused", 0, 0);
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, (int)pid);
+        if (h == IntPtr.Zero)
+        {
+            int oe = Marshal.GetLastWin32Error();
+            return oe == 87 ? EndRow(pid, "gone", 0, 0) : EndRow(pid, "no_rights", oe, 0);
+        }
+        try
+        {
+            if (!StillRunning(h)) return EndRow(pid, "gone", 0, 0);
+            long create, exit, kernel, user;
+            if (!GetProcessTimes(h, out create, out exit, out kernel, out user)) return EndRow(pid, "no_rights", Marshal.GetLastWin32Error(), 0);
+            long seen = create / 10000 - EPOCH_DIFF_MS;
+            if (Math.Abs(seen - start) > 1) return EndRow(pid, "other_start", 0, seen);
+            if (f.Length == 3)
+            {
+                IntPtr jh = OpenJobObjectW(JOB_OBJECT_QUERY, false, f[2]);
+                if (jh == IntPtr.Zero)
+                {
+                    int je = Marshal.GetLastWin32Error();
+                    return je == 2 ? EndRow(pid, "not_in_job", 0, 0) : EndRow(pid, "no_rights", je, 0);
+                }
+                try
+                {
+                    bool inJob;
+                    if (!IsProcessInJob(h, jh, out inJob)) return EndRow(pid, "no_rights", Marshal.GetLastWin32Error(), 0);
+                    if (!inJob) return EndRow(pid, "not_in_job", 0, 0);
+                }
+                finally { CloseHandle(jh); }
+            }
+            if (TerminateProcess(h, 1)) return EndRow(pid, "ended", 0, 0);
+            int te = Marshal.GetLastWin32Error();
+            if (!StillRunning(h)) return EndRow(pid, "gone", 0, 0);
+            return EndRow(pid, te == 5 ? "no_rights" : "failed", te, 0);
+        }
+        finally { CloseHandle(h); }
+    }
+
+    static string End(string[] a)
+    {
+        StringBuilder sb = new StringBuilder();
+        sb.Append('[');
+        for (int i = 1; i < a.Length; i++)
+        {
+            if (i > 1) sb.Append(',');
+            string row;
+            try { row = EndOne(a[i]); } catch (Exception) { row = EndRow(0, "bad_entry", 0, 0); }
+            sb.Append(row);
+        }
+        sb.Append(']');
+        return sb.ToString();
+    }
+
     static string Handle(string cmd)
     {
         string[] a = cmd.Split(' ');
+        if (a[0] == "end") return End(a);
         if (a[0] == "snap") return Snap();
         if (a[0] == "ports") return Ports();
         if (a[0] == "self") return Self();
         if (a[0] == "jobcreate" && a.Length == 3) return JobCreate(a[1], int.Parse(a[2]));
+        if (a[0] == "keepmembers" && a.Length == 2) return KeepMembers(int.Parse(a[1]));
         if (a[0] == "jobquery") return JobQuery(false);
         if (a[0] == "jobrate" && a.Length == 3) return JobRate(a[1], int.Parse(a[2]));
         if (a[0] == "jobpids" && a.Length == 2) return JobPidsByName(a[1]);
@@ -429,6 +568,8 @@ const COMPILE_TIMEOUT_MS = 60_000;
 const ONESHOT_TIMEOUT_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 5_000;
 const MAX_FAILS = 3;
+const RETRY_BASE_MS = 5_000; // the pause after MAX_FAILS failures in a row; it doubles with each further failure
+const RETRY_MAX_MS = 300_000;
 const JOB_NAME_RE = /^(Local\\)?[A-Za-z0-9_.-]{1,120}$/; // optional Local\ namespace prefix, then plain characters (no spaces: the protocol is one line)
 
 export const sourceHash = (src = AC_PROC_SOURCE) => createHash('sha256').update(src).digest('hex').slice(0, 12);
@@ -454,6 +595,10 @@ export function findCsc(env = process.env, exists = existsSync) {
 // Per process: compile attempts that failed (never retried), and helpers that have failed too often.
 const failedCompile = new Set();
 const failCount = new Map();
+const failAt = new Map(); // exe -> time of its last failure
+let clock = Date.now;
+/** Test seam: the clock the retry pause is measured on. No argument restores the real one. */
+export function setHelperClock(fn = Date.now) { clock = fn; }
 // Why the native sampler is not serving right now, as a short phrase for status (null = it is serving). Set at each
 // point where a caller falls back to PowerShell, cleared by the next good snapshot. One value per process.
 let nativeWhy = null;
@@ -462,11 +607,19 @@ export const nativeFallbackReason = () => nativeWhy;
 /** Record (or, with null, clear) the reason. */
 export function noteNative(reason) { nativeWhy = reason ?? null; }
 /** Test seam: forget remembered failures and the reason. */
-export function resetHelperState() { failedCompile.clear(); failCount.clear(); nativeWhy = null; }
+export function resetHelperState() { failedCompile.clear(); failCount.clear(); failAt.clear(); clock = Date.now; nativeWhy = null; }
 
-function noteFail(exe) { failCount.set(exe, (failCount.get(exe) ?? 0) + 1); }
-function noteOk(exe) { failCount.delete(exe); }
-function broken(exe) { return (failCount.get(exe) ?? 0) >= MAX_FAILS; }
+function noteFail(exe) { failCount.set(exe, (failCount.get(exe) ?? 0) + 1); failAt.set(exe, clock()); }
+function noteOk(exe) { failCount.delete(exe); failAt.delete(exe); }
+/** Milliseconds until a helper that failed MAX_FAILS times or more may be tried again (0: it may). 5 s, doubling, at most 5 minutes. */
+function pauseLeft(exe) {
+  const n = failCount.get(exe) ?? 0;
+  if (n < MAX_FAILS) return 0;
+  const pause = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(20, n - MAX_FAILS));
+  return Math.max(0, (failAt.get(exe) ?? 0) + pause - clock());
+}
+function broken(exe) { return pauseLeft(exe) > 0; }
+const brokenWhy = (exe) => `ac-proc failed ${failCount.get(exe) ?? MAX_FAILS} times in a row; next try in about ${Math.ceil(pauseLeft(exe) / 1000)} s`;
 
 function tidyOld(dir, keep) {
   try {
@@ -488,7 +641,7 @@ export function ensureHelper({
 } = {}) {
   if (platform !== 'win32') return null;
   const exe = helperPath(env, src);
-  if (broken(exe)) { nativeWhy = 'ac-proc failed three times in a row'; return null; }
+  if (broken(exe)) { nativeWhy = brokenWhy(exe); return null; }
   if (failedCompile.has(exe)) { nativeWhy ??= 'ac-proc could not be compiled earlier in this process'; return null; }
   if (exists(exe)) return exe;
   const csc = findCsc(env, exists);
@@ -607,6 +760,72 @@ export function jobPidsOnce(name, opts = {}) {
   return jobReply(oneShot(['jobpids', name], opts));
 }
 
+const END_RESULTS = new Set(['ended', 'gone', 'other_start', 'not_in_job', 'no_rights', 'failed', 'refused', 'bad_entry']);
+const END_TIMEOUT_MS = 15_000;
+const MAX_END_ARG_CHARS = 30_000; // the Windows command line limit is 32767
+let compileKicked = false;
+
+/** Compile the helper in a separate hidden process (never blocks the caller); once per process. */
+function kickCompile(env) {
+  if (compileKicked) return;
+  compileKicked = true;
+  try {
+    const c = nodeSpawn(process.execPath, [fileURLToPath(import.meta.url), '--ensure'], { env, detached: true, stdio: 'ignore', windowsHide: true });
+    c.on?.('error', () => {});
+    c.unref?.();
+  } catch { /* the next call tries again after a restart */ }
+}
+
+/**
+ * End vetted processes in ONE helper call, without blocking the event loop. entries = [{pid, start, job?}] in the order they
+ * are to be handled (start = epoch ms as the snapshot gives it, job = optional job object name the process must be in).
+ * The helper opens each process once, reads its start time on that handle, checks the job on that handle and ends it through
+ * the same handle; one failure does not stop the rest. Resolves to [{pid, result, err?, seen?}] (result: ended | gone |
+ * other_start | not_in_job | no_rights | failed | refused | bad_entry), or null when the helper cannot run (no csc, not
+ * compiled yet, crash, timeout, unreadable reply): then the caller uses its fallback. Never ends anything it was not given.
+ * A helper that is not compiled yet is compiled in the background and null is returned for this call.
+ */
+export async function endProcessesOnce(entries, {
+  env = process.env, spawn = nodeSpawn, platform = process.platform, src, exists = existsSync, timeoutMs = END_TIMEOUT_MS,
+} = {}) {
+  if (platform !== 'win32' || !Array.isArray(entries) || entries.length === 0) return null;
+  const args = [];
+  for (const e of entries) {
+    const pid = e?.pid; const start = Math.round(Number(e?.start));
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(start)) return null;
+    if (e.job != null && !JOB_NAME_RE.test(String(e.job))) return null;
+    args.push(e.job != null ? `${pid}:${start}:${e.job}` : `${pid}:${start}`);
+  }
+  if (args.join(' ').length > MAX_END_ARG_CHARS) { nativeWhy = 'too many entries for one ac-proc call'; return null; }
+  const exe = helperPath(env, src);
+  if (broken(exe)) { nativeWhy = brokenWhy(exe); return null; }
+  if (failedCompile.has(exe)) return null;
+  if (!exists(exe)) { nativeWhy = 'ac-proc is not compiled yet'; kickCompile(env); return null; }
+  return new Promise((resolve) => {
+    let out = ''; let done = false; let child = null; let timer = null;
+    const finish = (v, why) => {
+      if (done) return; done = true; clearTimeout(timer);
+      if (v) { noteOk(exe); nativeWhy = null; } else { noteFail(exe); nativeWhy = why ?? 'ac-proc end failed'; }
+      resolve(v);
+    };
+    try { child = spawn(exe, ['end', ...args], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { finish(null, 'ac-proc could not be started'); return; }
+    timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } finish(null, 'ac-proc end timed out'); }, timeoutMs);
+    child.stdout?.on('data', (d) => { out += d; });
+    child.on('error', () => finish(null, 'ac-proc could not run'));
+    child.on('close', (code) => {
+      if (code !== 0 || !out) { finish(null, `ac-proc end failed (exit ${code ?? 'none'})`); return; }
+      try {
+        const rows = JSON.parse(out);
+        if (!Array.isArray(rows) || rows.length !== entries.length) throw new Error('shape');
+        finish(rows.map((r, i) => ({
+          pid: entries[i].pid, result: END_RESULTS.has(r?.r) ? r.r : 'failed',
+          ...(Number.isInteger(r?.err) ? { err: r.err } : {}), ...(Number.isFinite(r?.s) ? { seen: r.s } : {}),
+        })));
+      } catch { finish(null, 'ac-proc end returned unreadable output'); }
+    });
+  });
+}
+
 function jobReply(v) {
   if (!v || typeof v !== 'object') return null;
   if (v.ok === false) return { ok: false, reason: String(v.reason ?? 'the job could not be read').slice(0, 160) };
@@ -667,6 +886,9 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
     // Leg B: the lease job. Replies are values, never errors: {ok:false, reason} says why the job is not in use.
     jobCreate: async ({ name, pid }) => (JOB_NAME_RE.test(String(name)) && Number.isInteger(pid) && pid > 0 ? request(`jobcreate ${name} ${pid}`) : null),
     jobQuery: async () => request('jobquery'),
+    // At an orderly end: take kill-on-close off the wrapper's own Node job so programs the reaper spared keep running.
+    // Reply {ok, cleared} or {ok:false, reason}; null for a bad pid or no answer.
+    keepMembers: async (pid = process.pid) => (Number.isInteger(pid) && pid > 0 ? request(`keepmembers ${pid}`) : null),
     // CPU rate of the lease job: mode weight (1..9) | cap (1..10000) | off. Reply {ok, reason}; null for a bad request or no answer.
     jobRate: async (mode, value) => (['weight', 'cap', 'off'].includes(mode) && Number.isInteger(value) ? request(`jobrate ${mode} ${value}`) : null),
     // Read-only: members of a named job (see jobPidsOnce for the reply shapes). null for a bad name or no answer.
@@ -903,5 +1125,6 @@ async function selftestJob() {
   return ok ? 0 : 1;
 }
 
-if (isMain(import.meta.url) && process.argv.includes('--selftest-job')) selftestJob().then((c) => process.exit(c));
+if (isMain(import.meta.url) && process.argv.includes('--ensure')) process.exit(ensureHelper() ? 0 : 1);
+else if (isMain(import.meta.url) && process.argv.includes('--selftest-job')) selftestJob().then((c) => process.exit(c));
 else if (isMain(import.meta.url) && process.argv.includes('--selftest')) selftest().then((c) => process.exit(c));

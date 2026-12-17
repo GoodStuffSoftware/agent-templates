@@ -23,6 +23,8 @@ AC="$(ls -d "$HOME"/.claude/plugins/marketplaces/*/plugins/agent-companion 2>/de
 
 `--root DIR` is the state root; `--dry-run` writes nothing at all (it skips the scan and analyses the facts on disk); `--scheduled` is bounded (`--max-seconds` 120, `--max-days` 14) and honours the `usage_analysis` option; `--scenario a,b` is a restricted look that persists nothing. Say what the report says: a **gap** is data that is missing (never a zero), **deferred** is a day not settled yet, label **M** is measured and **E** is an estimate.
 
+A line starting `data:` in the summary means a lead transcript could not be read, a value was corrected ("was X, now Y"), or a figure uses such days. Only the lead compaction counts are too low then. Say so and name the dates; do not call the day wrong. The daily run recomputes the day by itself when the file changes, and the earlier value stays in `valueHistory`.
+
 ## The three layers (user > project > shipped)
 
 - **Shipped** `config/usage-analysis.defaults.json`: global scenarios. Do not edit it.

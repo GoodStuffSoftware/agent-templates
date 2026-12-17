@@ -6,7 +6,8 @@
 // recorded start and end times, and used for the wall figure), and an estimate,
 // labelled E, of what one process per event would save. Method: scripts/lib/hook-timing.mjs.
 //
-// Read-only. Never writes anything.
+// Reads the timing files and the slow-run record. The one thing it writes: the daily per-handler summary (telemetry/hook-slow-daily.json, 60 days),
+// which it brings up to date from the rotated timing files before it reads (the release watch tick does the same every 10 minutes).
 //
 // Usage:
 //   node hook-timing.mjs                       # last 7 days
@@ -17,6 +18,10 @@
 //   node hook-timing.mjs --file <path>         # read this file only
 
 import { readTimingRows, inWindow, analyze, renderText } from './lib/hook-timing.mjs';
+import { unreadNote } from './lib/read-lines.mjs';
+import { telemetryDir } from '../hooks/lib/context.mjs';
+import { foldHookTimingDaily } from '../hooks/lib/hook-slow-daily.mjs';
+import { readSlowRows, slowCauses } from './lib/hook-slow.mjs';
 
 const argv = process.argv.slice(2);
 const val = (n) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
@@ -52,11 +57,17 @@ if (val('--day')) {
 }
 
 const file = val('--file');
-const rows = inWindow(readTimingRows(file ? { files: [file] } : {}), { sinceMs, untilMs });
+const unread = [];
+const rows = inWindow(readTimingRows({ ...(file ? { files: [file] } : {}), unread }), { sinceMs, untilMs });
 const result = analyze(rows);
+if (!file) {
+  try { foldHookTimingDaily(telemetryDir()); } catch { /* the summary never changes the report */ }
+  try { result.slowCauses = slowCauses(readSlowRows(telemetryDir(), { sinceMs, untilMs })); } catch { /* none */ }
+}
 
 if (has('--json')) {
-  process.stdout.write(`${JSON.stringify({ window: label, ...result }, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify({ window: label, ...result, ...(unread.length ? { unread: unreadNote(unread) } : {}) }, null, 2)}\n`);
 } else {
   process.stdout.write(`${renderText(result, label)}\n`);
+  if (unread.length) process.stdout.write(`${unreadNote(unread)}\n`);
 }

@@ -1,13 +1,13 @@
 // The hook dispatcher's runner: starts the handlers of one hook event, each in its own worker thread (or, in the `processes`
 // fallback mode, its own child process), waits for them under per-handler timeouts and a dispatcher self-deadline, and hands back
 // one result per started handler for dispatch-merge.mjs. hooks/dispatch.mjs is the entry point; docs/adr/0013-hook-dispatcher.md
-// says why. Imports node built-ins and dispatch-*.mjs only: nothing here may load context.mjs before the reply is printed.
+// says why. Imports node built-ins and dispatch-*.mjs only: nothing here may load context.mjs before the reply is printed. (The notice
+// gate, notice-gate.mjs, is imported only for a prompt that carries a paused-worker notice or when notices are held for the session.)
 //
 // A handler's failure is its own result and nothing else: a throw, a hang past its timeout, a process.exit, an exit code, more
 // than MAX_OUT_BYTES of output each end that handler's worker (or child) and mark that handler's result, while the others run to
 // the end. The dispatcher never throws out of runHandlers().
 import { readFileSync, readdirSync, writeFileSync, unlinkSync, mkdirSync, statSync, renameSync, appendFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,8 @@ import { Worker } from 'node:worker_threads';
 import { selectHandlers } from './dispatch-match.mjs';
 import { mergeResults } from './dispatch-merge.mjs';
 import { redact } from './redact.mjs';
+import { heldDir, hasLiveFiles } from './dispatch-held.mjs';
+import { stateRoot } from './dispatch-state.mjs';
 
 /** A handler's stdout (and, separately, its stderr) past this many bytes ends the handler: its result is a crash, not a reply. */
 export const MAX_OUT_BYTES = 3 * 1024 * 1024;
@@ -39,6 +41,19 @@ export const MODES = Object.freeze(['threads', 'processes']);
 // stuck thread (30 s for a 30 s child). So the entry point asks here before it exits.
 const liveWorkers = new Set();
 export const liveWorkerCount = () => liveWorkers.size;
+
+// Which handlers of this dispatch are still running, for the slow-run record (lib/dispatch-probe.mjs). Bookkeeping only: it never
+// changes a result, and the `.then` below has a rejection handler so it cannot raise one of its own.
+const progress = new Map();
+/** [{ id, started, ms, outcome }] for every handler this process started; `ms` is null while it runs. */
+export const handlerProgress = () => [...progress.entries()].map(([id, s]) => ({ id, started: s.started, ms: s.ms, outcome: s.outcome }));
+function trackProgress(row, run) {
+  try {
+    const s = { started: Date.now(), ms: null, outcome: null };
+    progress.set(row.id, s);
+    run.promise.then((r) => { s.ms = r && Number.isFinite(r.ms) ? r.ms : Date.now() - s.started; s.outcome = (r && r.outcome) || 'ok'; }, () => {});
+  } catch { /* bookkeeping only */ }
+}
 /** Resolve true once every worker thread has ended, false after `ms` with some still alive. */
 export function drainWorkers(ms) {
   if (!liveWorkers.size) return Promise.resolve(true);
@@ -64,11 +79,9 @@ export function forceExit(code) {
 // A dispatcher the V8 worker abort (nodejs/node#67550) or a kill ends leaves no JS behind. So each dispatcher writes one small file
 // before it starts the handlers and removes it when it has printed its reply; the next dispatcher's post-reply step turns a marker
 // whose process is gone (or very old) into a hook-timing row `{ hook: "dispatch-aborted", via: "dispatch", outcome: "aborted" }`.
-// `node scripts/hook-timing.mjs` counts those. The state root is resolved the way context.mjs stateRootPath() does, and
+// `node scripts/hook-timing.mjs` counts those. The state root (dispatch-state.mjs) is resolved the way context.mjs stateRootPath() does, and
 // tests/dispatch-worker-safety.test.mjs checks the two agree.
-function stateRoot(env = process.env) {
-  return env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');
-}
+export { stateRoot };
 export function inflightDir(env = process.env) {
   return join(stateRoot(env), 'telemetry', 'dispatch-inflight');
 }
@@ -446,7 +459,7 @@ export async function runHandlers({ rows, stdin, event, hooksDir, mode = 'thread
   const starter = (row) => (mode === 'processes' || isolatesProcess(row) ? runInProcess : runInWorker);
   const runs = [];
   for (const row of rows) {
-    try { runs.push(starter(row)(row, { stdin, event, hooksDir, env })); } catch (e) {
+    try { const run = starter(row)(row, { stdin, event, hooksDir, env }); runs.push(run); trackProgress(row, run); } catch (e) {
       const r = { id: row.id, exit: 1, stdout: '', stderr: String((e && e.message) || e), timedOut: false, crashed: true, ms: 0, outcome: 'crash', started: Date.now(), chars: 0, reason: 'start-failed' };
       if (row.updatesInputFor !== undefined) r.updatesInputFor = row.updatesInputFor;
       runs.push({ promise: Promise.resolve(r), abort() {} });
@@ -476,6 +489,36 @@ function parsePayload(stdin) {
 
 // registry rows + one stdin text -> { stdout, stderr, exit, results, meta, payload, started, skipped, deadlineHit, mode }
 // stdout/stderr/exit are what the dispatcher prints and exits with. A registry that is missing or bad: nothing printed, exit 0.
+// ---- the notice gate (UserPromptSubmit) ------------------------------------------------------------------------------------------
+// Both calls fail open: whatever goes wrong, the prompt is handled as if the gate were not there.
+const PAUSED_SUMMARY = 'is waiting on its own background work';
+async function holdPrompt(payload, env) {
+  try {
+    const p = payload && payload.prompt;
+    if (typeof p !== 'string' || !p.includes(PAUSED_SUMMARY)) return null; // the common prompt: one string search, nothing loaded
+    const { holdNotice } = await import('./notice-gate.mjs');
+    return await holdNotice(payload, { root: stateRoot(env), env });
+  } catch { return null; }
+}
+
+// After the handlers: held texts go out as one more additionalContext piece, last, in the room the others left. Skipped when a handler
+// blocked the prompt (it is not a turn then, nothing may be marked handed over).
+async function addHandover(payload, results, env) {
+  try {
+    const sid = payload && payload.session_id;
+    if (typeof sid !== 'string' || !sid) return;
+    const root = stateRoot(env);
+    try { if (!hasLiveFiles(readdirSync(heldDir(root, sid)))) return; } catch { return; } // nothing to hand over for this session: no import
+    if (results.some((r) => r.exit === 2 || /"decision"\s*:\s*"block"/.test(r.stdout || ''))) return;
+    const { takeHeld } = await import('./notice-gate.mjs');
+    const othersChars = results.reduce((n, r) => n + (r.stdout || '').length, 0);
+    const text = await takeHeld(payload, { root, othersChars });
+    if (!text) return;
+    const stdout = JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } });
+    results.push({ id: 'notice-hold.handover', exit: 0, stdout, stderr: '', timedOut: false, crashed: false, ms: 0, outcome: 'ok', started: Date.now(), chars: stdout.length });
+  } catch { /* fail open */ }
+}
+
 export async function dispatch({ event, group, stdin, registryPath, rows, hooksDir, env = process.env, mode, mark = false }) {
   const empty = { stdout: '', stderr: '', exit: 0, results: [], meta: null, payload: {}, started: [], skipped: [], deadlineHit: false, mode: mode || 'threads', registry: false };
   if (!event) return empty;
@@ -484,6 +527,14 @@ export async function dispatch({ event, group, stdin, registryPath, rows, hooksD
   const payload = parsePayload(stdin);
   const dir = hooksDir || (registryPath ? dirname(registryPath) : '.');
   const useMode = mode || dispatchMode(env);
+  // The hold decision comes before every other handler: a held prompt runs none of them and writes no state of theirs.
+  if (event === 'UserPromptSubmit') {
+    const held = await holdPrompt(payload, env);
+    if (held) {
+      const chars = held.stdout.length;
+      return { ...empty, payload, mode: useMode, registry: true, stdout: held.stdout, meta: { mode: 'single', emitters: ['notice-hold'], ignored: [], conflicts: [], droppedUpdatedInput: false, over: false, chars, blockedBy: [], spilled: 0, spills: [] } };
+    }
+  }
   const { run, skipped } = planHandlers({ rows: reg, event, payload, group, env });
   const out = { ...empty, payload, skipped, mode: useMode, registry: true };
   if (!run.length) return out;
@@ -492,10 +543,29 @@ export async function dispatch({ event, group, stdin, registryPath, rows, hooksD
   const ran = await runHandlers({ rows: run, stdin, event, hooksDir: dir, mode: useMode, env });
   out.results = ran.results;
   out.deadlineHit = ran.deadlineHit;
+  if (event === 'UserPromptSubmit') await addHandover(payload, ran.results, env);
   try {
     const merged = mergeResults({ event, toolName: typeof payload.tool_name === 'string' ? payload.tool_name : undefined, results: ran.results });
     out.stdout = merged.stdout; out.stderr = merged.stderr; out.exit = merged.exit; out.meta = merged.meta;
   } catch { /* a merge that throws prints nothing: fail open */ }
+  // The python_stdin_guard safety net (lib/python-stdin-net.mjs): poll-guard stands down for an empty heredoc on `python3 -` because
+  // bash-tail rewrites it; when the merged reply does not carry that fix (a handler lost, a served call, a rewrite that did not
+  // happen) the call is refused here. Only a Bash call whose command has a heredoc and "py" in it loads the module.
+  if (event === 'PreToolUse' && payload.tool_name === 'Bash') {
+    try {
+      const c = payload.tool_input && payload.tool_input.command;
+      if (typeof c === 'string' && c.includes('<<') && /py/i.test(c)) {
+        const { pythonStdinNet } = await import('./python-stdin-net.mjs');
+        const net = pythonStdinNet(payload, out.stdout);
+        if (net) {
+          const extra = { id: 'python-stdin.net', exit: 0, stdout: net.reply, stderr: '', timedOut: false, crashed: false, ms: 0, outcome: 'ok', started: Date.now(), chars: net.reply.length };
+          out.results = [...ran.results, extra];
+          const m2 = mergeResults({ event, toolName: payload.tool_name, results: out.results });
+          out.stdout = m2.stdout; out.stderr = m2.stderr; out.exit = m2.exit; out.meta = m2.meta;
+        }
+      }
+    } catch { /* fail open: the merged reply stands */ }
+  }
   return out;
 }
 

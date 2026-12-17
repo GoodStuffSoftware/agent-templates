@@ -1040,7 +1040,7 @@ export function adviseFromInputs(inputs, {
     generatedAt: new Date(inputs.nowMs).toISOString(),
     windowDays: inputs.windowDays,
     scan: inputs.scan && {
-      filesFound: inputs.scan.filesFound, filesRead: inputs.scan.filesRead, filesSkipped: inputs.scan.filesSkipped,
+      filesFound: inputs.scan.filesFound, filesRead: inputs.scan.filesRead, filesSkipped: inputs.scan.filesSkipped, unreadNote: inputs.scan.unreadNote || '',
       truncated: inputs.scan.truncated, wallMs: inputs.scan.wallMs, rootExists: inputs.scan.exists,
       excludedBenchProjects: inputs.excludedBenchProjects ?? 0,
     },
@@ -1274,6 +1274,7 @@ export function formatAdvice(a, { curve = false } = {}) {
   out.push(`cache-advisor — last ${a.windowDays}d (${a.generatedAt})`);
   out.push(`files: ${s.filesRead} read of ${s.filesFound}, ${((s.wallMs || 0) / 1000).toFixed(1)}s; `
     + `${s.excludedBenchProjects || 0} benchmark project dir(s) excluded (synthetic runs are never pooled with your traffic)`);
+  if (s.unreadNote) out.push(s.unreadNote);
   if (cov.truncated) {
     out.push(`PARTIAL READ: the time budget stopped after ${cov.filesRead} of ${cov.filesFound} files, newest first. Traffic is complete only for the newest ${cov.completeDays.toFixed(1)}d; `
       + `older traffic is partly read, so the model mix leans to recent work. Run without --max-ms for the full ${a.windowDays}d.`);

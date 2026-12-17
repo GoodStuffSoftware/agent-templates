@@ -6,7 +6,14 @@
 // terminal (isatty True), starts the REPL and spins at ~1 MB/s of stderr, forever, through every
 // entry point (the shims, `py`, the real python.exe). NUL stdin comes from `< /dev/null`, an
 // empty heredoc, or the Bash tool's own stdin in background runs. Safe: -c, -m, a script path,
-// a heredoc with a body, a pipe (even empty), an empty file. 3.12 is unaffected.
+// a heredoc with a body (blank lines or one comment line count: measured 2026-12-14), a pipe (even empty), an empty
+// file. 3.12 is unaffected.
+//
+// Rewrite (0.36.21): an EMPTY heredoc straight on the launcher (`python3 - <<'EOF' ... EOF` with nothing between) is not
+// refused when it can be corrected with certainty: the `-` becomes `-c ''` (same options, arguments, redirects, the rest
+// untouched), a program that does nothing and cannot hang. hooks/bash-tail.mjs applies it (updatedInput, in its fixed
+// order); poll-guard.mjs stands down for exactly the commands pythonStdinRewriteFor() accepts. Anything less plain (a pipe,
+// a group, a loop, a function, two stdin redirects, a bare `python3`) keeps the refusal. Only in deny mode.
 //
 // One linear pass splits a Bash command into simple commands (quotes, escapes, comments, $(..),
 // backticks, heredoc bodies skipped as data), then checks each Python launcher. Any exception
@@ -27,6 +34,7 @@ import { recordDenial } from './context.mjs';
 export const PY_ACK = /guard-ack:\s*python-stdin/i;
 
 export const PY_MSG =
+  'Give Python a program: `python3 -c \x27...\x27`, a script file, or a heredoc with a body. ' +
   'Python reading its program from stdin with nothing on stdin hangs here (Python 3.14 on Windows takes the NUL device for a terminal and spins at ~1 core, ' +
   'outliving the tool timeout). It fires on `python3 -` or a bare `python3` with `< /dev/null`, an EMPTY heredoc, or no stdin at all. ' +
   'Next call, pick one: write the program to a script file and run `python3 <file>` (best for anything long); `python3 -c \x27...\x27`; ' +
@@ -138,6 +146,84 @@ function pyStdinHang(cmd) {
   return judge(ctx);
 }
 
+// Index (in args) of the `-` word that makes Python read stdin, or -1 when it is something else (bare, `--`).
+function pyDashIndex(args) {
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (a === '-') return k;
+    if (a === '--' || a.startsWith('--')) return -1;
+    if (a.length > 1 && a[0] === '-') {
+      if (/^-0/.test(a)) return -1;
+      if (/^-[1-9]/.test(a) || /^-V:/i.test(a)) continue;
+      for (let c = 1; c < a.length; c++) {
+        const ch = a[c];
+        if (ch === 'c' || ch === 'm' || ch === 'h' || ch === '?' || ch === 'V') return -1;
+        if (ch === 'W' || ch === 'X') { if (c === a.length - 1) k++; break; }
+      }
+      continue;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+// The edit that makes one offending command safe, or null when it is not certain: top level, not piped, no group or function
+// around it, exactly one stdin redirect and it is a heredoc with NO body, and the program word is a literal `-`.
+function pyRewriteEdit(cmd, c) {
+  if (c.frame || c.piped || c.afterGroup || c.fnDef) return null;
+  const sins = c.redirs.filter(stdinRedir);
+  if (sins.length !== 1 || !(sins[0].op === '<<' || sins[0].op === '<<-') || sins[0].bodyEmpty !== true) return null;
+  const idx = pyDashIndex(c.words.slice(c.k + 1));
+  if (idx < 0) return null;
+  const span = c.spans[c.k + 1 + idx];
+  if (!span || cmd.slice(span[0], span[1]) !== '-') return null;
+  return { start: span[0], end: span[1] };
+}
+
+/**
+ * The corrected command, { command, count }, or null (no rewrite: allowed as is, or refused as today). Only when every offending
+ * python in the command is one plain empty heredoc on `-` and the corrected text no longer trips the guard. Deny mode only.
+ * opts: platform, mode, cap (the plugin's max command length: no rewrite that would push a command past it).
+ */
+export function pythonStdinRewrite(command, opts = {}) {
+  try {
+    const platform = opts.platform ?? process.platform;
+    const mode = String(opts.mode ?? 'deny').toLowerCase();
+    if (platform !== 'win32' || mode !== 'deny') return null;
+    const cmd = String(command || '');
+    if (!cmd || PY_ACK.test(cmd) || !/py/i.test(cmd)) return null;
+    const ctx = { done: [], fns: [] };
+    scan(cmd, 0, null, 0, null, ctx);
+    const bad = [];
+    judge(ctx, bad);
+    if (!bad.length) return null;
+    const edits = [];
+    for (const c of bad) { const e = pyRewriteEdit(cmd, c); if (!e) return null; edits.push(e); }
+    edits.sort((a, b) => b.start - a.start);
+    let out = cmd;
+    for (const e of edits) out = out.slice(0, e.start) + "-c ''" + out.slice(e.end);
+    if (pyStdinHang(out)) return null;
+    const cap = Number(opts.cap) || 0;
+    if (cap && out.length > cap && cmd.length <= cap) return null;
+    return { command: out, count: edits.length };
+  } catch { return null; }
+}
+
+/**
+ * The one decision both hooks share, so they cannot disagree: p is the hook payload, opts as pythonStdinRewrite plus
+ * opts.hit(p, command), the settings deny/ask rule check (a rule that could match the original or the corrected text leaves the
+ * command alone). Returns { command, count } or null.
+ */
+export function pythonStdinRewriteFor(p, opts = {}) {
+  try {
+    const command = ((p || {}).tool_input || {}).command;
+    const r = pythonStdinRewrite(command, opts);
+    if (!r) return null;
+    if (typeof opts.hit === 'function' && (opts.hit(p, command) || opts.hit(p, r.command))) return null;
+    return r;
+  } catch { return null; }
+}
+
 // One linear pass over cmd[i0..]. base: the frame the text runs inside (null at the top). term: ')' or '`' when this is
 // the body of a substitution inside double quotes (the scan stops after its closing character). Simple commands go to
 // ctx.done; function-body frames to ctx.fns. Returns the index to continue from.
@@ -150,7 +236,7 @@ function scan(cmd, i0, base, depth, term, ctx) {
   const pending = [];    // heredocs whose body starts at the next newline
   const hdr = [];        // for/while/until headers seen, each holding whether its input is piped; popped by the matching `do`
   let i = i0, cur = null, gtop = base; // gtop: the innermost open ( ) / { } / do..done frame (each frame points at its parent)
-  const start = (piped) => { cur = { words: [], redirs: [], piped, frame: gtop, afterGroup: null, fnDef: false, fnName: null, lead: true }; };
+  const start = (piped) => { cur = { words: [], redirs: [], piped, frame: gtop, afterGroup: null, fnDef: false, fnName: null, lead: true, spans: [] }; };
   const open = (kind, piped, extra) => {
     const fr = { kind, parentG: gtop, piped, redirs: [], res: undefined, ...extra };
     stack.push(fr); gtop = fr;
@@ -240,10 +326,10 @@ function scan(cmd, i0, base, depth, term, ctx) {
       if (cmd[i + 1] === '|') { i += 2; start(false); } else { i += cmd[i + 1] === '&' ? 2 : 1; start(true); }
       continue;
     }
-    if (c === '$' && cmd[i + 1] === '(' && cmd[i + 2] === '(') { cur.words.push(' '); i = skipArith(i + 3); continue; } // $(( .. ))
+    if (c === '$' && cmd[i + 1] === '(' && cmd[i + 2] === '(') { cur.words.push(' '); cur.spans.push(null); i = skipArith(i + 3); continue; } // $(( .. ))
     if (c === '(' && cmd[i + 1] === '(' && cur.words.length === 0) { finish(); i = skipArith(i + 2); start(false); continue; } // (( .. ))
     if ((c === '$' || c === '<' || c === '>') && cmd[i + 1] === '(') { // $(..), <(..), >(..)
-      cur.words.push('\0'); openSub('subst'); i += 2; start(false); continue;
+      cur.words.push('\0'); cur.spans.push(null); openSub('subst'); i += 2; start(false); continue;
     }
     if (c === '(') {
       let j = i + 1;
@@ -272,7 +358,7 @@ function scan(cmd, i0, base, depth, term, ctx) {
       i++;
       const top = stack[stack.length - 1];
       if (!top && term === '`') { finish(); return i; } // the end of a backtick substitution inside double quotes (i is past it)
-      if (top && top.kind === 'bt') { finish(); pop(); cur = top.saved; } else { cur.words.push('\0'); openSub('bt'); start(false); }
+      if (top && top.kind === 'bt') { finish(); pop(); cur = top.saved; } else { cur.words.push('\0'); cur.spans.push(null); openSub('bt'); start(false); }
       continue;
     }
     PY_FD.lastIndex = i;
@@ -298,6 +384,7 @@ function scan(cmd, i0, base, depth, term, ctx) {
       if (op === '<<' || op === '<<-') pending.push({ delim: r.target, strip: op === '<<-', r });
       continue;
     }
+    const w0 = i;
     const w = readWord();
     if (!w && i < n && !stop(cmd[i])) { i++; continue; } // never stall
     if (cur.words.length === 0) {
@@ -319,7 +406,7 @@ function scan(cmd, i0, base, depth, term, ctx) {
       if (!PY_LEAD.has(w)) cur.lead = false;
     }
     cur.afterGroup = null;
-    cur.words.push(w);
+    cur.words.push(w); cur.spans.push([w0, i]);
     if (w === 'in' && cur.words[0] === 'case') { const t = stack[stack.length - 1]; if (t && t.kind === 'case') t.pat = true; }
   }
   finish();
@@ -332,7 +419,7 @@ const redirFed = (r) => ((r.op === '<<' || r.op === '<<-') ? r.bodyEmpty === fal
 const stdinRedir = (r) => r.fd === '0' && r.op[0] === '<';
 
 // Decide on the commands scan() found. Returns PY_MSG for the first python that reads stdin with nothing feeding it.
-function judge(ctx) {
+function judge(ctx, collect) { // collect (an array): every offending command is pushed there and the verdict is PY_MSG when any
   const { done, fns } = ctx;
   let steps = 0;
   const tick = () => { if (++steps > PY_BUDGET) throw new Error('step budget'); };
@@ -397,9 +484,9 @@ function judge(ctx) {
     if (k >= w.length) continue;
     if (!PY_LAUNCHER.test(w[k].split(/[\\/]/).pop())) continue;
     if (!pyReadsStdin(w.slice(k + 1))) continue;
-    if (!cmdFed(c)) return PY_MSG;
+    if (!cmdFed(c)) { if (!collect) return PY_MSG; collect.push(c); }
   }
-  return null;
+  return collect && collect.length ? PY_MSG : null;
 }
 
 /**
@@ -410,6 +497,8 @@ function judge(ctx) {
 export function pythonStdinGuard(payload, opts = {}) {
   const command = ((payload || {}).tool_input || {}).command;
   const r = pythonStdinCheck(command, opts);
+  // A command bash-tail.mjs corrects (pythonStdinRewriteFor) is not refused: the rewrite is its own outcome, logged by bash-tail.
+  if (r && r.mode === 'deny' && pythonStdinRewriteFor(payload, opts)) return null;
   if (r) {
     try { recordDenial('python-stdin', payload, `python reading its program from stdin: ${String(command)}`, r.mode === 'warn' ? 'warn' : 'deny'); } catch { /* telemetry never blocks */ }
   }

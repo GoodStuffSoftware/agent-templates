@@ -46,9 +46,11 @@
 // rows. A handler row the dispatcher wrote for a handler that timed out or crashed may lack cpu_ms and t0; it is kept.
 // A log with no dispatcher and no handler rows reads exactly as before: `dispatch` is null and nothing else changes.
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { readLinesCounted } from './read-lines.mjs';
 import { join } from 'node:path';
 import { telemetryDir, hookTimingFiles } from '../../hooks/lib/context.mjs';
+import { slowCausesLine } from './hook-slow.mjs';
 
 const num = (x) => typeof x === 'number' && Number.isFinite(x);
 
@@ -92,14 +94,13 @@ function usable(r) {
 }
 
 // Rows from every rotated file (oldest first) then the live file. A malformed line is skipped.
-export function readTimingRows({ dir = telemetryDir(), files } = {}) {
+export function readTimingRows({ dir = telemetryDir(), files, unread = null } = {}) {
   const paths = files || hookTimingFiles(dir);
   const rows = [];
   for (const f of paths) {
     if (!existsSync(f)) continue;
-    let text = '';
-    try { text = readFileSync(f, 'utf8'); } catch { continue; }
-    for (const line of text.split('\n')) {
+    // Line by line, whatever the size. A file that cannot be read is added to `unread` (when given) and the lines before the error stand.
+    for (const line of readLinesCounted(f, { unread })) {
       if (!line.trim()) continue;
       try {
         const r = usable(JSON.parse(line));
@@ -405,6 +406,7 @@ export function renderText(res, windowLabel = '') {
   L.push(`hook-timing${windowLabel ? ` — ${windowLabel}` : ''}`);
   if (!res.totals.processes && !res.dispatch) {
     L.push('no hook-timing rows in this window (option hook_timing_telemetry on? file: telemetry/hook-timing.jsonl)');
+    if (res.slowCauses) { L.push(''); L.push(slowCausesLine(res.slowCauses)); }
     return L.join('\n');
   }
   L.push(`rows: ${res.totals.processes} processes, ${res.totals.toolCalls} tool calls, ${res.from} to ${res.to}`);
@@ -471,5 +473,6 @@ export function renderText(res, windowLabel = '') {
       }
     }
   }
+  if (res.slowCauses) { L.push(''); L.push(slowCausesLine(res.slowCauses)); }
   return L.join('\n');
 }

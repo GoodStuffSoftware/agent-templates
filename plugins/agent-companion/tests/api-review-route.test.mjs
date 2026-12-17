@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, utimes
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { briefDeclarations } from '../hooks/lib/brief-directives.mjs';
-import { routeReview, apiMarker, briefNeedsRun, diffRangeOf, diffRangeInfo, briefHash, notePendingRouted } from '../hooks/lib/sg-review-route.mjs';
+import { routeReview, apiMarker, briefNeedsRun, diffRangeOf, diffRangeInfo, briefHash, notePendingRouted, runnerPrompt } from '../hooks/lib/sg-review-route.mjs';
 import { DEFAULT_SHARES, decide, reviewShareLines } from '../scripts/lib/api-credits.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'ac-route-'));
@@ -281,4 +281,84 @@ test('needs-run: API: no, API: plan and a pinned target keep their own reasons; 
   assert.equal((await call(BRIEF(`API: target=nosuch\n${order}`))).route_reason, 'unknown-target', 'a pinned target is not overridden by the needs-run rule');
   assert.equal(briefNeedsRun(BRIEF('```\nrun the e2e specs\n```\nRead the diff.')), null, 'code blocks are not orders');
   assert.equal((await call(BRIEF(order), { deps: { opt: optsOf('off') } })).route_reason, 'off', 'off stays off');
+});
+
+const SA = 'abc' + '1234', SB = 'def' + '5678'; // commit-id-shaped, built so the push scan does not flag made-up ids
+// ---- 0.36.21: ranges read from words, the folder lookup, and the one retry after a range failure ----
+const WORDS = (extra = '') => `TYPE: code-review\nWRITER: sonnet/high\nROLE: reviewer\nRISK: mid\n${extra}\nPlease read what git diff ${SA} ${SB} shows.\n`;
+const freshTel = () => { const d = mkdtempSync(join(tmpdir(), 'ac-route-tel-')); return { d, deps: { telemetryDir: () => d } }; };
+const rangeRow = (cwd, over = {}) => JSON.stringify({ source: 'api-review', ok: false, reason: 'range_head', diff_ref: 'main..fix/zz-demo', cwd, at: new Date().toISOString(), ...over }) + '\n';
+
+test('0.36.21: a range read from words with no folder found goes to the plan as no-range, and the governor is never asked', async () => {
+  let asked = 0;
+  const r = await call(WORDS(), { deps: { ...freshTel().deps, decide: () => { asked += 1; return API(); }, findWorkdir: async () => null } });
+  assert.deepEqual([r.route, r.route_reason, r.updatedInput], ['subagent', 'no-range', null]);
+  assert.equal(asked, 0);
+  const real = await call(WORDS(), { deps: { ...freshTel().deps } }); // the real lookup: the spawner folder is not a repository
+  assert.equal(real.route_reason, 'no-range');
+});
+
+test('0.36.21: a range read from words with a folder where both ends resolve goes to the API in that folder', async () => {
+  let seen = null;
+  const r = await call(WORDS(), { deps: { ...freshTel().deps, findWorkdir: async (a) => { seen = a; return { dir: '/zz/repo', source: 'git-c' }; } } });
+  assert.equal(r.route, 'api');
+  assert.match(r.updatedInput.prompt, new RegExp(`--diff-ref "${SA}\\.\\.${SB}"`));
+  assert.match(r.updatedInput.prompt, /--cwd "\/zz\/repo"/);
+  assert.equal(seen.verifyLine, true, 'a range from words is checked in the folder');
+  assert.equal(r.retry, undefined);
+  assert.match(r.updatedInput.prompt, /Exception: when the reason names the range head/, 'the first run tells the agent how to retry');
+});
+
+test('0.36.21: a lookup that throws lets the spawn through; one that never finishes in time finds nothing', async () => {
+  const boom = await call(WORDS(), { deps: { ...freshTel().deps, findWorkdir: async () => { throw new Error('git broke'); } } });
+  assert.deepEqual([boom.route, boom.route_reason, boom.updatedInput], ['subagent', 'error', null]);
+  const slow = await call(WORDS(), { deps: { ...freshTel().deps, rangeDeps: { git: () => { throw new Error('timed out'); }, now: () => 0 } } });
+  assert.equal(slow.route_reason, 'no-range');
+  assert.equal(slow.updatedInput, null);
+});
+
+test('0.36.21: the first range failure retries once on the API in the new folder, for a lead and for a subagent', async () => {
+  for (const subagentCaller of [false, true]) {
+    const t = freshTel();
+    writeFileSync(join(t.d, 'review-verdicts.jsonl'), rangeRow('/zz/old'));
+    const r = await call(BRIEF('WORKTREE: /zz/new'), { subagentCaller, deps: { ...t.deps, findWorkdir: async () => ({ dir: '/zz/new', source: 'line' }) } });
+    assert.equal(r.route, 'api', `caller ${subagentCaller ? 'subagent' : 'lead'}`);
+    assert.equal(r.retry, true);
+    assert.match(r.updatedInput.prompt, /--cwd "\/zz\/new"/);
+    assert.doesNotMatch(r.updatedInput.prompt, /Exception:/, 'the retry run has no second retry');
+    assert.match(r.updatedInput.prompt, /`API: no` added/, 'the retry run keeps the old fallback sentence');
+  }
+});
+
+test('0.36.21: the retry in the same folder, or with no folder, goes to the plan as repeat and is still marked as a retry', async () => {
+  const t = freshTel();
+  writeFileSync(join(t.d, 'review-verdicts.jsonl'), rangeRow('C:\\zz\\old\\'));
+  const same = await call(BRIEF(), { deps: { ...t.deps, findWorkdir: async () => ({ dir: 'c:/zz/old', source: 'line' }) } });
+  assert.deepEqual([same.route, same.route_reason, same.retry], ['subagent', 'repeat', true]);
+  const none = await call(BRIEF(), { deps: { ...t.deps, findWorkdir: async () => null } });
+  assert.deepEqual([none.route, none.route_reason, none.retry], ['subagent', 'repeat', true]);
+});
+
+test('0.36.21: a second range failure goes to the plan with no retry mark; an old row, another range or another reason does not count', async () => {
+  const t = freshTel();
+  writeFileSync(join(t.d, 'review-verdicts.jsonl'), rangeRow('/zz/a') + rangeRow('/zz/b'));
+  const two = await call(BRIEF(), { deps: { ...t.deps, findWorkdir: async () => ({ dir: '/zz/new', source: 'line' }) } });
+  assert.deepEqual([two.route, two.route_reason, two.retry], ['subagent', 'repeat', undefined]);
+  const t2 = freshTel();
+  const old = new Date(Date.now() - 2 * 3600000).toISOString();
+  writeFileSync(join(t2.d, 'review-verdicts.jsonl'), rangeRow('/zz/a', { at: old }) + rangeRow('/zz/a', { diff_ref: 'main..other' }) + rangeRow('/zz/a', { reason: 'max_turns' }));
+  const none = await call(BRIEF(), { deps: { ...t2.deps, findWorkdir: async () => ({ dir: '/zz/new', source: 'line' }) } });
+  assert.equal(none.route, 'api');
+  assert.equal(none.retry, undefined);
+});
+
+test('0.36.21: runnerPrompt names the lines to add, only on the first run', () => {
+  const a = { briefFile: '/b.md', reviewFile: '/r.md', range: 'a..b', cwd: '/w' };
+  const first = runnerPrompt(a);
+  assert.match(first, /`WORKTREE: <folder>`/);
+  assert.match(first, /`Diff: <base>\.\.<head>`/);
+  assert.match(first, /A second failure runs the review on the plan/);
+  const retry = runnerPrompt({ ...a, retry: true });
+  assert.doesNotMatch(retry, /Exception:/);
+  assert.match(retry, /API: no/);
 });

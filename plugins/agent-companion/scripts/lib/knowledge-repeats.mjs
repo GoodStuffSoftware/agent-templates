@@ -6,12 +6,13 @@
 //   recordFix(opts)            appends one line to knowledge-fixes.jsonl beside the log
 //   renderRepeats(result)      the text `knowledge.mjs repeats` prints
 
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { tokenize } from '../../hooks/lib/memory-index.mjs';
-import { appendRows, readLessons, logPathFor } from '../../hooks/lib/knowledge-lesson-log.mjs';
+import { appendRows, logPathFor } from '../../hooks/lib/knowledge-lesson-log.mjs';
 import { writeTextAtomic } from '../../hooks/lib/context.mjs';
+import { readLinesCounted, unreadWhy } from './read-lines.mjs';
 
 export const FIXES_FILE = 'knowledge-fixes.jsonl';
 export const WINDOW_DAYS = 28;
@@ -255,26 +256,48 @@ export function buildRepeats(rows, { now = Date.now(), days = WINDOW_DAYS, fixes
 
 export const fixesPathFor = (logFile = logPathFor()) => join(dirname(logFile), FIXES_FILE);
 
-export function readFixes(file = fixesPathFor()) {
-  let text; try { text = readFileSync(file, 'utf8'); } catch { return []; }
+// A missing file is no fixes. A file that exists but cannot be read to its end is added to `unread` ({ file, why }); without `unread` it is ignored.
+export function readFixes(file = fixesPathFor(), unread) {
   const out = [];
-  for (const line of text.split('\n')) {
+  for (const line of readLinesCounted(file, { unread })) {
     if (!line.trim()) continue;
     try { const f = JSON.parse(line); if (isObj(f) && typeof f.key === 'string' && typeof f.how === 'string') out.push(f); } catch { /* torn line */ }
   }
   return out;
 }
 
-// Build the list from the files. `logFile` defaults to the configured lesson log.
+// Every readable log line in file order (torn and foreign lines skipped), like readLessons in the lesson log, line by line. A missing log is
+// no rows; a log that cannot be read to its end is added to `unread`.
+function readLogRows(file, unread) {
+  const out = [];
+  for (const line of readLinesCounted(file, { unread })) {
+    if (!line.trim()) continue;
+    try { const r = JSON.parse(line); if (r && typeof r === 'object' && typeof r.text === 'string' && r.text) out.push(r); } catch { /* torn line */ }
+  }
+  return out;
+}
+
+// A list built from a file that could not be read would misstate it (a fix not seen brings a fixed item back), so it is not built.
+export class UnreadError extends Error {
+  constructor(unread) { super(unreadWhy(unread)); this.name = 'UnreadError'; this.unread = unread; }
+}
+
+// Build the list from the files. `logFile` defaults to the configured lesson log. Throws UnreadError when the log or the fixes file exists
+// and cannot be read; a missing file is no data.
 export function repeatsFromFiles({ logFile = logPathFor(), now = Date.now(), days = WINDOW_DAYS } = {}) {
-  return buildRepeats(readLessons(logFile), { now, days, fixes: readFixes(fixesPathFor(logFile)) });
+  const unread = [];
+  const rows = readLogRows(logFile, unread);
+  const fixes = readFixes(fixesPathFor(logFile), unread);
+  if (unread.length) throw new UnreadError(unread);
+  return buildRepeats(rows, { now, days, fixes });
 }
 
 // Record that `key` was fixed for good. -> { ok:true, fix } | { ok:false, reason }. The key must be on the current list.
 export function recordFix({ key, how, logFile = logPathFor(), now = Date.now(), days = WINDOW_DAYS } = {}) {
   if (!key || typeof key !== 'string') return { ok: false, reason: 'a key is needed' };
   if (!how || typeof how !== 'string' || !how.trim()) return { ok: false, reason: '--how "<what was done>" is needed' };
-  const res = repeatsFromFiles({ logFile, now, days });
+  let res;
+  try { res = repeatsFromFiles({ logFile, now, days }); } catch (e) { if (e instanceof UnreadError) return { ok: false, reason: `${e.message}; no fix was recorded` }; throw e; }
   const item = res.items.find((i) => i.key === key);
   if (!item) return { ok: false, reason: `no item with key "${key}" on the list (keys: ${res.items.map((i) => i.key).join(', ') || 'none'})` };
   const fix = { at: new Date(now).toISOString(), key, how: how.trim(), anchor: item.anchor, text: item.text };
@@ -283,7 +306,7 @@ export function recordFix({ key, how, logFile = logPathFor(), now = Date.now(), 
   return { ok: true, fix };
 }
 
-// <dir>/repeats-<date>.json. Never throws into the caller's work: the caller wraps it.
+// <dir>/repeats-<date>.json. Reads everything first, so a file that cannot be read (UnreadError) leaves the folder as it was. Throws; the caller wraps it.
 export function writeRepeats({ dir, logFile = logPathFor(), now = Date.now(), days = WINDOW_DAYS } = {}) {
   const res = repeatsFromFiles({ logFile, now, days });
   const file = join(dir, `repeats-${dayOf(now)}.json`);

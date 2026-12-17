@@ -416,7 +416,7 @@ test('code_index (code-store session line, Grep definitions, spawn line): a cont
     const ctl = run(spawnSid('code_index', false), fx, root);
     assert.match(ctl.line.json?.hookSpecificOutput?.additionalContext || '', /^\[code-index\] /);
     assert.match(ctl.grep.json?.hookSpecificOutput?.additionalContext || '', /^\[code-index\] Definitions of fetchWidget/);
-    assert.match(ctl.spawn.prompt, /\[code-index\] Search code first/);
+    assert.match(ctl.spawn.prompt, /\[code-index\] Search first/);
     assert.deepEqual(indexRows(fx, 'code_index').map((r) => r.action).sort(), ['line', 'line', 'rewrite']);
   } finally { fx.cleanup(); }
   const fx2 = makeFixture();

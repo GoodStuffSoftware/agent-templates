@@ -4,15 +4,15 @@
 // compaction segment; a block costs the turns spent re-sending after it. All figures are Sonnet-priced units and are
 // reported as shares of total usage in the window (never bare units). Operator rule 2026-12-07 / ADR 0010.
 
-import { createReadStream, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, sep, basename } from 'node:path';
 import { createHash } from 'node:crypto';
-import { createInterface } from 'node:readline';
+import { readLines, readLinesCounted, unreadNote } from './read-lines.mjs';
 import { REGISTRY, BENEFIT_SOURCE_KEYS, featureOfHook, featureOfGuard, retiredFeatureOfHook } from './feature-registry.mjs';
 import { readGrants } from './resource-rules.mjs';
 import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
 import { newExtraState, scanExtra, extraWantsLine, mergeExtra, savingEventsExtra as savingEventsExtraA } from './feature-ledger-estimators.mjs';
-import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS, apiBudgetDollars, projectTierGuardrail } from './feature-ledger-estimators-telemetry.mjs';
+import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS, apiBudgetDollars, projectTierGuardrail, noticeHoldStats } from './feature-ledger-estimators-telemetry.mjs';
 import { hashId } from './code-index/repos.mjs';
 import { codeIndexUse } from './feature-ledger-ci-use.mjs';
 import { outcomeCounters, finalizeOutcomes, OUTCOME_COUNTERS } from './feature-ledger-outcomes.mjs';
@@ -93,11 +93,11 @@ export function deprecationVerdict(statuses, { infrastructure = false } = {}) {
 
 // ---- readers ---------------------------------------------------------------------------------------------------
 
-export function readJsonl(file, timeKey, since, until) {
+// Read line by line, whatever the size. A missing file is no rows; a file that cannot be read to its end is added to `unread` (when
+// given, { file, why }) and the rows read before the error stand.
+export function readJsonl(file, timeKey, since, until, unread = null) {
   const out = [];
-  let text = '';
-  try { text = readFileSync(file, 'utf8'); } catch { return out; }
-  for (const l of text.split('\n')) {
+  for (const l of readLinesCounted(file, { unread })) {
     if (!l) continue;
     let r; try { r = JSON.parse(l); } catch { continue; }
     const t = Date.parse(r[timeKey] || r.at || r.ts || '');
@@ -144,14 +144,14 @@ export const TEXT_FEATURE = [
   [/namegate guard/, 'namegate'], [/third attempt at this task/, 'redo_alert'],
   [/\[agent-companion: knowledge check\]|brief gets a knowledge check clause/, 'knowledge_check'],
   [/\[agent-companion\] One-wait rule for workers|\[agent-companion\] Refused: a second sleep, poll or watch loop/, 'worker_wait'],
-  [/\[code-graph\] /, 'code_graph'],
   [/agent-companion \(writer split\)|\[code-index\] Read these line ranges/, 'writer_split'],
   [/\[code-index\] /, 'code_index'],
   [/\[oss-watch\]/, 'oss_watch'],
+  [/Notices held earlier, no action was needed at the time/, 'notice_hold'],
   [/^\s*Keep-warm/m, 'keep_warm'], [/\[agent-companion\] outline of /, 'read_budget'], [/Artifact watches may have dropped/, 'artifact_watch'],
   [/^\s*Shared resources:|Heavy command \(|machine-wide resource queue/, 'resource_gate'],
 ];
-export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_graph', 'code_index', 'oss_watch', 'resource_gate', 'keep_warm', 'writer_split']);
+export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_index', 'oss_watch', 'notice_hold', 'resource_gate', 'keep_warm', 'writer_split']);
 // Spawn-prompt clauses the spawn guard appends, each costed to the feature that owns it (writer: the handoff and staging
 // sentences; worktree: the main-checkout guard's marker; commands: the queue-wrapped project commands).
 export const SUFFIX_MARKS = [
@@ -234,6 +234,11 @@ function closeOutcomeEvents(ost, prev, ev, ts) {
   return ev;
 }
 
+// The lines of one file; an error while opening or reading is put in box.failed and the lines read so far stand.
+function* linesOrFail(f, box) {
+  try { yield* readLines(f); } catch (e) { box.failed = (e && (e.code || e.message)) || 'read error'; }
+}
+
 // One transcript -> a window-independent, JSON-safe record (cacheable). Window filters and cross-file uuid dedupe happen in mergeFile.
 async function scanOne(f, root) {
   const nf = f.split(sep).join('/');
@@ -247,8 +252,8 @@ async function scanOne(f, root) {
   const corr = []; const partial = []; const partialSeen = new Set(); const denyRaw = []; const compacts = [];
   let seq = 0; let seg = 0;
   const xst = newExtraState({ sid, proj, sub }); const ost = {}; const oEv = []; const oPrev = {}; let oLast = 0;
-  const rl = createInterface({ input: createReadStream(f), crlfDelay: Infinity });
-  for await (const line of rl) {
+  const rd = {}; // rd.failed: the file could not be read to its end; the scan then says so instead of keeping a half record
+  for (const line of linesOrFail(f, rd)) {
     seq++;
     if (!line.startsWith('{"')) continue;
     outcomeCounters(line, ost); // never throws; prefilters on its own
@@ -308,6 +313,7 @@ async function scanOne(f, root) {
       if (j.type === 'user' && CORRECTION_RE.test(userTextOf(j).slice(0, 200))) corr.push(Date.parse(j.timestamp));
     }
   }
+  if (rd.failed) return { failed: rd.failed };
   // attribute and cost this file's injections
   const atts = rawAtts.map((att) => ({
     uuid: att.uuid, ts: att.ts, suffixes: att.suffixes,
@@ -350,6 +356,7 @@ async function scanOneCachedRaw(f, root, st, { cacheDir, scanVersion = SCAN_VERS
   } catch { /* miss */ }
   if (stats) stats.misses++;
   const rec = await scanOne(f, root);
+  if (rec.failed) return rec; // never cached: the next run reads the file again
   try { mkdirSync(cacheDir, { recursive: true }); writeFileSync(cf, JSON.stringify({ scanVersion, path: f, size: st.size, mtimeMs: st.mtimeMs, rec })); } catch { /* cache is best effort */ }
   return rec;
 }
@@ -392,6 +399,7 @@ function mergeFile(rec, since, until, ctx) {
 export async function scanTranscripts({ root, since, until, projectPrefix = '', cacheDir = null, scanVersion = SCAN_VERSION }) {
   const ctx = { seenUuid: new Set(), sessions: new Map(), injections: [], denyRows: [], byTu: new Map(), pendingSuffixes: [], subFileUnits: [], extraStates: [] };
   const stats = { hits: 0, misses: 0 };
+  const unread = [];
   const files = [];
   for (const f of walk(root)) {
     const proj = projectOfDir(f.split(sep).join('/').slice(root.split(sep).join('/').length + 1).split('/')[0]);
@@ -399,7 +407,11 @@ export async function scanTranscripts({ root, since, until, projectPrefix = '', 
     let st; try { st = statSync(f); } catch { continue; }
     if (st.mtimeMs >= since) files.push([f, st]);
   }
-  for (const [f, st] of files) mergeFile(await scanOneCached(f, root, st, { cacheDir, scanVersion, stats }), since, until, ctx);
+  for (const [f, st] of files) {
+    const rec = await scanOneCached(f, root, st, { cacheDir, scanVersion, stats });
+    if (rec.failed) { unread.push({ file: f, why: rec.failed }); continue; } // one unread file, never a read one
+    mergeFile(rec, since, until, ctx);
+  }
   // PreToolUse:Agent prompt suffixes land in the spawned worker's first context
   for (const s of ctx.pendingSuffixes) {
     const w = ctx.byTu.get(s.tu); if (!w) continue;
@@ -408,7 +420,7 @@ export async function scanTranscripts({ root, since, until, projectPrefix = '', 
   let mainU = 0; let mainN = 0; let subU = 0; let subN = 0; let total = 0;
   for (const s of ctx.sessions.values()) { mainU += s.mainUnits; mainN += s.mainCalls; subU += s.subUnits; subN += s.subCalls; total += s.mainUnits + s.subUnits; }
   return {
-    sessions: ctx.sessions, injections: ctx.injections, totalUnits: total, files: files.length, cache: stats,
+    sessions: ctx.sessions, injections: ctx.injections, totalUnits: total, files: files.length - unread.length, unread, unreadNote: unreadNote(unread), cache: stats,
     meanMainCall: mainN ? mainU / mainN : 0, meanSubCall: subN ? subU / subN : 0, meanSubFile: ctx.subFileUnits.length ? ctx.subFileUnits.reduce((a, b) => a + b, 0) / ctx.subFileUnits.length : 0,
     denyRows: ctx.denyRows, extra: mergeExtra(ctx.extraStates, { since, until }), calls: mergeCalls(ctx.extraStates, { since, until }),
   };
@@ -691,7 +703,14 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   // reviews: a count, or the times of the session's review rows (only those from the starting moment on count)
   const nRev = (s) => { const v = reviews.get(ids.get(s)); return Array.isArray(v) ? v.filter((t) => t >= (s.from ?? -Infinity)).length : v || 0; };
   const inc = (arm) => (rate ? arm.filter((s) => nRev(s) > 0) : arm);
-  const t = inc(treated); const c = inc(control); const both = [...t, ...c];
+  // One set decides the trial: the sessions of projects that have such sessions in both groups (the only ones the interval can use).
+  // For a rate that set is the reviewed sessions of those projects, and every figure below comes from it. A count keeps all its
+  // sessions for the estimate; only its event_sessions is counted on the paired set.
+  const t0 = inc(treated); const c0 = inc(control);
+  const pT = new Set(t0.map((s) => s.proj)); const pC = new Set(c0.map((s) => s.proj));
+  const inBoth = (s) => pT.has(s.proj) && pC.has(s.proj);
+  const t = rate ? t0.filter(inBoth) : t0; const c = rate ? c0.filter(inBoth) : c0; const both = [...t, ...c];
+  const eventSessions = [...t0, ...c0].filter((s) => inBoth(s) && cnt(s) > 0).length;
   const events = sum(both.map(cnt)); const meas = sum(both.map(uni));
   const measured = events > 0 && meas > 0; const unit = measured ? meas / events : o.unitsPer;
   const meanRev = rate && both.length ? meanOf(both.map(nRev)) : 1;
@@ -705,7 +724,7 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   const sv = { share_pct: share(sc(d.diff)), lo_pct: share(sc(d.lo)), hi_pct: share(sc(d.hi)) };
   const net = (x) => (x == null ? null : x - costPct);
   return {
-    counter, event_sessions: both.filter((s) => cnt(s) > 0).length, report_only: !!o.placeholder, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
+    counter, event_sessions: eventSessions, report_only: !!o.placeholder, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
     treated_mean: d.treated_mean, control_mean: d.control_mean, control_units: sc(d.control_mean), diff: sc(d.diff), lo: sc(d.lo), hi: sc(d.hi),
     saving: sv, cost_pct: costPct, net: { share_pct: net(sv.share_pct), lo_pct: net(sv.lo_pct), hi_pct: net(sv.hi_pct) },
   };
@@ -743,8 +762,12 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     // A driving rate (review_fix) compares only the sessions that had a review: maturity counts those treated sessions.
     // Only projects with sessions in both groups feed the interval, so only their sessions count; each group needs the same minimum.
     const projT = new Set(treated.map((s) => s.proj)); const projC = new Set(control.map((s) => s.proj));
-    const paired = { treated: treated.filter((s) => projC.has(s.proj)).length, control: control.filter((s) => projT.has(s.proj)).length };
-    const nT = driven && oc.kind === 'rate' ? oc.treated_n : paired.treated; const nC = driven && oc.kind === 'rate' ? oc.control_n : paired.control;
+    // A driving rate counts the reviewed sessions of projects with reviewed sessions in both groups (outcomeEstimate); `paired` carries
+    // the set that decides, so the reason, the status line, the page and the entry show the numbers the minimum and the interval use.
+    const rateSet = driven && oc.kind === 'rate';
+    const paired = rateSet ? { treated: oc.treated_n, control: oc.control_n }
+      : { treated: treated.filter((s) => projC.has(s.proj)).length, control: control.filter((s) => projT.has(s.proj)).length };
+    const nT = paired.treated; const nC = paired.control;
     const enough = nT >= minTreated && nC >= minTreated;
     // can the sample show an effect of the size that matters? (trialPower); the driver's own interval, in units per session
     // the default size is a share of a normal session's usage, also when an outcome counter drives (its own mean is only part of a session)
@@ -1122,6 +1145,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     // a trial that cannot tell but sees a difference clearly outside chance (trialPower): shown in the status line and on the page; marks nothing
     const look = (ho?.status === CANT_TELL && ho.power?.note) || (rd?.status === CANT_TELL && rd.power?.note) || null;
     if (look) entry.needs_look = look;
+    if (e.id === 'notice_hold') entry.notice_hold = noticeHoldStats(telemetry);
     if (e.id === 'plan_allowance') entry.allowance = allowanceOverrun(telemetry.allowance);
     if (ho) {
       entry.holdout = ho;
@@ -1159,7 +1183,7 @@ export const TELEMETRY_FILES = [
   ['coordinatorMessages', 'coordinator-messages.jsonl'], ['prWait', 'pr-wait.jsonl'], ['spawns', 'spawns.jsonl'], ['apiReviews', 'api-reviews.jsonl'],
   ['readCap', 'read-cap.jsonl'], ['reviewVerdicts', 'review-verdicts.jsonl'], ['allowance', 'allowance.jsonl'], ['ladderCheck', 'ladder-check.jsonl'],
   ['selfUpdate', 'self-update.jsonl'], ['artifactWatch', 'artifact-watch.jsonl'], ['checkpoint', 'checkpoint.jsonl'], ['statusChecks', 'status-checks.jsonl'],
-  ['sessionSignals', 'session-signals.jsonl'], ['codeIndex', 'code-index.jsonl'], ['bashExit', 'bash-exit.jsonl'], ['ossWatch', 'oss-watch.jsonl'],
+  ['sessionSignals', 'session-signals.jsonl'], ['codeIndex', 'code-index.jsonl'], ['bashExit', 'bash-exit.jsonl'], ['ossWatch', 'oss-watch.jsonl'], ['noticeHold', 'notice-hold.jsonl'],
 ];
 
 // The resource queue's grants.jsonl (epoch-ms `ts`, `waitedMs`) read as telemetry rows: `at` ISO, `_t` ms, plus `event: 'queued'` and `wait_ms`
@@ -1181,8 +1205,8 @@ export function collectGrants(dir, since, until, info = null) {
 // Holdout rows: the rows inside the window, plus the first row ever of each (feature, session) that has one inside it. A session is put in
 // its arm at that first row, and a resumed session writes a new row at each start, so the window would otherwise move the assignment
 // to the resume (trialView tests the session against it). A session with no row inside the window is not read.
-export function collectHoldoutRows(dir, since, until) {
-  const all = readJsonl(join(dir, 'holdout.jsonl'), 'at', -Infinity, until).filter((r) => r.v === 2);
+export function collectHoldoutRows(dir, since, until, unread = null) {
+  const all = readJsonl(join(dir, 'holdout.jsonl'), 'at', -Infinity, until, unread).filter((r) => r.v === 2);
   const key = (r) => `${r.feature}\u0000${r.session_id}`;
   const firstOf = new Map(); const inside = new Set();
   for (const r of all) { if (!firstOf.has(key(r))) firstOf.set(key(r), r); if (r._t >= since) inside.add(key(r)); }
@@ -1192,12 +1216,13 @@ export function collectHoldoutRows(dir, since, until) {
 }
 
 // grantsDir: where the resource queue keeps grants.jsonl (ci-budget's budgetDir(); the CLI passes it); defaults to the telemetry dir.
-export async function collectTelemetry(dir, since, until, { grantsDir = dir } = {}) {
-  const rd = (f, k) => readJsonl(join(dir, f), k, since, until);
+// unread: an array that collects { file, why } for each log that could not be read to its end (the CLI says it with unreadNote).
+export async function collectTelemetry(dir, since, until, { grantsDir = dir, unread = null } = {}) {
+  const rd = (f, k) => readJsonl(join(dir, f), k, since, until, unread);
   const grantsInfo = {};
   return {
     denials: rd('denials.jsonl', 'at'), bashTail: rd('bash-tail.jsonl', 'at'), readDedupe: rd('read-dedupe.jsonl', 'at'),
-    holdout: collectHoldoutRows(dir, since, until), subagentContext: rd('subagent-context.jsonl', 'at'),
+    holdout: collectHoldoutRows(dir, since, until, unread), subagentContext: rd('subagent-context.jsonl', 'at'),
     ...Object.fromEntries(TELEMETRY_FILES.map(([key, file]) => [key, rd(file, 'at')])),
     resourceGrants: collectGrants(grantsDir, since, until, grantsInfo), resourceGrantsCoverage: grantsInfo,
   };

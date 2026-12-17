@@ -31,6 +31,7 @@ export const designedDenyPrefixes = () => cached || (cached = [
   head(UNINSTALL_MSG),                                // hooks/lib/process-kill-guard.mjs: plugin uninstall through the CLI
   head(PUSH_DELETE_MSG),                              // hooks/lib/push-delete-guard.mjs: remote delete
   head(PY_MSG),                                       // hooks/lib/python-stdin.mjs: python reading stdin
+  'Python reading its program from stdin with nothing on stdin hangs here', // the same guard's text before 0.36.21 (older transcripts)
   upToDigit(denyText(1, 2)),                          // hooks/lib/handoff-limit.mjs: context past the hard limit ("[agent-companion] Context at ")
   head(workerWaitDenyText('')),                       // hooks/lib/poll-guard.mjs: a second sleep, poll or watch loop
   head(loopDenyReason('output', '')),                 // hooks/lib/loop-alternatives.mjs: a shell loop that re-checks a file, CI or a process

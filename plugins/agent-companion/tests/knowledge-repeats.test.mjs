@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, mkdtempSync, rmSync, existsSync, appendFileSync, readdirSync } from 'node:fs';
+import { writeFileSync, readFileSync, mkdtempSync, rmSync, existsSync, appendFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { makeFixture } from './helpers.mjs';
 import { main } from '../scripts/lib/knowledge-cli.mjs';
-import { buildRepeats, repeatsFromFiles, recordFix, writeRepeats, renderRepeats, fixesPathFor, UNITS_PER_REPORT, UNITS_PER_PERCENT, WINDOW_DAYS } from '../scripts/lib/knowledge-repeats.mjs';
+import { buildRepeats, repeatsFromFiles, recordFix, writeRepeats, renderRepeats, fixesPathFor, UnreadError, UNITS_PER_REPORT, UNITS_PER_PERCENT, WINDOW_DAYS } from '../scripts/lib/knowledge-repeats.mjs';
 import { launchLedger } from '../scripts/lib/ledger-weekly.mjs';
 import { weeklyRun } from '../scripts/weekly-ledger-run.mjs';
 import { appendLessons, logPathFor } from '../hooks/lib/knowledge-lesson-log.mjs';
@@ -265,4 +265,62 @@ test('the weekly run writes repeats-<date>.json and a failure there never stops 
     if (saved.b !== undefined) process.env.AGENT_COMPANION_LEDGER_NO_LAUNCH = saved.b;
   }
   assert.equal(existsSync(join(d, 'ledger3', 'repeats-2026-12-13.json')), false);
+}));
+
+// ---- a file that exists but cannot be read is named and stops the run; nothing is written ----------------------------
+// A folder where a file is expected gives EISDIR on every platform (chmod does nothing on Windows).
+const seedPair = (log) => appendLessons([row(T1, 's1'), row(WORDINGS[1], 's2')], log);
+
+test('the log or the fixes file cannot be read: the list names it, exits 1 and writes nothing; a missing one is no data', async () => {
+  const fx = makeFixture();
+  try {
+    const log = logPathFor();
+    const now = Date.now();
+    const at = (d) => new Date(now - d * 864e5).toISOString();
+    appendLessons([{ at: at(3), session: 's1', agent_type: 'writer', project: 'alpha', text: T1 }, { at: at(2), session: 's2', agent_type: 'writer', project: 'alpha', text: WORDINGS[1] }], log);
+    // a missing fixes file: as before
+    assert.equal((await cli('repeats')).code, 0);
+    // the fixes file is a folder
+    mkdirSync(fixesPathFor(log));
+    const r = await cli('repeats');
+    assert.equal(r.code, 1);
+    assert.match(r.err, /1 file not read: knowledge-fixes\.jsonl \(E[A-Z]+\)/);
+    assert.equal(r.out, '');
+    const f = await cli('repeats', '--fixed', 'anything', '--how', 'a hook');
+    assert.equal(f.code, 1);
+    assert.match(f.err, /knowledge-fixes\.jsonl/);
+    assert.match(f.err, /no fix was recorded/);
+    assert.deepEqual(readdirSync(fixesPathFor(log)), []);
+    rmSync(fixesPathFor(log), { recursive: true });
+    // the log is a folder
+    rmSync(log);
+    mkdirSync(log);
+    const l = await cli('repeats');
+    assert.equal(l.code, 1);
+    assert.match(l.err, /knowledge-lessons\.jsonl \(E[A-Z]+\)/);
+  } finally { fx.cleanup?.(); }
+});
+
+test('writeRepeats reads everything first: an unreadable file leaves the folder as it was (the weekly run goes on)', withTmp((d) => {
+  const log = join(d, 'knowledge-lessons.jsonl');
+  seedPair(log);
+  mkdirSync(fixesPathFor(log));
+  const out = join(d, 'ledger');
+  assert.throws(() => writeRepeats({ dir: out, logFile: log, now: NOW }), (e) => e instanceof UnreadError && /knowledge-fixes\.jsonl \(E[A-Z]+\)/.test(e.message));
+  assert.equal(existsSync(out), false);
+  const stderr = []; const orig = process.stderr.write;
+  process.stderr.write = (s) => { stderr.push(String(s)); return true; };
+  let code;
+  try { code = weeklyRun(['--html'], { dir: out, now: NOW, repeatsFn: (o) => writeRepeats({ ...o, logFile: log }), ledgerFn: () => 0 }); } finally { process.stderr.write = orig; }
+  assert.equal(code, 0);
+  assert.match(stderr.join(''), /repeat list: 1 file not read: knowledge-fixes\.jsonl/);
+  assert.deepEqual(readdirSync(out), ['repeats-failed.json'], 'no list, only the note the scout shows');
+}));
+
+test('a normal run still writes the same list file and a fix line (missing fixes file is no fixes)', withTmp((d) => {
+  const log = join(d, 'knowledge-lessons.jsonl');
+  seedPair(log);
+  const r = writeRepeats({ dir: join(d, 'ledger'), logFile: log, now: NOW });
+  assert.equal(r.items, 1);
+  assert.equal(JSON.parse(readFileSync(r.file, 'utf8')).items.length, 1);
 }));

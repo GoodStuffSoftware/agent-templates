@@ -2,10 +2,10 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture } from './helpers.mjs';
-import { telemetryDir } from '../hooks/lib/context.mjs';
+import { stateDir, telemetryDir } from '../hooks/lib/context.mjs';
 import { command } from '../scripts/lib/knowledge-cmds/cost.mjs';
 import { editKnowledge } from '../hooks/lib/knowledge-store.mjs';
 import { rulesPath } from '../hooks/lib/rules.mjs';
@@ -129,4 +129,24 @@ test('cost: an unknown mode is an error', async () => {
   const r = await run(['bogus'], {});
   assert.equal(r.code, 1);
   assert.match(r.err, /unknown mode/);
+});
+
+test('cost project: a fires log that cannot be read fails --gate and saves nothing', async () => {
+  const fx = makeFixture();
+  try {
+    const root = build(fx);
+    seedLegacy();
+    mkdirSync(join(telemetryDir(), 'knowledge-fires.jsonl'), { recursive: true }); // exists, cannot be read as a file
+    const latest = join(stateDir(), 'knowledge-cost-latest.json');
+    const overrides = join(stateDir(), 'knowledge-deny-overrides.json');
+    const g = await run(['project'], { since: '1d', root, gate: true });
+    assert.equal(g.code, 1, 'the projection rests on a failed read, so the gate does not pass');
+    assert.match(g.err, /cost gate: .*not read.*incomplete/);
+    assert.equal(existsSync(latest), false, 'the digest figure is not saved');
+    assert.equal(existsSync(overrides), false, 'no record is switched to injection');
+    const plain = await run(['project'], { since: '1d', root });
+    assert.equal(plain.code, 0, 'without --gate the command still shows the figures');
+    assert.match(plain.out, /NOTE: 1 file not read/);
+    assert.equal(existsSync(latest), false);
+  } finally { fx.cleanup(); }
 });

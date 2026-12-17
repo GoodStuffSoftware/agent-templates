@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import { stateFile, readJson, writeJsonAtomic, appendLog, callerIsSubagent, telemetryDir, isFixtureSession, pluginVersion } from './context.mjs';
 import { knowledgeMode, deliversRecord, deliversAny, originAllowed } from './knowledge-hook-mode.mjs';
 import { noteReleaseWorker } from './knowledge-builtins.mjs';
+import { briefRole } from './brief-role.mjs';
 
 export const DENY_CAP = 3;
 export const TOOL_MAX = 1500;
@@ -76,15 +77,6 @@ function logError(channel, p, e) {
 const isLiveRec = (r) => r && Array.isArray(r.triggers) && S.isLive(r) && originAllowed(r);
 const hasTrigger = (r, channels) => r.triggers.some((t) => channels.includes(t?.on));
 const needsRole = (records) => records.some((r) => [...(r.scope?.roles || []), ...r.triggers.flatMap((t) => t?.roles || [])].some((x) => x !== 'lead' && x !== 'worker'));
-
-async function roleOf(p) {
-  try {
-    const { resolveAgentTranscript } = await import('./runaway.mjs');
-    const { readBrief } = await import('./step-budget.mjs');
-    const m = /^[ \t]*ROLE:[ \t]*([A-Za-z-]+)/m.exec(readBrief(resolveAgentTranscript(p)) || '');
-    return m ? m[1].toLowerCase() : '';
-  } catch { return ''; }
-}
 
 function resultText(r) {
   if (r === undefined || r === null) return '';
@@ -213,7 +205,7 @@ async function run(channels, p, { maxChars = TOOL_MAX, markers = true, pointer =
     const extra = prep ? await prep(records) : { channel: label };
     if (!extra) return EMPTY;
     const ev = buildEvent(p, extra);
-    if (ev.isSubagent && needsRole(records)) ev.role = await roleOf(p);
+    if (ev.isSubagent && needsRole(records)) ev.role = await briefRole(p);
     const kn = { records: records.filter((r) => hasTrigger(r, [ev.channel])), gateCheck: null };
     if (kn.records.some((r) => r.gate)) kn.gateCheck = (await import('./rules.mjs')).gateSatisfied;
     const matched = M.matchKnowledge(ev, kn);

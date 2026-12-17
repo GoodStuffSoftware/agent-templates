@@ -692,7 +692,8 @@ test('runner: no wall-clock deadline: a review past 8 minutes is logged to long-
     assert.equal(rows[0].agentType, 'api-review');
     assert.equal(rows[0].steps, 1);
     assert.ok(rows[0].durationMin >= 8, String(rows[0].durationMin));
-    assert.deepEqual(Object.keys(rows[0]).sort(), ['agentId', 'agentType', 'description', 'durationMin', 'sessionId', 'startedAt', 'steps', 'transcriptPath', 'ts']);
+    assert.deepEqual(Object.keys(rows[0]).sort(), ['agentId', 'agentType', 'costUsd', 'description', 'durationMin', 'reason', 'sessionId', 'slowMin', 'softUsd', 'startedAt', 'steps', 'transcriptPath', 'ts']);
+    assert.equal(rows[0].reason, 'slow'); assert.equal(rows[0].slowMin, 8); assert.equal(rows[0].softUsd, 1);
     assert.ok(r.notes.some((n) => /ran past 8 minutes/.test(n) && /not stopped/.test(n)));
     assert.match(t.ledger().entries[0].notes[0], /ran past 8 minutes/, 'visible in the ledger');
     assert.equal(SLOW_REVIEW_MS, 8 * 60 * 1000);

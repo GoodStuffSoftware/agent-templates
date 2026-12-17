@@ -1,6 +1,6 @@
 # ADR 0011: our own cross-project code index and transcript index, linked to memories
 
-**Status:** Accepted (2026-12-07), release 0.36.0. Supersedes ADR 0009; the code graph is removed in a later release. Amended 2026-12-13 for 0.36.20: [new worktrees](#amendment-03620-new-worktrees).
+**Status:** Accepted (2026-12-07), release 0.36.0. Supersedes ADR 0009. Decided 2026-12-16: the code graph is removed in 0.36.21 (see [Decision 2026-12-16](#decision-2026-12-16-graphify-removed)). Amended 2026-12-13 for 0.36.20: [new worktrees](#amendment-03620-new-worktrees).
 **Date:** 2026-12-07
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
 **Code:** `scripts/code-index.mjs`, `scripts/lib/code-index/*.mjs`, `hooks/code-store.mjs`,
@@ -164,7 +164,7 @@ aider repo map <https://aider.chat/docs/repomap.html>.
 ## Rollout
 
 1. The release ships everything off: `code_store`, `transcript_store`, `code_index`, `lesson_recall`. `code-index.mjs migrate`
-   prints the equivalent settings from the old `code_graph*` values. The operator turns them on in local config and adds
+   printed the equivalent settings from the old `code_graph*` values (removed with the code graph in 0.36.21). The operator turns them on in local config and adds
    `code_index` and `lesson_recall` to the holdout at rate 0.2.
 2. `code-index.mjs plan --json` reports real file and unique-blob counts (from `git ls-files -s`, no content read) before the
    first build; the first session start then kicks the queued build and the transcript backfill (newest first).
@@ -172,7 +172,7 @@ aider repo map <https://aider.chat/docs/repomap.html>.
    full 28-day ledger period `proven` with at least 10 events per arm; no unexplained shadow mismatch in the last 14 days;
    fallback rate at most 15% and widen rate at most 10%; added hook p95 at most 30 ms; store at most 2 GB and initial build at
    most 60 minutes on the operator's machine. `lesson_recall` default-on only when `proven`. The holdout keeps running after.
-4. **graphify removal**, deferred from 0.36.0 to a later release so the code-graph trial can finish. In 0.36.0 the code graph stays as in 0.35.1
+4. **graphify removal**, deferred from 0.36.0 so the code-graph trial could finish; done in 0.36.21 (see the decision at the end). Plan as written. In 0.36.0 the code graph stays as in 0.35.1
    for every repo not listed in `code_index_projects`, and, while the code index is on (`code_store` and `code_index`), a listed repo gets no code-graph output (the code index wins), checked at both
    hook entry points and in the workspace repo scan; the first-sweep deletion below does not run until removal. When removal lands: delete `scripts/code-graph.mjs`, `hooks/lib/code-graph-nudge.mjs` and their tests;
    remove the advisory and subagent-context hooks' code-graph calls, the `code_graph*` options and the registry entry; ADR 0009
@@ -196,7 +196,7 @@ aider repo map <https://aider.chat/docs/repomap.html>.
 - **Requires `node:sqlite`.** Older Node (or an nvm switch to one): the feature detects it, stays off and prints one status line.
 - **Existing memory files are never touched;** derived anchors are path-only, so they report a moved or missing path but
   cannot tell a changed symbol from an unchanged one. Symbol-level staleness needs explicit anchors on new lessons.
-- **graphify users lose the code graph when removal lands** (a later release than 0.36.0), until they turn `code_index` on (`migrate` prints the settings).
+- **graphify users lost the code graph when removal landed** (0.36.21), until they turn `code_index` on. A `code_graph*` value left in a settings file is ignored without an error.
 - **Grep-tool calls are not intercepted;** their saving comes only from added context (and from narrowing once its option is on).
 
 ## How to reverse
@@ -206,7 +206,7 @@ aider repo map <https://aider.chat/docs/repomap.html>.
 - **Stop upkeep:** set `code_store` and `transcript_store` off; nothing more is parsed, ingested or swept.
 - **Remove data:** delete `<state root>/state/code-index/`. This also deletes the only copy of transcripts the CLI has already
   cleaned up; run it only after deciding those are not needed (or keep a `VACUUM INTO` snapshot first).
-- **Bring graphify back (after removal lands):** revert the graphify-removal commit; its options and registry entry return and its graphs rebuild
+- **Bring graphify back (after removal):** revert the graphify-removal commit; its options and registry entry return and its graphs rebuild
   on first use (about 90 s per worktree).
 
 ## Amendment 0.36.20: new worktrees
@@ -216,7 +216,7 @@ aider repo map <https://aider.chat/docs/repomap.html>.
 **Decision.**
 
 - A new worktree of an indexed repository gets its own view by itself, from one single-folder background job, asked for at the first edit, the first `search` or `outline`, or a session start in the folder, at most once per 3 minutes per folder.
-- The first `search` or `outline` waits up to 6 seconds (`CODE_INDEX_NEWVIEW_WAIT_MS`, 0 = off, at most 60000). Grep rewrites and hooks never wait.
+- The first `search` waits up to 4 seconds and `outline` up to 6 (`CODE_INDEX_NEWVIEW_WAIT_MS`, 0 = off, at most 60000). Grep rewrites and hooks never wait.
 - An answer given before the view exists says in its first line that it comes from the main checkout's copy.
 - The job makes the view first in the `building` state, which searches and sweeps ignore, so a half-filled folder never answers as complete. It stores new content in short steps of 20 files together with its file rows in that view, so no hold of the index lock lasts much longer than a second whatever the number of new files, and no gc deletes content a job has stored. A job that stops (8 minutes, or the lock busy for 30 seconds) is carried on by the next ask, and one that was killed leaves a log line.
 - CLI query rows record the worker, the folder hash, the origin of the answer and the wait, so the share of misleading main-copy answers can be counted. The agent id reaches the CLI through the Bash hook (`--agent-id`), because a command's environment carries no agent id.
@@ -225,3 +225,7 @@ aider repo map <https://aider.chat/docs/repomap.html>.
 **Alternatives.** A job at worker spawn: not built; the first edit, search or session start already cover every folder that is used, with no extra hook. Waiting longer than 6 seconds: a slow job would hold a worker back, and the label already makes a late answer honest. Reading the agent id from the environment: Claude Code does not set one.
 
 **Consequences.** A job started from inside a resource-queue wrapper is stopped with the wrapper, leaves a `was lost` line in the build log, and starts again at the next ask. A worktree far behind the main checkout takes seconds, not milliseconds, and its first search may be labelled. Details and measured times are in [CODE-INDEX.md](../../plugins/agent-companion/docs/CODE-INDEX.md#new-worktrees); the fields are in [TELEMETRY.md](../../plugins/agent-companion/docs/TELEMETRY.md).
+
+## Decision 2026-12-16: graphify removed
+
+On 60 unseen names our code search tied graphify on "where is this defined" (31 vs 30), won on file names (9 vs 6), "who uses this" (14 vs 11) and text (16 vs 6), and was 4 to 15 times faster, so the code graph, its options and its nudge are removed in 0.36.21 as item 4 of the rollout says.

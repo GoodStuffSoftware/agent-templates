@@ -5,6 +5,9 @@
 // The run's own cost (duration, bytes read, RSS) is deliberately NOT in the report: it would make a
 // forced recompute differ from the first one. It lives in state/usage-analysis-status.json.
 
+import { incompleteOf, incompleteText, correctedText, combinedText } from './incomplete.mjs';
+import { keptText } from './keep.mjs';
+
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const num = (x) => typeof x === 'number' && Number.isFinite(x);
 
@@ -99,7 +102,20 @@ export function summaryLines(res) {
     });
     line2 = `regressions: ${items.join(' ; ')}${regs.length > 3 ? ` ; +${regs.length - 3} more` : ''}${infoNote ? ` ; also ${infoNote}` : ''}`;
   }
-  return [line1, line2];
+  const extra = incompleteLine(res);
+  return extra ? [line1, line2, extra] : [line1, line2];
+}
+
+/**
+ * One line on unread source files: the day's own mark, a correction, and the incomplete days a combined figure uses.
+ * '' when nothing is unread, nothing was corrected and no combined figure uses such a day.
+ */
+export function incompleteLine(res) {
+  const own = incompleteText(incompleteOf(res));
+  // the figures are named once: the day's own text already says lead compaction counts are too low
+  const comb = combinedText(res && res.combinedIncomplete);
+  const parts = [own, keptText(res && res.kept), correctedText(res, 2), own ? comb.replace(/; lead compaction counts there are too low$/, '') : comb].filter(Boolean);
+  return parts.length ? `data: ${parts.join('; ')}` : '';
 }
 
 // ------------------------------------------------------------------ report --
@@ -195,6 +211,7 @@ export function efficiencyLines(eff) {
     L.push('| account | units | % of its week | rate (units = 1%) |');
     L.push('|---|---|---|---|');
     for (const r of ac.rows) L.push(`| ${cell(r.account)} | ${fmt(r.units, 1)} | ${pctText(r.pctOfWeek, 2)} | ${num(r.unitsPerPercent) ? `${fmt(r.unitsPerPercent, 1)} (${cell(r.rateBasis || 'unknown')})` : r.account === 'unattributed' ? 'n/a (switch time unknown)' : 'n/a (account not known)'} |`);
+    for (const r of ac.rows) if (r.limitNote) L.push('', `Account ${cell(r.account)}: ${r.limitNote}.`);
   }
   L.push('');
 
@@ -234,6 +251,13 @@ export function renderReport(res) {
   L.push('## Summary');
   L.push('');
   for (const l of res.summary.lines) L.push(`- ${l}`);
+  const inc = incompleteOf(res);
+  const fix = correctedText(res, 10);
+  if (inc || fix) {
+    L.push('');
+    if (inc) L.push(`Incomplete day: ${incompleteText(inc)}.${inc.kept ? ` ${inc.kept}.` : ''}`);
+    if (fix) L.push(`Corrected values: ${fix}.`);
+  }
   L.push('');
   L.push('## Totals');
   L.push('');
@@ -243,14 +267,16 @@ export function renderReport(res) {
   L.push(`| main threads | ${fmt(t.main, 1)} | ${fmt(t.limitUnits > 0 ? (t.main / t.limitUnits) * 100 : null, 2)} | M |`);
   L.push(`| workers | ${fmt(t.subagent, 1)} | ${fmt(t.limitUnits > 0 ? (t.subagent / t.limitUnits) * 100 : null, 2)} | M |`);
   L.push('');
-  L.push(`Weekly limit ${fmt(t.limitUnits, 0)} units. ${t.sessions} sessions, ${t.spawns} worker spawns. Share of the day's units priced at estimated (E) weights: ${fmt(t.shareEstimated, 1)}%.`);
+  L.push(`Weekly limit ${fmt(t.limitUnits, 0)} units${t.perAccountLimits ? ' (the day measured against each account\'s own limit, as one figure)' : ''}. ${t.sessions} sessions, ${t.spawns} worker spawns. Share of the day's units priced at estimated (E) weights: ${fmt(t.shareEstimated, 1)}%.`);
   if (Array.isArray(res.weeks) && res.weeks.length) {
-    for (const a of res.weeks) L.push(`Week to date, account ${a.label}: ${fmt(a.pctSoFar, 1)}% of ${fmt(a.limitUnits, 0)} units at ${fmt(a.elapsedPct, 1)}% of its week elapsed; pace at reset ${fmt(a.paceAtResetPct, 1)}%${a.partial ? ' (week started before the scan; partial)' : ''}.`);
+    for (const a of res.weeks) L.push(`Week to date, account ${a.label}: ${fmt(a.pctSoFar, 1)}% of ${fmt(a.limitUnits, 0)} units at ${fmt(a.elapsedPct, 1)}% of its week elapsed; pace at reset ${fmt(a.paceAtResetPct, 1)}%${a.partial ? ' (week started before the scan; partial)' : ''}.${a.limitNote ? ` ${a.limitNote[0].toUpperCase()}${a.limitNote.slice(1)}.` : ''}`);
     if (res.unattributed) L.push(`Not in any account's week: ${fmt(res.unattributed.units, 1)} units (${fmt(res.unattributed.pct, 1)}% of the single-account limit) fall in hours no account switch history covers, or on an account the option does not list.`);
   } else if (res.week) L.push(`Week to date ${fmt(res.week.pctSoFar, 1)}% at ${fmt(res.week.elapsedPct, 1)}% of the week elapsed; pace at reset ${fmt(res.week.paceAtResetPct, 1)}%${res.week.partial ? ' (week started before the scan; partial)' : ''}.`);
   else L.push('Week to date: not available (no checkup history record for the day).');
   if (res.vsTrailing7 && num(res.vsTrailing7.pct)) L.push(`Day total against the mean of the previous ${res.vsTrailing7.days} settled days: ${signed(res.vsTrailing7.pct, 1)}%.`);
   else L.push(`Day total against trailing-7: n/a (${(res.vsTrailing7 && res.vsTrailing7.why) || 'no baseline'}).`);
+  const t7 = res.vsTrailing7 && Array.isArray(res.vsTrailing7.incompleteDays) ? combinedText({ days: res.vsTrailing7.incompleteDays, fields: (res.combinedIncomplete && res.combinedIncomplete.fields) || [] }) : '';
+  if (t7) L.push(`Trailing-7 ${t7}.`);
   L.push('');
   L.push('Weights');
   L.push('');

@@ -463,6 +463,8 @@ function compileRule(rule) {
     then: rule.then,
     thenLater: typeof rule.thenLater === 'string' && rule.thenLater.trim() ? rule.thenLater : null,
     builtin: !!rule.builtin,
+    // A built-in whose `then` the operator rewrote in their file: the text is the operator's (layoutRules keeps it first).
+    ...(rule.operatorText === true ? { operatorText: true } : {}),
     // A user rule with the id of one the shipped knowledge check replaced (see SUPERSEDED_USER_RULE_IDS).
     superseded: !rule.builtin && SUPERSEDED_USER_RULE_IDS.includes(rule.id),
     gate: rule.gate || null,
@@ -580,7 +582,7 @@ export function readRules() {
     if (typeof id !== 'string' || !id) continue;
 
     if (byId.has(id)) {
-      byId.set(id, { ...byId.get(id), ...raw, id, builtin: true });
+      byId.set(id, { ...byId.get(id), ...raw, id, builtin: true, ...(typeof raw.then === 'string' ? { operatorText: true } : {}) });
     } else {
       byId.set(id, { enabled: true, gate: null, note: null, when: null, ...raw, id, builtin: false });
       if (!order.includes(id)) order.push(id);
@@ -726,7 +728,9 @@ export function removeRuleEntry(id) {
 // (old file, a session that never fired) reads as 0. No sessionId at all
 // (CLI usage with no live session) resolves to NOT satisfied — a drift rule
 // must never claim to be active when there is no session to have drifted.
-export function gateSatisfied(gate, sessionId, assumeChild = false, text = '', cwd = '', assumeRunner = false) {
+// `budget` ({ until, clock }, optional) is the shared time budget of a session-start matching: the child_session gate
+// stops its folder search at `until` and sets `budget.spent` ({ ms, files }) when that cut it short.
+export function gateSatisfied(gate, sessionId, assumeChild = false, text = '', cwd = '', assumeRunner = false, budget = undefined) {
   if (!gate) return true;
 
   if (gate === 'brevity') {
@@ -748,7 +752,7 @@ export function gateSatisfied(gate, sessionId, assumeChild = false, text = '', c
       if (modeFrom(opt('coordinator_message_gate', DEFAULT_MODE)) === 'off') return false;
       if (assumeChild) return true; // the budget check asks for the worst case: a lead that is a child session
       if (!sessionId) return false;
-      return !!parentOf(sessionId);
+      return !!parentOf(sessionId, budget ? { budget } : {});
     } catch {
       return false;
     }
@@ -811,10 +815,16 @@ export function gateSatisfied(gate, sessionId, assumeChild = false, text = '', c
 // <command-args>, <local-command-stdout> and <local-command-caveat> are the
 // harness's record of a slash command and its output. None of them is the
 // user asking for something in their own words.
+//
+// A scheduled run arrives as <scheduled-task name="..." file="...">the task's
+// text</scheduled-task>. The task text was written ahead of time, not typed
+// for this turn, so it is not the user's words either; words typed outside
+// the wrapper still count.
 const WRAPPER_TAGS = [
   'cross-session-message', 'task-notification', 'agent-message', 'system-reminder',
   'teammate-message', 'command-message', 'command-name', 'command-args',
   'local-command-stdout', 'local-command-caveat', 'side-sessions-event', 'ci-monitor-event',
+  'scheduled-task',
 ].join('|');
 // A candidate tag: "<name" or "</name" followed by whitespace or ">". An
 // opening tag runs to the next ">", unless another candidate starts before
@@ -966,9 +976,32 @@ export function markEventTurnTold(rules, sessionId, delivered) {
   }
 }
 
-export function matchRules({ scope, text, sessionId, subagent = false, assumeChild = false, cwd = '', assumeRunner = false } = {}) {
+// Gates that read files outside the plugin's own state (the desktop app's session records, the repo's git config). At a
+// session start they share one time budget, so a slow one silences only the rules behind it, never the rest.
+const SLOW_GATES = new Set(['child_session', 'cloud-test-runners']);
+export const SLOW_GATE_BUDGET_MS = 3000; // well under the handler's own 10 s limit
+
+// `slow` (optional array) collects one { gate, ms, files } per slow gate whose budget ran out (the caller logs it).
+// `gate` and `clock` are for tests.
+export function matchRules({ scope, text, sessionId, subagent = false, assumeChild = false, cwd = '', assumeRunner = false, slow, gate = gateSatisfied, clock = Date.now } = {}) {
   if (scope === 'event-turn' && (subagent || !isEventTurn(text))) return [];
   const { rules } = readRules();
+  const t0 = clock();
+  const until = t0 + SLOW_GATE_BUDGET_MS;
+  const noteSlow = (g, ms, files) => { if (slow && !slow.some((s) => s.gate === g)) slow.push({ gate: g, ms: Math.round(ms), files }); };
+  const gateOpen = (r) => {
+    const args = [r.gate, sessionId, assumeChild, r.gate === 'cloud-test-runners' ? subject : '', cwd, assumeRunner];
+    try {
+      if (scope !== 'session-start' || !SLOW_GATES.has(r.gate)) return gate(...args);
+      if (clock() >= until) { noteSlow(r.gate, clock() - t0, 0); return false; }
+      const budget = { until, clock };
+      const ok = gate(...args, budget);
+      if (budget.spent) noteSlow(r.gate, budget.spent.ms, budget.spent.files);
+      return ok;
+    } catch {
+      return false; // a gate that throws silences its own rules only
+    }
+  };
   const replaced = legacySuppressed(); // standing rules an active knowledge record names in `legacy` (active mode only)
   const subject = scope === 'user-prompt' ? userOwnText(text) : String(text ?? '');
   return rules.map(effectiveRule).filter((r) => {
@@ -980,7 +1013,7 @@ export function matchRules({ scope, text, sessionId, subagent = false, assumeChi
     // subagent's session start. Unmarked rules, the operator's own included,
     // reach everyone.
     if (subagent && r.audience === 'lead') return false;
-    if (!gateSatisfied(r.gate, sessionId, assumeChild, r.gate === 'cloud-test-runners' ? subject : '', cwd, assumeRunner)) return false;
+    if (!gateOpen(r)) return false;
     if (scope === 'always' || scope === 'session-start' || scope === 'event-turn') return true;
     if (typeof r.when !== 'string' || !r.when) return false;
     return regexTest(r.when, subject, `rule ${r.id} ${r.whenFrom === 'after' ? 'after.when' : 'when'}`);
@@ -1015,18 +1048,29 @@ const BLOCK_HEADER = '\n\n[agent-companion: standing rules]';
 // The one layout both renderRules and the budget report use, so they cannot disagree about what drops: each rule is a
 // "\n- <then>" line, kept while the running length stays within `cap`, else dropped (and later, shorter rules may still fit).
 function layoutRules(list, cap) {
-  let used = BLOCK_HEADER.length;
-  let wanted = BLOCK_HEADER.length;
-  const lines = [];
-  for (const r of list) {
+  // The operator's own rules (a rule of their own, or a built-in whose text they rewrote) get their room first, in list
+  // order; built-ins fill what is left, also in list order. The output keeps the list order. When everything fits this is
+  // the plain in-order layout, byte for byte.
+  const items = list.map((r) => {
     const line = `\n- ${String((r && r.then) || '').trim()}`;
     const id = r && typeof r.id === 'string' && r.id ? r.id : '(no id)';
-    wanted += line.length;
-    if (used + line.length > cap) { lines.push({ id, chars: line.length, line, dropped: true }); continue; }
-    used += line.length;
-    lines.push({ id, chars: line.length, line, dropped: false });
+    return { id, chars: line.length, line, dropped: false, operator: isOperatorRule(r) };
+  });
+  let used = BLOCK_HEADER.length;
+  let wanted = BLOCK_HEADER.length;
+  for (const pass of [true, false]) {
+    for (const it of items) {
+      if (it.operator !== pass) continue;
+      if (used + it.chars > cap) it.dropped = true; else used += it.chars;
+    }
   }
-  return { lines, used, wanted, cap };
+  for (const it of items) wanted += it.chars;
+  return { lines: items.map(({ id, chars, line, dropped, operator }) => ({ id, chars, line, dropped, operator })), used, wanted, cap };
+}
+
+// `builtin === false` is a rule the operator wrote; a built-in with `operatorText` carries the operator's own wording.
+export function isOperatorRule(r) {
+  return !!r && (r.builtin === false || r.operatorText === true);
 }
 
 // Fire log (telemetry/standing-rules-fires.jsonl): one row per rule the hook laid out for injection, in the shape of
@@ -1041,7 +1085,7 @@ export function logRuleFires({ rules, scope, cap, sessionId, agentId } = {}) {
     const ts = new Date().toISOString();
     const laid = layoutRules(list, typeof cap === 'number' ? cap : opt('standing_rules_max_chars', DEFAULT_MAX_CHARS));
     for (const [i, l] of laid.lines.entries()) {
-      appendLog(RULE_FIRES_LOG, { ts, session_id: String(sessionId ?? ''), agent_id: agentId ? String(agentId) : '', id: l.id, scope: typeof scope === 'function' ? scope(list[i]) : scope, chars: l.dropped ? 0 : l.chars, dropped: !!l.dropped });
+      appendLog(RULE_FIRES_LOG, { ts, session_id: String(sessionId ?? ''), agent_id: agentId ? String(agentId) : '', id: l.id, scope: typeof scope === 'function' ? scope(list[i]) : scope, chars: l.dropped ? 0 : l.chars, dropped: !!l.dropped, operator: l.operator });
     }
   } catch { /* fail open */ }
 }
@@ -1077,8 +1121,8 @@ export function cutToCap(text, cap = outputCap()) {
 }
 
 // ---- the session-start budget (0.31.57) -----------------------------------------------------------------------------
-// The session-start block is cut at the standing_rules_session_start_max_chars budget (default: standing_rules_max_chars) in rule order (built-ins, then the operator's
-// rules), and a rule that does not fit is dropped with only a note inside the block itself. This renders the block the
+// The session-start block is cut at the standing_rules_session_start_max_chars budget (default: standing_rules_max_chars): the operator's own rules keep their place first, built-ins fill what is left, the output stays in rule order
+// and a rule that does not fit is dropped with only a note inside the block itself. This renders the block the
 // way hooks/standing-rules.mjs does, for the audiences it serves, and reports what would drop: `rules.mjs` warns after
 // an edit, `rules.mjs budget` prints it, and the daily scout raises standing_rules_overflow from it.
 //   lead        a lead session

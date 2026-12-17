@@ -301,6 +301,16 @@ test('the session-start line begins with the marker the feature ledger attribute
   assert.ok(sessionLine().startsWith('[code-index] '));
 });
 
+test('the session-start line asks for one name, a sentence only as fallback, and is no longer than before', () => {
+  const l = sessionLine({ transcripts: false });
+  assert.match(l, /search <one name>/);
+  assert.match(l, /sentence only as fallback/);
+  assert.doesNotMatch(l, /name or words/);
+  const old = '[code-index] Search code with `node "' + '' + '" search <name or words>` first (definitions, text, memory lessons). Fall back to grep after an empty or ambiguous answer, and for logs, config and files created this session.';
+  const script = /node "([^"]+)"/.exec(l)[1];
+  assert.ok(l.length <= old.length + script.length, `${l.length} > ${old.length + script.length}`);
+});
+
 test('the session-start line names --kind transcript only while the transcript store is on', () => {
   assert.doesNotMatch(sessionLine({ transcripts: false }), /kind transcript/);
   assert.match(sessionLine({ transcripts: true }), /--kind transcript/);

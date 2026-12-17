@@ -73,13 +73,14 @@ const markerOf = (wt) => pendingPath('wtview', pendingScope({ kind: 'wtview', ro
 const holdMarker = (wt) => { rmSync(markerOf(wt), { force: true }); const m = claimPending('wtview', Date.now(), pendingScope({ kind: 'wtview', root: wt })); assert.ok(m, 'marker taken'); return () => rmSync(markerOf(wt), { force: true }); };
 const later = (ms, fn) => new Promise((resolve, reject) => { setTimeout(() => { Promise.resolve().then(fn).then(resolve, reject); }, ms); });
 
-test('the wait limit: 6 s by default, an env override in whole milliseconds, 0 turns the wait off, nonsense falls back', () => {
-  assert.equal(NEWVIEW_WAIT_MS, 6000);
-  assert.equal(newViewWaitMs({}), 6000);
+test('the wait limit: 4 s by default, an env override in whole milliseconds, 0 turns the wait off, nonsense falls back', () => {
+  assert.equal(NEWVIEW_WAIT_MS, 4000);
+  assert.equal(newViewWaitMs({}), 4000);
+  assert.equal(newViewWaitMs({}, 6000), 6000, 'outline keeps its longer wait');
   assert.equal(newViewWaitMs({ CODE_INDEX_NEWVIEW_WAIT_MS: '2500' }), 2500);
   assert.equal(newViewWaitMs({ CODE_INDEX_NEWVIEW_WAIT_MS: '0' }), 0);
-  assert.equal(newViewWaitMs({ CODE_INDEX_NEWVIEW_WAIT_MS: 'soon' }), 6000);
-  assert.equal(newViewWaitMs({ CODE_INDEX_NEWVIEW_WAIT_MS: '-5' }), 6000);
+  assert.equal(newViewWaitMs({ CODE_INDEX_NEWVIEW_WAIT_MS: 'soon' }), 4000);
+  assert.equal(newViewWaitMs({ CODE_INDEX_NEWVIEW_WAIT_MS: '-5' }), 4000);
   assert.equal(newViewWaitMs({ CODE_INDEX_NEWVIEW_WAIT_MS: '9999999' }), 60000);
 });
 
@@ -207,23 +208,24 @@ test('the CLI search: the first query in a new worktree waits for the job and an
   assert.equal(oj.fromMainCopy, undefined);
 });
 
-test('the CLI search: when the limit passes the answer is the labelled main-copy one, after about the limit', { skip }, async () => {
+test('the CLI search: when the limit passes the answer is a text search of the folder\'s own files, after about the limit; never the main copy\'s hits', { skip }, async () => {
   await indexMain(); resetStamps();
   const wt = newWorktree();
   const release = holdMarker(wt); // a job that never finishes
   try {
     const slow = await cliAsync(['search', 'keeper', '--kind', 'text'], wt, { CODE_INDEX_NEWVIEW_WAIT_MS: '1200' });
-    assert.ok(slow.stdout.split('\n')[0].includes(MAIN_COPY_NOTE), slow.stdout + slow.stderr);
+    assert.ok(slow.stdout.split('\n')[0].startsWith('index: the index of this folder is still being built'), slow.stdout + slow.stderr);
+    assert.ok(!slow.stdout.includes(MAIN_COPY_NOTE));
     assert.ok(slow.ms >= 1200, `waited the limit (${slow.ms} ms)`);
     // with the wait off the same query answers at once, labelled
     const off = await cliAsync(['search', 'keeper', '--kind', 'text'], wt, { CODE_INDEX_NEWVIEW_WAIT_MS: '0' });
-    assert.ok(off.stdout.split('\n')[0].includes(MAIN_COPY_NOTE));
+    assert.ok(off.stdout.split('\n')[0].startsWith('index: the index of this folder is still being built'), off.stdout);
     assert.ok(off.ms < slow.ms, `off ${off.ms} ms against ${slow.ms} ms`);
     // a job that is not running (no marker): no wait either, whatever the limit
     release();
     resetStamps();
     const dead = await cliAsync(['search', 'keeper', '--kind', 'text'], wt, { CODE_INDEX_NEWVIEW_WAIT_MS: '30000', CLAUDE_PLUGIN_OPTION_CODE_STORE: 'false' });
-    assert.ok(dead.stdout.split('\n')[0].includes(MAIN_COPY_NOTE));
+    assert.ok(dead.stdout.split('\n')[0].startsWith('index: this folder is not indexed'), dead.stdout);
     assert.ok(dead.ms < 15000, `no job on the way: no wait (${dead.ms} ms)`);
   } finally { release(); }
 });

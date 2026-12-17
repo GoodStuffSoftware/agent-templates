@@ -80,6 +80,8 @@ export const REGISTRY = [
     cost: 'inject+deny', saving: none('context growth of workers capped'), benefit: { ...obs('context handoffs (workers told to hand off before overflow) and workers stopped at the hard limit'), context_handoffs: true } },
   { id: 'runaway', class: T, options: ['runaway_*', 'session_budget_units'], hooks: ['runaway-check.mjs', 'runaway-notice.mjs'], guards: [],
     cost: 'inject', saving: none('runaway sessions stopped'), benefit: null, proposed: 'merge:plan_allowance' },
+  { id: 'notice_hold', class: T, options: ['notice_hold'], hooks: [], guards: [], cost: 'inject',
+    saving: est('lead context not re-read for held paused-worker notices (cache-read price) minus the handed-over text. A notice about a paused worker that names a merge, a landing, a deploy, a release or a go-live is let through (reason landing-words), because such notices were acted on more often; it gives up 0.03% and 0.06% of a week of usage in the two recorded periods. The note the app sends when side sessions the lead started have ended a turn (<side-sessions-event>) is a different kind of message and is never held: the only harmless rule would have saved 0.06% and 0.13% of a week of usage in those periods, below the 0.3% that would justify it, and a broader rule also held notes the lead acted on.', 'notice_hold'), benefit: null },
   { id: 'step_budget', class: T, options: ['step_budget*'], hooks: [], guards: ['step-budget'], cost: 'inject+deny',
     saving: none('worker steps capped'), benefit: obs('workers stopped at the step budget') },
   { id: 'spawn_guard', class: T, options: ['spawn_telemetry', 'premium_*', 'type_line_required', 'project_*', 'opus_writer_policy', 'routing_profile'],
@@ -142,7 +144,6 @@ export const REGISTRY = [
     saving: est('repeat read chars avoided'), benefit: null },
   { id: 'read_budget', class: T, options: ['read_budget*'], hooks: ['bash-read.mjs'], guards: [], cost: 'inject+deny',
     saving: est('read lines refused at the per-file budget'), benefit: null },
-  { id: 'code_graph', class: T, options: ['code_graph*'], hooks: [], guards: [], cost: 'inject', saving: hold('search calls avoided'), benefit: null },
   // 0.36.0 (ADR 0010, code-index plan section 2). Ship off, so holdout mode 'off' equals the option default: shippedOff marks that
   // as intended (the holdout only acts once the operator turns the feature on). The code_index hooks live inside shared hook scripts.
   { id: 'code_index', class: T, holdout: { mode: 'off', shippedOff: true },

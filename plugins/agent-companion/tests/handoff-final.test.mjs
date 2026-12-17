@@ -204,3 +204,54 @@ test('plannedFinal E: declared (exact words or a Handoff label) or its own soft/
   assert.equal(plannedFinal({ status: 'blocked', reports: x.reports, hitLimit: true, ev: x.ev }), false, 'blocked is never planned');
   assert.equal(plannedFinal({ status: 'partial', reports: [], hitLimit: true, ev: createEvidence() }), false, 'a limit row with no file');
 });
+
+// ---- 0.36.21: two miscounts ----
+const fail = (id, text) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: true, content: text }] } });
+const DONE_WORDS = 'DONE: partial, handoff at /w/a-handoff.md and a few more words so the report is long enough';
+
+test('a failed shell call keeps the handoff it wrote unless the error is about the write; a failed Write or Edit does not', () => {
+  const heredoc = ['H=/w/a-handoff.md', 'cat >> "$H" <<EOF', 'next steps', 'EOF', 'git rev-parse nosuchref'].join(String.fromCharCode(10));
+  const run = (call, text) => {
+    const ev = createEvidence(); feed(ev, call, fail(call.message.content[0].id, text));
+    return { ev, planned: plannedFinal({ status: 'partial', reports: [rep(ev, DONE_WORDS)], hitLimit: false, ev }) };
+  };
+  assert.equal(run(bash('b1', heredoc), 'Exit code 128\nfatal: Needed a single revision').planned, true, 'only the last command failed');
+  assert.equal(run(bash('b1', heredoc), 'Exit code 128\nfatal: Needed a single revision').ev.writtenMd.has('a-handoff.md'), true);
+  for (const t of ['bash: /w/a-handoff.md: No such file or directory', 'bash: /w/a-handoff.md: Permission denied', 'cannot create /w/a-handoff.md', 'The error mentions a-handoff.md itself']) assert.equal(run(bash('b1', heredoc), t).planned, false, t);
+  const ps = tu('p1', 'PowerShell', { command: 'Add-Content -Path C:/w/a-handoff.md -Value x' });
+  assert.equal(run(ps, 'Cannot find path because it does not exist.').planned, false, 'PowerShell: cannot find path');
+  assert.equal(run(ps, 'Access to the path is denied.').planned, false, 'PowerShell: access denied');
+  assert.equal(run(wr('w1', '/w/a-handoff.md'), 'File has not been read yet').planned, false, 'a failed Write');
+  assert.equal(run(tu('e1', 'Edit', { file_path: '/w/a-handoff.md', old_string: 'a', new_string: 'b' }), 'String not found').planned, false, 'a failed Edit');
+});
+
+test('plannedFinal B: an interim line after the write is not the reference; a real report is, and a longer one after it still undoes the count', () => {
+  const real = 'STATUS: partial. I stopped on context. Handoff: the notes for the next worker are in /w/a-handoff.md, with all the open points and the commands to run';
+  const run = (...texts) => {
+    const ev = createEvidence(); feed(ev, wr('w1', '/w/a-handoff.md'));
+    const reports = texts.map((t) => { const r = { ...rep(ev, t, null), st: /^STATUS: (\w+)/.exec(t)?.[1] || null }; return r; });
+    return plannedFinal({ status: 'partial', reports, hitLimit: true, ev });
+  };
+  assert.equal(run('waiting for the tests', real), true, 'interim line, then the real report');
+  assert.equal(run(real), true);
+  assert.equal(run(real, `${real} and then a lot more results from work done afterwards, longer than the first report`), false, 'it reported, worked on and reported more');
+});
+
+test('a variable that quotes itself does not grow without limit, and the names are still read', () => {
+  const big = `A=${'x'.repeat(20000)}\nB="${'$A'.repeat(200)}"\ncat >> /w/a-handoff.md <<'E'\nnote\nE`;
+  assert.deepEqual(bashMdNames(big), ['a-handoff.md']);
+});
+
+test('STATUS: paused reads as partial: a worker that stopped part-way with a handoff is a planned handoff', () => {
+  assert.equal(statusOf('STATUS: paused\nfiles: a.mjs'), 'partial');
+  assert.equal(statusOf('**STATUS: Paused** - waiting'), 'partial');
+  assert.deepEqual(plannedHandoff(`STATUS: paused. Handoff at ${P}`, { own: own('task-handoff.md') }), { path: P, form: 'named' });
+  assert.equal(plannedHandoff(`STATUS: paused. Handoff at ${P}`), null); // no proof of the worker's own file: not planned, as for partial
+});
+
+test('bold status lines: **STATUS: paused** and **DONE: partial, handoff at ...** are read', () => {
+  assert.equal(statusOf('**STATUS: paused**\nfiles: a.mjs'), 'partial');
+  assert.equal(statusOf('**STATUS: partial**'), 'partial');
+  assert.deepEqual(plannedHandoff(`**STATUS: paused**\n**DONE: partial, handoff at ${P}**`), { path: P, form: 'exact' });
+  assert.deepEqual(plannedHandoff(`**DONE: partial, handoff at ${P}**`), { path: P, form: 'exact' });
+});

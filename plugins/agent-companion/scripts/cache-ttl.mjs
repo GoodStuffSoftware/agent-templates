@@ -42,7 +42,8 @@ const fmtMs = (ms) => (ms == null ? 'n/a' : ms < 60000 ? `${(ms / 1000).toFixed(
 console.log(`cache-ttl — subagent prompt-cache TTL analysis (last ${result.windowDays}d)`);
 console.log(`generated: ${result.generatedAt}`);
 console.log(`experiment projects: ${result.experimentProjects.included ? 'INCLUDED (--include-experiments)' : `${result.experimentProjects.excludedProjects} excluded (bench / system-temp-dir projects; --include-experiments counts them)`}`);
-console.log(`files scanned:${result.filesScanned.main} main, ${result.filesScanned.subagent} subagent${result.truncated ? ' (TRUNCATED by file/byte cap)' : ''}`);
+console.log(`files scanned:${result.filesScanned.main} main, ${result.filesScanned.subagent} subagent${result.scope.sentence ? ` (${result.scope.sentence})` : ''}`);
+if (result.notRead && result.notRead.files > 0) console.log(result.notRead.sentence);
 console.log(`subagent requests in window: ${result.subagentRequestsScanned}  |  main-session requests in window: ${result.mainRequestsScanned}`);
 console.log('');
 
@@ -138,6 +139,6 @@ for (const r of result.perRung) {
 }
 console.log('');
 
-console.log(`VERDICT: ${result.verdict}`);
+console.log(`VERDICT: ${result.verdict}${result.verdictBasis ? ` ${result.verdictBasis}` : ''}`);
 
 process.exit(0);

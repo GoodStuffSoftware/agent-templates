@@ -25,7 +25,7 @@ import {
   pathExclusion, looksBinary, userExcludeDirs, MAX_FILE_BYTES,
 } from './repos.mjs';
 import { detectStack } from './stack.mjs';
-import { languageForExtension, loadPins } from './grammars.mjs';
+import { languageForExtension, loadPins, LANGUAGE_QUERY_REV, queryRevOf, pluginVersion } from './grammars.mjs';
 import { hash8 } from './anchors.mjs';
 
 const BATCH = 100;
@@ -143,12 +143,14 @@ const isRetryRow = (row, retry) => !!(retry && row && (row.parse === 'idents-onl
  * here, not before the batch, so a row another writer added or gc removed in between is handled (INSERT ... ON CONFLICT(oid)
  * DO NOTHING). Returns the content id; an existing row is rewritten only when it is a retry target.
  */
-function writeContent(db, { oid, size, text, parsed, retry, now }) {
-  const row = db.prepare('SELECT content_id, parse, lang FROM content WHERE oid = ?').get(oid);
+function writeContent(db, { oid, size, text, parsed, retry, reread = false, now }) {
+  const row = db.prepare('SELECT content_id, parse, lang, parser FROM content WHERE oid = ?').get(oid);
   let contentId;
   if (row) {
     contentId = Number(row.content_id);
-    if (!isRetryRow(row, retry)) return contentId;
+    // reread: a refill's second kind of target, a row parsed by an older query set. Checked here, inside the write, so a row another process
+    // already rewrote (its parser now current) is left alone.
+    if (!isRetryRow(row, retry) && !(reread && isStaleRow(row))) return contentId;
     clearContentRows(db, contentId);
     db.prepare('UPDATE content SET lang=?, size=?, parse=?, parser=?, indexed_at=? WHERE content_id=?')
       .run(parsed.lang, size, parsed.parse, parsed.parser, now, contentId);
@@ -314,6 +316,15 @@ export function storePreparedContent(db, jobs, { now = Date.now(), view = null }
   return ids.length;
 }
 
+/**
+ * True when the folder's own .git entry is gone (lstat says ENOENT), so the view of that folder is retired like a vanished one.
+ * Any other lstat error (locked, no permission, a drive that is away) is no proof the repo is gone: false, the view stays.
+ * `lstat` is a seam for tests.
+ */
+export function repoEntryGone(root, lstat = lstatSync) {
+  try { lstat(`${root}/.git`); return false; } catch (e) { return e?.code === 'ENOENT'; }
+}
+
 async function reindexViewLocked(db, root, opts) {
   const t0 = Date.now();
   const now = opts.now ?? Date.now();
@@ -322,9 +333,7 @@ async function reindexViewLocked(db, root, opts) {
   if (!info) {
     // The folder's own .git entry is gone (ENOENT): its view is retired like a vanished one, so it cannot hold the tokenizer mark back.
     // Any other lstat or read error, or a .git file that cannot be parsed, is no proof the repo is gone: the view stays.
-    let gone = false;
-    try { lstatSync(`${root}/.git`); } catch (e) { gone = e?.code === 'ENOENT'; }
-    if (gone) {
+    if (repoEntryGone(root)) {
       transaction(db, () => {
         db.prepare('DELETE FROM view WHERE path = ?').run(normPath(root));
         settleTokenizerMark(db);
@@ -798,23 +807,113 @@ export function failureCause(res) {
 
 const WITHOUT = "parse IN ('idents-only','error') AND lang IS NOT NULL";
 
+// Re-read: a language with its own query revision (grammars.mjs LANGUAGE_QUERY_REV) has its stored rows read again when its queries change. A row
+// that parsed fine ('ok') with a lower `+qN` at the end of content.parser (or that carries the time-limit marker of an earlier re-read) is a target
+// of this same refill, in the same small batches. No other language's row is a target. A row with a NEWER revision than ours is left alone, so two
+// versions of the plugin never take rows back from each other. The state is the row itself: its parser changes in the transaction that rewrites it,
+// so a killed job loses nothing and the next one carries on from what the rows say.
+const STORED_PARSER = /^web-tree-sitter@.*\+q(\d+)$/;
+// A row parsed while the language's extra query failed to compile ends `+qN!<plugin version>` (parse.mjs): it is read again under another plugin version only.
+const BROKEN_PARSER = /^web-tree-sitter@.*\+q(\d+)!(.+)$/;
+// A row whose re-read failed (the file itself, or the time limit three times) keeps its old symbols and calls and is named `kept:qN:<grammar>`, N = the
+// revision it was tried for: it is not tried again for N, and a later revision reads it again.
+const KEPT = 'kept:q';
+
+/** Name of a row whose re-read for the current revision of `lang` failed; the row keeps what it had. */
+export function keptMarker(lang) { return `${KEPT}${queryRevOf(lang)}:${pinTag(lang)}`; }
+
+/** True for a row an older query set of its language parsed. */
+export function isStaleRow(row) {
+  if (!row || row.parse !== 'ok' || !Object.hasOwn(LANGUAGE_QUERY_REV, row.lang)) return false;
+  const p = String(row.parser || '');
+  const rev = queryRevOf(row.lang);
+  if (p.startsWith(TIMEOUT)) return true;
+  if (p.startsWith(KEPT)) return Number(p.slice(KEPT.length).split(':')[0]) < rev;
+  let m = STORED_PARSER.exec(p);
+  if (m) return Number(m[1]) < rev;
+  m = BROKEN_PARSER.exec(p);
+  return !!m && (Number(m[1]) < rev || m[2] !== pluginVersion());
+}
+
+/** The same rows as an SQL condition (null for a language with no revision of its own). */
+function staleSql(lang) {
+  if (!Object.hasOwn(LANGUAGE_QUERY_REV, lang)) return null;
+  const rev = queryRevOf(lang);
+  const any = ["parser LIKE 'timeout:%'", `(parser LIKE 'web-tree-sitter@%+q${rev}!%' AND parser NOT LIKE '%!${pluginVersion()}')`];
+  for (let r = 1; r < rev; r++) any.push(`parser LIKE 'web-tree-sitter@%+q${r}'`, `parser LIKE 'web-tree-sitter@%+q${r}!%'`, `parser LIKE '${KEPT}${r}:%'`);
+  return `(parse = 'ok' AND (${any.join(' OR ')}))`;
+}
+
 /**
  * How much symbol work is left. languages: the languages the parser can use now (grammar and runtime installed).
- * Returns { pending: n, waiting: n, tried: n, byLanguage: {lang: n}, waitingLanguages: [lang] }:
- * pending = rows a refill can take now, waiting = rows of languages whose grammar is not installed, tried = rows given up on.
+ * Returns { pending: n, waiting: n, tried: n, byLanguage: {lang: n}, waitingLanguages: [lang], reread: n }:
+ * pending = rows without symbols a refill can take now, waiting = rows of languages whose grammar is not installed, tried = rows given up on,
+ * reread = rows that have symbols from an older query set (see isStaleRow); a refill takes those too, so its work is pending + reread.
+ * Every count is of rows some live folder holds: without one no refill can read the row, and counting it would start a worker at every sweep
+ * for nothing (and put "N file(s) to go" into answers about files nobody has any more). The row is counted again once a folder holds it
+ * (view_file_content makes the lookup one index probe per row).
+ * opts.repoIds: count only rows a live folder of one of these repositories holds (a search asks about the repository it searched).
+ * opts.reread: false leaves `reread` at 0 and skips its scans (they are the costly part; only the refill worker needs the number).
  */
-export function refillCounts(db, languages = []) {
+export function refillCounts(db, languages = [], { repoIds = null, reread = true } = {}) {
   const ready = new Set(languages);
-  const out = { pending: 0, waiting: 0, tried: 0, byLanguage: {}, waitingLanguages: [] };
-  const langs = db.prepare(`SELECT lang, COUNT(*) AS n FROM content WHERE ${WITHOUT} GROUP BY lang`).all();
-  const tried = db.prepare(`SELECT COUNT(*) AS n FROM content WHERE ${WITHOUT} AND lang = ? AND parser = ?`);
+  const out = { pending: 0, waiting: 0, tried: 0, byLanguage: {}, waitingLanguages: [], reread: 0 };
+  const held = heldByLive(repoIds);
+  const langs = db.prepare(`SELECT lang, COUNT(*) AS n FROM content WHERE ${WITHOUT} AND ${held} GROUP BY lang`).all();
+  const tried = db.prepare(`SELECT COUNT(*) AS n FROM content WHERE ${WITHOUT} AND lang = ? AND parser = ? AND ${held}`);
   for (const { lang, n } of langs) {
     if (!ready.has(lang)) { out.waiting += Number(n); out.waitingLanguages.push(lang); continue; }
     const t = Number(tried.get(lang, triedMarker(lang)).n);
     out.tried += t;
     if (Number(n) - t > 0) { out.pending += Number(n) - t; out.byLanguage[lang] = Number(n) - t; }
   }
+  // The status line and the search note do not use `reread`: they ask for { reread: false } and skip the scans of the whole store it takes.
+  for (const lang of reread ? ready : []) {
+    const cond = staleSql(lang);
+    if (cond) out.reread += Number(db.prepare(`SELECT COUNT(*) AS n FROM content WHERE lang = ? AND ${cond} AND ${held}`).get(lang).n);
+  }
   return out;
+}
+
+/** SQL condition on a content row: some live view (of one of repoIds when given) holds a file with it. */
+function heldByLive(repoIds = null) {
+  const ids = Array.isArray(repoIds) ? repoIds.map(Number).filter(Number.isInteger) : null;
+  return `EXISTS (SELECT 1 FROM view_file vf JOIN view v ON v.view_id = vf.view_id WHERE vf.content_id = content.content_id AND v.state = 'live'${ids ? ` AND v.repo_id IN (${ids.length ? ids.join(',') : 'NULL'})` : ''})`;
+}
+
+/** The rows a refill picks for one language after content id `after`: no symbols yet (or read again), not tried, held by a live folder (of repoIds when given). */
+function refillRows(db, lang, after, limit, { repoIds = null, reread = true } = {}) {
+  const stale = reread ? staleSql(lang) : null;
+  return db.prepare(`SELECT content_id, oid, lang, size, parser, parse FROM content WHERE lang = ? AND content_id > ?
+    AND ((${WITHOUT} AND COALESCE(parser, '') <> ?)${stale ? ` OR ${stale}` : ''}) AND ${heldByLive(repoIds)} ORDER BY content_id LIMIT ?`)
+    .all(lang, after, triedMarker(lang), limit);
+}
+
+/**
+ * How many rows without symbols the refill would find no readable file for (it leaves them waiting, as `none`), among those it would take for
+ * `languages`; read-again targets are left out. Same selection as refillPrepare, checked with one lstat per place and no file read, so it is cheap
+ * and synchronous. repoIds narrows it to rows a live folder of those repositories holds; a row no folder can read is unreadable for all of them.
+ */
+export function refillUnreadable(db, languages = [], { repoIds = null } = {}) {
+  const places = db.prepare(`SELECT v.path AS root, vf.path, vf.mtime_ms, vf.size FROM view_file vf JOIN view v ON v.view_id = vf.view_id
+    WHERE vf.content_id = ? AND v.state = 'live' ORDER BY (v.kind = 'main') DESC, v.view_id LIMIT 6`);
+  let n = 0;
+  for (const lang of languages) {
+    let after = 0;
+    for (;;) {
+      const rows = refillRows(db, lang, after, 500, { repoIds, reread: false });
+      if (!rows.length) break;
+      for (const c of rows) {
+        after = c.content_id;
+        let readable = false;
+        for (const p of places.all(c.content_id)) {
+          try { const st = lstatSync(`${p.root}/${p.path}`); if (st.isFile() && Math.floor(st.mtimeMs) === p.mtime_ms && st.size === p.size) { readable = true; break; } } catch { /* next place */ }
+        }
+        if (!readable) n++;
+      }
+    }
+  }
+  return n;
 }
 
 /**
@@ -835,8 +934,7 @@ export async function refillPrepare(db, opts = {}) {
   const rows = [];
   for (const lang of languages) {
     if (rows.length >= limit) break;
-    rows.push(...db.prepare(`SELECT content_id, oid, lang, size, parser FROM content WHERE ${WITHOUT} AND lang = ? AND COALESCE(parser, '') <> ? AND content_id > ? ORDER BY content_id LIMIT ?`)
-      .all(lang, triedMarker(lang), cursors.get(lang) ?? 0, limit - rows.length));
+    rows.push(...refillRows(db, lang, cursors.get(lang) ?? 0, limit - rows.length));
   }
   const places = db.prepare(`SELECT v.path AS root, vf.path, vf.mtime_ms, vf.size FROM view_file vf JOIN view v ON v.view_id = vf.view_id
     WHERE vf.content_id = ? AND v.state = 'live' ORDER BY (v.kind = 'main') DESC, v.view_id LIMIT 6`);
@@ -896,11 +994,12 @@ export function refillWrite(db, jobs, { now = Date.now() } = {}) {
     const mark = db.prepare('UPDATE content SET parser = ? WHERE content_id = ?');
     for (const j of jobs) {
       if (j.kind === 'ok') {
-        writeContent(db, { oid: j.c.oid, size: j.c.size, text: j.text, parsed: j.parsed, retry: true, now });
+        writeContent(db, { oid: j.c.oid, size: j.c.size, text: j.text, parsed: j.parsed, retry: true, reread: true, now });
         out.filled++;
         out.symbols += j.parsed.symbols.length;
       } else if (j.kind === 'tried' || (j.kind === 'timeout' && j.strikes >= REFILL_TIMEOUT_SLICES)) {
-        mark.run(triedMarker(j.c.lang), j.c.content_id); out.failed++;
+        // A row that already has symbols (a re-read target) keeps them and its calls; it is only named so this revision does not try it again.
+        mark.run(j.c.parse === 'ok' ? keptMarker(j.c.lang) : triedMarker(j.c.lang), j.c.content_id); out.failed++;
       } else if (j.kind === 'timeout') {
         mark.run(timeoutMarker(j.c.lang, j.strikes), j.c.content_id); out.retry++;
       }

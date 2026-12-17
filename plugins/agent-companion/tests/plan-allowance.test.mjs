@@ -13,7 +13,7 @@ import { briefAllowancePct, splitBudget } from '../hooks/lib/brief-directives.mj
 import { briefStepInfo, briefAllowanceOnly, capsFor, checkpointText } from '../hooks/lib/step-budget.mjs';
 import {
   allowanceNoteText, allowanceNoticeText, allowanceWatch, perCallPct, perCallTokens, allowanceTokens, fmtTokens, requestUnits, rungOf,
-  unitsPerPercent, planWeights, modelWeight, agentSpend, allowanceFile, NOTE_MAX_CHARS, _resetPlanWeightsForTests,
+  unitsPerPercent, planWeights, modelWeight, agentSpend, transcriptSpend, allowanceFile, NOTE_MAX_CHARS, _resetPlanWeightsForTests,
 } from '../hooks/lib/plan-allowance.mjs';
 
 const SID = 'sess-allow';
@@ -217,7 +217,8 @@ test('a state-dir override of the weights is merged one level deep', () => {
     assert.equal(w.models.opus.status, 'measured');
     assert.equal(w.models.haiku.weight, 0.5);
     // the calls estimate follows the new weight
-    near(perCallPct('opus', 'high').pct, 0.00181);
+    // the calls estimate follows the new weight (opus 1.5 = its basis) and the new limit: the table is a percent at 28.6 units per 1%, so at 30 a call is a smaller percent
+    near(perCallPct('opus', 'high').pct, 0.00181 * (28.6 / 30));
   } finally { _resetPlanWeightsForTests(); fx.cleanup(); }
 });
 
@@ -727,5 +728,28 @@ test('telemetry: a meter update writes one allowance row with the notice flags a
     const n = all.length;
     run(lead, 'tel-1');
     assert.equal(rows().length, n, 'nothing changed, no row');
+  } finally { fx.cleanup(); }
+});
+
+// --- transcriptSpend cuts chunks at newlines in bytes -----------------------------------------------------------------
+
+test('transcriptSpend: a multi-byte character cut by a chunk end is decoded whole, so one request counts once', () => {
+  const fx = makeFixture();
+  try {
+    const row = (id) => JSON.stringify({ type: 'assistant', requestId: 'req-é-中-\u{1F600}', message: { id, model: 'claude-sonnet-5-5', usage: { input_tokens: 10, output_tokens: 5 }, content: [{ type: 'text', text: 'ok' }] } });
+    const text = `${row('m1')}\n${row('m2')}\n${row('m3')}`; // three lines of one request, no newline at the end
+    const file = join(fx.dir, 'spend-cut.jsonl');
+    writeFileSync(file, text);
+    const whole = transcriptSpend(file);
+    assert.equal(whole.calls, 1);
+    const bytes = Buffer.from(text);
+    for (const ch of ['é', '中', '\u{1F600}']) {
+      const at = bytes.indexOf(Buffer.from(ch)); // chunk ends after the first byte of the character
+      const r = transcriptSpend(file, at + 1);
+      assert.equal(r.calls, 1, `chunk end inside ${ch}`);
+      assert.deepEqual(r, whole);
+    }
+    for (const size of [1, 2, 3, 7, 64]) assert.deepEqual(transcriptSpend(file, size), whole, `chunk ${size}`);
+    assert.equal(transcriptSpend(join(fx.dir, 'missing.jsonl')), null);
   } finally { fx.cleanup(); }
 });

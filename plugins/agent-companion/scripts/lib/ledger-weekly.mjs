@@ -6,7 +6,7 @@
 // AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH (the suite sets it) forbids the launch; the plugin option feature_ledger (default true) switches it off.
 // The queue run waits at most 3600 s for the box, so a busy box never stacks up ledger runs.
 import { spawn } from 'node:child_process';
-import { readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateDir, opt } from '../../hooks/lib/context.mjs';
@@ -60,4 +60,24 @@ export function candidateSignal(dir = ledgerDir(), registry = REGISTRY) {
   const c = (l.features || []).filter((f) => f.deprecation?.candidate && registry.some((e) => e.id === f.id));
   if (!c.length) return null;
   return `${c.length} feature(s) are deprecation candidates in the ledger ending ${String(l.window?.until || '').slice(0, 10)}: ${c.map((f) => `${f.id} (${f.deprecation.reason})`).join('; ')}. Report: ${n.file.replace(/\.json$/, '.html')}`;
+}
+
+// The background run has no output anyone sees (stdio 'ignore'), so a failed repeat list leaves a small note in the ledger folder: time and
+// reason. The next good run removes it. Never throws: it must not stop the ledger.
+export const REPEATS_FAILED_FILE = 'repeats-failed.json';
+export function noteRepeatsFailure(dir, reason, now = Date.now()) {
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, REPEATS_FAILED_FILE), JSON.stringify({ at: new Date(now).toISOString(), reason: String(reason ?? '').replace(/\s+/g, ' ').slice(0, 300) }));
+  } catch { /* the note is advisory */ }
+}
+export function clearRepeatsFailure(dir) {
+  try { rmSync(join(dir, REPEATS_FAILED_FILE), { force: true }); } catch { /* advisory */ }
+}
+
+// One plain sentence for the scout while the note exists, else null. A separate signal: the candidate signal text is not touched.
+export function repeatsFailureSignal(dir = ledgerDir()) {
+  let n; try { n = JSON.parse(readFileSync(join(dir, REPEATS_FAILED_FILE), 'utf8')); } catch { return null; }
+  if (!n || typeof n.reason !== 'string') return null;
+  return `The weekly list of repeated lessons could not be written on ${String(n.at || '').slice(0, 10)}: ${n.reason}. The feature ledger ran as usual; the next good weekly run clears this.`;
 }

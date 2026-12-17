@@ -5,9 +5,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary } from '../scripts/ci-budget.mjs';
+import { resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger } from '../scripts/ci-budget.mjs';
 import { summarizeGrants, appendGrant } from '../scripts/lib/resource-rules.mjs';
 import { makeWorld, GB } from './resource-queue-world.mjs';
 
@@ -153,4 +153,65 @@ test('status warns once about leases in a foreign ledger, and says nothing witho
     assert.equal(resourceStatus({ ...w.opts, foreignDirs: [old.dir] }).foreign.count, 0, 'a dead pid in the old ledger no longer counts');
     legacy.release();
   } finally { w.done(); old.done(); }
+});
+
+// ---- ends.jsonl: one end row per lease end (docs/resource-queue.md, ledger files)
+
+const endRows = (w) => {
+  const f = join(w.dir, 'ends.jsonl');
+  return existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+
+test('a run lease released 5 s after its grant writes one end row with its id and durMs 5000', async () => {
+  const w = makeWorld();
+  try {
+    const a = await w.acq({ box: 2, label: 'short run', project: 'proj-a' });
+    w.t += 5000;
+    a.release();
+    const rows = endRows(w);
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0], { ts: w.t, id: a.id, label: 'short run', project: 'proj-a', durMs: 5000, how: 'release' });
+  } finally { w.done(); }
+});
+
+test('a slot-only (box 0) lease released at 60 s writes one end row', async () => {
+  const w = makeWorld();
+  try {
+    const a = await w.acq({ resources: { pool: 1 }, label: 'slot job', project: 'proj-a' });
+    w.t += 60_000;
+    a.release();
+    const rows = endRows(w);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, a.id);
+    assert.equal(rows[0].durMs, 60_000);
+    assert.equal(rows[0].how, 'release');
+  } finally { w.done(); }
+});
+
+test('a cleared lease (holder pid dead) writes one end row with the clear rule', async () => {
+  const w = makeWorld();
+  try {
+    const a = await w.acq({ box: 2, label: 'dies', project: 'proj-a' });
+    w.t += 7000;
+    w.dead.add(w.leases()[0].pid);
+    assert.equal(sweepLedger({ ...w.opts }).length, 1);
+    const rows = endRows(w);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, a.id);
+    assert.equal(rows[0].how, 'pid-dead');
+    assert.equal(rows[0].durMs, 7000);
+    a.release();
+  } finally { w.done(); }
+});
+
+test('a failing ends append does not stop release from removing the lease', async () => {
+  const w = makeWorld();
+  try {
+    mkdirSync(join(w.dir, 'ends.jsonl')); // a directory where the file should be: every append fails
+    const a = await w.acq({ box: 2, label: 'ends broken' });
+    assert.equal(w.leases().length, 1);
+    a.release();
+    assert.equal(w.leases().length, 0, 'the lease file is gone');
+    assert.equal(a.released, true);
+  } finally { w.done(); }
 });

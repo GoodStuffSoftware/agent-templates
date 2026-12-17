@@ -736,3 +736,22 @@ test('runApiSdk: a hung stop keeps the reply that already arrived', async () => 
     assert.match(readFileSync(r.replyFile, 'utf8'), /partial words before the silence/);
   } finally { fx.cleanup(); }
 });
+
+test('runApiSdk: error_max_turns keeps the partial reply in a file and names it; a run with no text keeps nothing', async () => {
+  const fx = makeFixture();
+  try {
+    const u = { input_tokens: 10, output_tokens: 10 };
+    const partial = `Findings so far: the loop in the parser never ends when the list is empty.${NL}Second: the error is swallowed.`;
+    const r = await run(fakeSdk([init(), assistant('m1', txt(partial), u), result({ subtype: 'error_max_turns', is_error: true, result: undefined, errors: ['Reached maximum number of turns (30)'] })]), { reviewId: 'rev-turns-1' });
+    assert.equal(r.ok, false);
+    assert.equal(r.unavailable, false);
+    assert.equal(r.maxTurns, true);
+    const m = /reply kept in (\S+\.txt)/.exec(r.reason);
+    assert.ok(m, r.reason);
+    assert.match(readFileSync(m[1], 'utf8'), /the loop in the parser never ends/);
+    assert.equal(r.replyFile, m[1]);
+    const none = await run(fakeSdk([init(), result({ subtype: 'error_max_turns', is_error: true, result: undefined, errors: ['Reached maximum number of turns (30)'] })]), { reviewId: 'rev-turns-2' });
+    assert.equal(none.ok, false);
+    assert.doesNotMatch(none.reason, /reply kept/);
+  } finally { fx.cleanup(); }
+});
