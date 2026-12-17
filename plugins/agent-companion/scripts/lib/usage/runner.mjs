@@ -56,7 +56,7 @@ import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
 import { computeEfficiency, transcriptLocator, leadCompactionsOf, leadTranscriptsPresent, markerValues, changedMarkers } from './efficiency.mjs';
-import { keepFewer, keepScenarios, readFewer, stampSources, storedDate } from './keep.mjs';
+import { carryStored, keepFewer, keepScenarios, readFewer, stampSources, storedDate } from './keep.mjs';
 import { markOf, withInputs, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
 import {
   renderReport, summaryLines, incompleteLine, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
@@ -720,6 +720,11 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   // stored part stays where the new reading could read fewer of them. The count is stored with the part.
   for (const name of ['compactions', 'landings', 'opus', 'handoff', 'accounts']) {
     if (res.efficiency[name] !== (prior && prior.efficiency && prior.efficiency[name])) res.efficiency[name] = stampSources(name, res.efficiency[name], ctx.nowT);
+  }
+  // A part the run's time did not reach is only a placeholder: it carries the stored block, so the reading that completes it later is compared
+  // with the figure from before and a day whose sources are gone by then does not store the worse one.
+  for (const name of ['compactions', 'landings']) {
+    if (isObj(res.efficiency[name]) && res.efficiency[name].deferred === true) res.efficiency[name] = carryStored(res.efficiency[name], prior && prior.efficiency && prior.efficiency[name]);
   }
   const freshComp = res.efficiency.compactions;
   const keptList = keepFewer(res.efficiency, prior, { runner: RUNNER_VERSION });

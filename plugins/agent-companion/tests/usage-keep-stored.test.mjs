@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runAnalysis, readResult, resultPath, RUNNER_VERSION } from '../scripts/lib/usage/runner.mjs';
-import { readFewer, keepFewer, keptText, sourcesOf } from '../scripts/lib/usage/keep.mjs';
+import { readFewer, keepFewer, keptText, sourcesOf, carryStored } from '../scripts/lib/usage/keep.mjs';
 
 const SPEC = { inUsd: 1, outRatio: 5, r: 0.1, w5: 1.25, w1: 2, mult: 1 };
 const OPUS = 'claude-opus-5-5';
@@ -337,4 +337,44 @@ test('scenario: missed runs with nothing stored yet is computed as before and st
   const kept = keepScenarios(scenarios, null, { kinds: new Map([['missed', 'routines']]), same: () => false, histPresent: false, nowT: NOW, runner: RUNNER_VERSION });
   assert.equal(kept.length, 0);
   assert.equal(scenarios[0].sources.read, 3);
+});
+
+// ------------------------------------------------------------------ a part the run's time did not reach --
+
+test('a day recomputed under a spent time budget keeps the stored compactions inside its placeholder; the later reading with the transcripts gone does not store the worse figure', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    s.compactions(2);
+    s.run();
+    assert.equal(readResult(s.root, DAY).efficiency.compactions.total, 2);
+    s.writeFacts(40); // changes the digest, so nothing is reused
+    let calls = 0;
+    const clock = () => (calls++ === 0 ? 0 : 5_000_000); // the budget is spent as soon as the day starts to be worked out
+    s.run({ maxSeconds: 1, clock });
+    const deferred = readResult(s.root, DAY).efficiency.compactions;
+    assert.equal(deferred.deferred, true, 'the part was not reached');
+    assert.equal(deferred.stored.total, 2, 'the placeholder carries the stored block');
+    rmSync(s.tpath); // the sources are gone before the next run
+    s.run();
+    const now = readResult(s.root, DAY);
+    assert.equal(now.efficiency.compactions.total, 2, 'the stored figure is not lost');
+    assert.equal(now.efficiency.compactions.deferred, undefined);
+    assert.ok(now.kept.some((k) => k.part === 'efficiency.compactions'), 'and the result says it was kept');
+  } finally { fx.cleanup(); }
+});
+
+test('a deferred landings part carries the stored block, and a later reading of fewer repositories is compared with it', () => {
+  const repos = (n) => ({ repos: Array.from({ length: n }, (_, i) => ({ label: `r${i}`, landings: 2 })), totalLandings: 2 * n });
+  const stored = { ...repos(3), sources: { read: 3, total: 3, at: '2026-12-01' } };
+  const placeholder = carryStored({ deferred: true, gap: 'time' }, stored);
+  assert.equal(placeholder.stored, stored);
+  assert.equal(carryStored({ deferred: true, gap: 'time' }, placeholder).stored, stored, 'a placeholder of a placeholder does not nest');
+  assert.equal(carryStored({ deferred: true }, { gap: 'x' }).stored, undefined, 'nothing usable to carry');
+  const fresh = { landings: repos(1) };
+  const kept = keepFewer(fresh, { efficiency: { landings: placeholder } }, { runner: RUNNER_VERSION });
+  assert.deepEqual(kept.map((k) => k.part), ['efficiency.landings']);
+  assert.equal(fresh.landings, stored, 'the stored block stands in, not the placeholder');
+  const more = { landings: repos(4) };
+  assert.deepEqual(keepFewer(more, { efficiency: { landings: placeholder } }, { runner: RUNNER_VERSION }), []);
 });

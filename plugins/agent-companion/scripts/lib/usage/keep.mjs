@@ -11,6 +11,21 @@ const fin = (v) => (Number.isFinite(v) ? v : null);
 
 const usable = (b) => isObj(b) && !b.gap && b.deferred !== true;
 
+/**
+ * A part the run's time did not reach is stored as a placeholder ({ deferred: true, gap, stored }); `stored` is the block the day held before,
+ * so the later reading that completes the part is compared with that figure and not with the placeholder. Returns the block that counts as stored.
+ */
+export function storedOf(b) {
+  return isObj(b) && b.deferred === true && isObj(b.stored) ? b.stored : b;
+}
+
+/** The placeholder for a part this run did not reach: it carries the usable block the day held before (a placeholder's own carried block counts). */
+export function carryStored(fresh, priorBlock) {
+  if (!isObj(fresh) || fresh.deferred !== true) return fresh;
+  const held = storedOf(priorBlock);
+  return usable(held) ? { ...fresh, stored: held } : fresh;
+}
+
 /** Per part: the words for the figure and how to count the sources a stored block rests on ({ read, total } or null when it cannot tell). */
 export const KEEP_PARTS = {
   compactions: {
@@ -99,11 +114,12 @@ export function keepFewer(fresh, priorRes, { runner } = {}) {
   const stored = priorRes && isObj(priorRes.efficiency) ? priorRes.efficiency : null;
   if (!stored || !isObj(fresh)) return out;
   for (const [name, spec] of Object.entries(KEEP_PARTS)) {
-    if (!(name in fresh) || !readFewer(name, stored[name], fresh[name])) continue;
-    const old = sourcesOf(name, stored[name]);
+    const held = storedOf(stored[name]);
+    if (!(name in fresh) || !readFewer(name, held, fresh[name])) continue;
+    const old = sourcesOf(name, held);
     const now = isObj(fresh[name]) && !fresh[name].gap ? sourcesOf(name, fresh[name]) : { read: 0 };
-    fresh[name] = stored[name];
-    const entry = { part: `efficiency.${name}`, figure: spec.figure, gone: old ? old.read - (now ? now.read : 0) : null, of: old ? old.read : null, storedAt: storedDate(priorRes, stored[name]) };
+    fresh[name] = held;
+    const entry = { part: `efficiency.${name}`, figure: spec.figure, gone: old ? old.read - (now ? now.read : 0) : null, of: old ? old.read : null, storedAt: storedDate(priorRes, held) };
     if (Number.isInteger(priorRes.runnerVersion) && priorRes.runnerVersion !== runner) entry.storedRunner = priorRes.runnerVersion;
     out.push(entry);
   }
