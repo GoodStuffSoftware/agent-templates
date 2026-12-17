@@ -4,7 +4,7 @@
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, mkdtempSync, rmSync, renameSync, utimesSync, readdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, mkdtempSync, rmSync, renameSync, utimesSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -135,10 +135,10 @@ test('a summary that cannot be read, a folder that is missing, or a target that 
   assert.doesNotThrow(() => foldHookTimingDaily(join(root, 'no-such-folder'), { now: NOW }));
   assert.doesNotThrow(() => dailyRows(join(root, 'no-such-folder')));
   const dir2 = newDir();
-  mkdirSync(join(dir2, DAILY_FILE)); // the target is a folder: the replace fails
+  mkdirSync(join(dir2, DAILY_FILE)); // the target is a folder: it cannot be read, so nothing is folded over it
   writeFileSync(join(dir2, `${PARKED_PREFIX}1.jsonl`), JSON.stringify(hrow('2026-12-13', 'a', {})) + '\n');
   const r = foldHookTimingDaily(dir2, { now: NOW });
-  assert.equal(r.skipped, 'error');
+  assert.equal(r.skipped, 'unreadable');
   assert.equal(existsSync(join(dir2, `${PARKED_PREFIX}1.jsonl`)), true, 'a parked file is kept when the summary could not be written');
   assert.equal(existsSync(join(dir2, DAILY_LOCK)), false, 'the lock is released');
 });
@@ -267,4 +267,17 @@ test('the release watch tick counts the rotated files', async () => {
   process.env.AGENT_COMPANION_STATE_DIR = state;
   try { W.tick({ at: Date.now(), installed: {} }); } finally { if (saved === undefined) delete process.env.AGENT_COMPANION_STATE_DIR; else process.env.AGENT_COMPANION_STATE_DIR = saved; }
   assert.equal(find(tel, '2026-12-13', 'a.guard').runs, 1);
+});
+
+test('a summary that exists but cannot be read is not folded over: the rows stay, the fold says why', () => {
+  const dir = mkdtempSync(join(realTmpdir(), 'hsd-unread-'));
+  try {
+    mkdirSync(join(dir, DAILY_FILE)); // exists, cannot be read as a file
+    const r = foldHookTimingDaily(dir, { files: [] });
+    assert.equal(r.skipped, 'unreadable');
+    assert.equal(readDaily(dir).unreadable, true);
+    assert.equal(statSync(join(dir, DAILY_FILE)).isDirectory(), true, 'nothing was written over it');
+    rmSync(join(dir, DAILY_FILE), { recursive: true });
+    assert.equal(readDaily(dir).unreadable, undefined, 'an absent summary is simply empty');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

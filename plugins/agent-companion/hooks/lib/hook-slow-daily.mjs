@@ -50,10 +50,13 @@ const emptyData = () => ({ v: 1, folded: [], rows: [] });
 // first so that the check in a hook (context.mjs parkOldestUncounted) reads one 16 KiB block and never parses the rows.
 export const HEADER_READ_BYTES = 16384;
 
-/** The summary as stored: { v, folded: [first lines], rows: [[day, version, handler, runs, over, timeouts, slowestMs]] }. Empty when absent or unreadable. */
+/** The summary as stored: { v, folded: [first lines], rows: [[day, version, handler, runs, over, timeouts, slowestMs]] }. Empty when absent or malformed; `unreadable: true` (with no rows) when the file exists and could not be read. */
 export function readDaily(dir) {
+  let text;
+  try { text = readFileSync(join(dir, DAILY_FILE), 'utf8'); } catch (e) {
+    return e && e.code === 'ENOENT' ? emptyData() : { ...emptyData(), unreadable: true };
+  }
   try {
-    const text = readFileSync(join(dir, DAILY_FILE), 'utf8');
     const cut = text.indexOf('\n');
     const head = JSON.parse(text.slice(0, cut));
     const rows = JSON.parse(text.slice(cut + 1));
@@ -152,6 +155,7 @@ export function foldHookTimingDaily(dir, { files = foldCandidates(dir), now = Da
     lock = takeLock(dir, now);
     if (!lock) return { folded: 0, rows: 0, skipped: 'locked' };
     const data = readDaily(dir);
+    if (data.unreadable) return { folded: 0, rows: 0, skipped: 'unreadable' }; // folding into an empty summary would overwrite up to 60 days
     const cutoffDay = dayStr(now - KEEP_DAYS * 86400000);
     const map = new Map();
     for (const row of data.rows) map.set(`${row[0]}|${row[1]}|${row[2]}`, row.slice());
