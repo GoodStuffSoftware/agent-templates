@@ -96,6 +96,11 @@ test('--path inside the checkout as a relative path; outside it is null', () => 
   assert.equal(pathInside('C:/r/demo', 'c:\\R\\Demo'), '');
   assert.equal(pathInside('C:/r/demo', 'C:/r/other/src'), null);
   assert.equal(pathInside('C:/r/demo', '../x'), null);
+  assert.equal(pathInside('C:/r/demo', '.'), '', '. is the whole checkout');
+  assert.equal(pathInside('C:/r/demo', './'), '');
+  assert.equal(pathInside('C:/r/demo', '~/x'), null, 'a home path cannot limit this search');
+  assert.equal(pathInside('C:/r/demo', '~'), null);
+  assert.equal(pathInside('C:/r/demo', '.hidden'), '.hidden', 'a dot folder is still a folder');
 });
 
 test('state: no index at all: the old line is replaced by the reason and a text search of this folder', { skip }, async () => {
@@ -112,6 +117,15 @@ test('state: no index at all: the old line is replaced by the reason and a text 
   assert.equal(o.textSearch.note, STATE_WHY['no-index']);
   assert.equal(o.textSearch.hits[0].path, 'src/keep.js'); assert.equal(o.textSearch.hits[0].declares, true);
   assert.deepEqual(o.textSearch.notFound, []);
+});
+
+test('state: no index and --path . searches the whole checkout; ~/x is not turned into a false "absent"', { skip }, async () => {
+  const r = await cli(['search', 'keeper', '--path', '.'], main, { AGENT_COMPANION_STATE_DIR: emptyState });
+  assert.match(r.stdout, /^text src\/keep\.js:1 export function keeper/m, r.stdout + r.stderr);
+  assert.ok(!/not in this folder/.test(r.stdout));
+  const h = await cli(['search', 'keeper', '--path', '~/x'], main, { AGENT_COMPANION_STATE_DIR: emptyState });
+  assert.ok(!/not in this folder/.test(h.stdout), 'a path it cannot limit to is not reported as an absent name');
+  assert.match(h.stdout, /^index: none/m);
 });
 
 test('state: no index and a name that is in no file: "not in this folder\'s files", an empty answer that is true', { skip }, async () => {

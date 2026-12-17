@@ -48,7 +48,8 @@ export function canFallBack({ kind, scope, cursor, query }) {
 /** `path` (as --path gives it) relative to the checkout `root`, '' for the whole checkout, null when it lies outside it (no way to limit the search to it). */
 export function pathInside(root, path) {
   let p = String(path || '').replace(/\\/g, '/').replace(/^\.\//, '');
-  if (!p) return '';
+  if (!p || p === '.') return ''; // '.' is the whole checkout, as the indexed search reads it
+  if (/^~([\\/]|$)/.test(p)) return null; // a home-relative path is not a way to limit this search: keep the old "no index" answer, not a false "absent"
   const r = String(root).replace(/\\/g, '/').replace(/\/+$/, '');
   if (/^([A-Za-z]:)?\//.test(p)) {
     if (p.toLowerCase() !== r.toLowerCase() && !p.toLowerCase().startsWith(`${r.toLowerCase()}/`)) return null;
