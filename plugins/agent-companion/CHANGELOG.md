@@ -89,6 +89,10 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 - **A range failure is retried once, on the API.** The failure message now tells the agent which lines to add to the brief (`WORKTREE: <folder>` and `Diff: <base>..<head>`). That one retry goes to the API and is not refused as a second review, for a lead and for a subagent. A second failure runs the review on the plan, and a real second review of the same work is refused as before.
 - **A review that hits the turn cap keeps its partial reply.** The reply is saved to a file and the failure message names it.
 
+### Known limits
+
+- **A worker held out of the brevity contract by setting still counts as missing a status.** If brevity is switched off by setting, those workers stay in the release watch's no-final-status count, which fails loudly and not silently.
+
 ## 0.36.20 — 2026-12-13
 
 **Changed: your rules now reach agents by default, agents' own lessons no longer become rules, and held-out trials say "can't tell" where the data can't decide.** One thing to do after updating: run `node scripts/knowledge.mjs archive-lessons` (see Upgrading below).
