@@ -1120,7 +1120,7 @@
     "checkpoint_reinject_chars": {
       "type": "number",
       "title": "Checkpoint: characters re-injected after compaction",
-      "description": "After a compaction, the last this-many characters of the checkpoint state file are injected (plus the file pointers). Default 3000; values above 9000 are capped at 9000 (the hook output limit is 10,000).",
+      "description": "After a compaction, when the checkpoint's first file is a SESSION-STATE.md, the last this-many characters of it are injected (plus the file pointers); otherwise nothing is injected. Default 3000; values above 9000 are capped at 9000 (the hook output limit is 10,000).",
       "default": 3000
     },
     "read_cap": {

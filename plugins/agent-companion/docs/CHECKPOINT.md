@@ -59,12 +59,12 @@ It must open the message: a whole line within the first 8 lines (the cross-sessi
 | `checkpoint_auto_precompact` | true | Save a record and refresh the marker at every compaction, no model step. Needs `checkpoint` on. |
 | `checkpoint_compact_min_tokens` | 140000 | Context size from which `/compact` is "worthwhile". Measured on one machine (250K window, about 92K after compaction, 2026-10-18); change it for yours. |
 | `checkpoint_phase_min_minutes` | 20 | A phase nudge is skipped while the marker is younger than this. |
-| `checkpoint_reinject_chars` | 3000 | Cap on the state text re-injected after compaction. Ceiling 9000; the whole injection (pointers included, at most 10 files) stays under 9,800 characters because Claude Code caps hook context at 10,000. |
+| `checkpoint_reinject_chars` | 3000 | Cap on the state text re-injected after compaction (only when `SESSION-STATE.md` is the marker's first file). Ceiling 9000; the whole injection (pointers included, at most 10 files) stays under 9,800 characters because Claude Code caps hook context at 10,000. |
 
 ## Limits
 
-- Re-injection only uses a marker no older than 24 hours.
-- A missing state file means pointers only. Over the cap, the END of the state file is kept.
+- Re-injection only uses a marker no older than 24 hours, and only when its first file is named `SESSION-STATE.md` (any folder, slash direction or letter case). When the first file is the automatic record, the summary already covers it, so nothing is added.
+- A missing state file means pointers only (when `SESSION-STATE.md` is first). Over the cap, the END of the state file is kept.
 - With `checkpoint_auto_precompact` off, no marker means no PreCompact line and no re-injection. With it on, the first compaction writes one.
 - A `pre-compact` marker carries the record (a data record from the transcript and git) and, when it changed, SESSION-STATE.md; it has no decisions the model never wrote down.
 - Always-on cost is the skill listing line (about 45 tokens); everything else is per checkpoint.
