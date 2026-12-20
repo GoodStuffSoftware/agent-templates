@@ -135,13 +135,12 @@ test('buildLedger: a saving proves a feature without any benefit; no events leav
   assert.equal(without.status, 'unproven');
 });
 
-test('buildLedger: read_budget uses the read-dedupe stream rows with reason budget and their range', () => {
+test('buildLedger: a read-dedupe row of the retired budget (reason budget) still loads and counts for nothing', () => {
   const mk = (reason, range) => ({ at: '2026-11-25T00:00:00Z', _t: T0 + 1000, session_id: 's0', outcome: 'deny', reason, range, est_chars_avoided: reason === 'budget' ? 0 : 4000, project: 'p' });
   const scan = mkScan([['s0', 'p', 50, 50]]);
   const l = buildLedger({ scan, telemetry: { ...noTelemetry(), readDedupe: [mk('budget', '101-200'), mk('covered', '1-10')] }, since: T0, until: T1 });
-  assert.equal(find(l, 'read_budget').saving.events, 1);
+  assert.equal(find(l, 'read_budget'), undefined, 'a retired feature is not listed');
   assert.equal(find(l, 'read_dedupe').saving.events, 1);
-  assert.ok(find(l, 'read_budget').saving.share_pct == null || find(l, 'read_budget').saving.share_pct >= 0);
 });
 
 test('buildLedger: infrastructure with no metric is never a deprecation candidate; a non-infrastructure no-metric entry is, after three periods', () => {

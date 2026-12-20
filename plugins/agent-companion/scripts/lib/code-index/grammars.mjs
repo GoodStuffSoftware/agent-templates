@@ -325,7 +325,8 @@ export function grammarStatus({ cfg = loadPins(), dir } = {}) {
     grammars[id] = have;
     if (have && runtime) languages.push(...Object.keys(g.languages));
   }
-  if (languages.includes('javascript')) languages.push('vue'); // .vue files are parsed with the JavaScript (or TypeScript) grammar
+  // .vue files need the JavaScript grammar, and the TypeScript one for a block with lang="ts": ready only when both are.
+  if (languages.includes('javascript') && languages.includes('typescript')) languages.push('vue');
   const missing = [...(runtime ? [] : ['runtime']), ...Object.keys(grammars).filter((id) => !grammars[id])];
   return { runtime, grammars, languages, missing, complete: !missing.length, state: readFetchState(dir) };
 }

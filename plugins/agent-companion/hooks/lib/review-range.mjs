@@ -79,7 +79,8 @@ export function spaceRanges(brief) {
 
 // ---- the folder -------------------------------------------------------------------------------------------------------------
 const WIN = process.platform === 'win32';
-const PATH_RE = /(?<![\w.~-])(?:[A-Za-z]:[\\/]|\/[a-z]\/(?=[\w.-])|\/(?=[\w.-]+\/))[^\s`'",;()<>|*?[\]]*[^\s`'",;()<>|*?[\].:]/g;
+// A leading // is a network path (isNetworkPath): the lookbehind keeps its tail (//host/share/x -> /share/x, //tmp/x -> /tmp/x, //localhost/C$/x -> /x) from being read as a local path.
+const PATH_RE = /(?<![\w.~/$-])(?:[A-Za-z]:[\\/]|\/[a-z]\/(?=[\w.-])|\/(?=[\w.-]+\/))[^\s`'",;()<>|*?[\]]*[^\s`'",;()<>|*?[\].:]/g;
 
 // The raw value of the brief's own `WORKTREE:` (or `CWD:`) line, or null.
 export function worktreeLineValue(brief) {
@@ -89,12 +90,15 @@ export function worktreeLineValue(brief) {
 const slash = (p) => String(p).replace(/\\/g, '/');
 const canon = (p) => { const s = slash(p); return s.replace(/^\/([a-z])\//i, (_, d) => (WIN ? `${d.toUpperCase()}:/` : `/${d}/`)).replace(/\/+$/, ''); };
 const key = (p) => canon(p).toLowerCase();
-function isDir(p) { try { return statSync(p).isDirectory(); } catch { return false; } }
+// 0.36.22: a network path (\\server\share or //server/share) is never stat'ed: a dead share can block the hook (the same skip as handoff-file.mjs).
+const isNetworkPath = (p) => /^[\\/]{2}/.test(String(p));
+function isDir(p) { if (isNetworkPath(p)) return false; try { return statSync(p).isDirectory(); } catch { return false; } }
 function dirOf(p, fileToo) { // an existing folder for a named path (a file names its folder, only when asked), else null
+  if (isNetworkPath(p)) return null;
   try { const st = statSync(p); if (st.isDirectory()) return p; if (fileToo && st.isFile()) return dirname(p); } catch { /* not there */ }
   return null;
 }
-const pathsIn = (text) => [...String(text).matchAll(PATH_RE)].map((m) => canon(m[0].replace(/[.,:;)\]]+$/, '')));
+export const pathsIn = (text) => [...String(text).matchAll(PATH_RE)].map((m) => canon(m[0].replace(/[.,:;)\]]+$/, '')));
 const uniq = (a) => { const seen = new Set(); return a.filter((x) => { const k = key(x); if (seen.has(k)) return false; seen.add(k); return true; }); };
 
 // `C:/x/tree (branch feat/y).` -> `C:/x/tree`: the value cut where prose starts.

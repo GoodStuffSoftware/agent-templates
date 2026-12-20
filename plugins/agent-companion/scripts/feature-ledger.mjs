@@ -12,6 +12,7 @@ import { renderHtml } from './lib/feature-ledger-html.mjs';
 import { budgetDir } from './ci-budget.mjs';
 import { scanTranscripts, collectTelemetry, priorHistory, buildLedger, writeLedger } from './lib/feature-ledger-lib.mjs';
 import { unreadNote } from './lib/read-lines.mjs';
+import { noteLedgerIncomplete, clearLedgerIncomplete } from './lib/ledger-weekly.mjs';
 
 const DAY = 864e5;
 
@@ -40,7 +41,8 @@ const f2 = (n) => (n == null ? '   -  ' : n.toFixed(2).padStart(6));
 
 export function renderTable(ledger) {
   const out = [`Feature ledger ${ledger.window.since.slice(0, 10)} .. ${ledger.window.until.slice(0, 10)} (${ledger.window.days} days), report-only`,
-    `Total feature cost ${ledger.totals.feature_cost_pct.toFixed(2)}% of usage; unattributed injections ${ledger.totals.unattributed_pct.toFixed(2)}%; sessions ${ledger.totals.sessions}`, '',
+    `Total feature cost ${ledger.totals.feature_cost_pct.toFixed(2)}% of usage; unattributed injections ${ledger.totals.unattributed_pct.toFixed(2)}%; sessions ${ledger.totals.sessions}`,
+    ...(ledger.totals.incomplete ? [`INCOMPLETE: ${ledger.totals.unread_note || `${ledger.totals.unread_files} files not read`}; these figures leave them out and this ledger is not used as earlier history`] : []), '',
     'feature                 cost%  saving%  net%    status      deprecation'];
   for (const f of ledger.features) {
     out.push(`${f.id.padEnd(22)} ${f2(f.cost.share_pct)} ${f2(f.saving?.share_pct)}  ${f2(f.net?.share_pct)}  ${f.status.padEnd(10)}  ${f.deprecation.candidate ? `CANDIDATE: ${f.deprecation.reason}` : f.deprecation.reason}${f.proposed ? ` [proposed: ${f.proposed}]` : ''}`);
@@ -79,8 +81,9 @@ async function main() {
   const telemetry = await collectTelemetry(telemetryDir(), args.since, args.until, { grantsDir: budgetDir(), unread: telemetryUnread });
   if (telemetryUnread.length) process.stderr.write(`feature-ledger: telemetry ${unreadNote(telemetryUnread)}\n`);
   const adhoc = args.custom || !!args.projectPrefix; // a filtered or custom-window run never enters history
-  const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: adhoc ? {} : priorHistory(dir, args.since), projectPrefix: args.projectPrefix, windowKind: args.custom ? 'custom' : 'default' });
+  const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: adhoc ? {} : priorHistory(dir, args.since), projectPrefix: args.projectPrefix, windowKind: args.custom ? 'custom' : 'default', unread: telemetryUnread });
   const file = writeLedger(dir, ledger);
+  if (!adhoc) { if (ledger.totals.incomplete) noteLedgerIncomplete(dir, ledger.totals.unread_note, ledger.totals.unread_files); else clearLedgerIncomplete(dir); } // the weekly run prints nothing anyone reads: the scout shows this note
   let htmlFile = null;
   if (args.html) {
     htmlFile = args.html === true ? file.replace(/\.json$/, '.html') : resolve(args.html);

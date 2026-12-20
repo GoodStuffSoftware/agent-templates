@@ -22,14 +22,23 @@
 
 import { createHash } from 'node:crypto';
 import { keptOutUnits, callUnits } from './feature-ledger-units.mjs';
-import { briefType, REDO_SIMILARITY, REDO_WINDOW_MS } from '../../hooks/lib/redo-alert.mjs';
 import { briefSketch, sketchSimilarity } from '../../hooks/lib/brief-match.mjs';
 import { briefDeclarations, declarationValue } from '../../hooks/lib/brief-directives.mjs';
 
 export const OUTCOME_COUNTERS = ['git_state_calls', 'noop_wakes', 'post_compact_rereads', 'memory_file_reads', 'dialog_queue_minutes', 'review_fix', 'redo_followons'];
 
 export const REREAD_TURNS = 20; // turns after a compact_boundary in which a re-read counts
-const REDO_FOLLOWON_MATCHES = 3; // earlier close matches at which a spawn is a follow-on (the alert fires at 2)
+const REDO_FOLLOWON_MATCHES = 3; // earlier close matches at which a spawn is a follow-on (the retired redo alert fired at 2)
+const REDO_WINDOW_MS = 24 * 3600 * 1000;
+const REDO_SIMILARITY = 0.5;
+
+// The TYPE a brief declares, lowercase ('' when none): spawns are only compared within one type.
+function briefType(text) {
+  try {
+    const m = declarationValue(briefDeclarations(String(text || '')), 'TYPE', /([a-z][a-z0-9-]*)\b/.source);
+    return m ? m[1].toLowerCase() : '';
+  } catch { return ''; }
+}
 const ENQUEUE_PAIR_MS = 50; // an enqueue answered by a dequeue this fast was not a wait
 const DIALOG_WAIT_CAP_MS = 120 * 60000; // per dialog: a question left open for hours counts as two hours at most
 

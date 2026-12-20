@@ -69,7 +69,7 @@ export const command = {
 
 ## Problem (measured)
 
-- Rules are delivered per channel (session start, prompt, spawn brief, event turn) under char caps. Measured on a real install: lead session start 2957/3400, child lead 3311/3400, one spawn brief 4131/4200; a brief that matches every keyword wants 12,438 chars and drops 4+ whole rules. `lib/session-delta.mjs` slices rule text at 400 chars, so rules arrive cut mid-sentence.
+- Rules are delivered per channel (session start, prompt, spawn brief, event turn) under char caps. Measured on a real install: lead session start 2957/3400, child lead 3311/3400, one spawn brief 4131/4200; a brief that matches every keyword wants 12,438 chars and drops 4+ whole rules.
 - A rule read hours before the action it governs gets ignored (IFScale; Lost in the Middle; context-curation work showing irrelevant rules lower compliance).
 - Learning has no scope. A global operator preference lands in whichever project's memory the session ran in. The same rule lives in up to four stores and drifts. Nothing in the plugin promotes a project lesson to global or proposes generic lessons to the public library.
 
@@ -138,7 +138,6 @@ Commands added by later legs: `promote`, `demote`, `lint`, `ignored`, `digest`, 
 - Spawn: the brief suffix carries only records with a `spawn` trigger whose roles/match fit the brief (role from its `ROLE:` header). Records with tool triggers are not copied into briefs; they fire inside the subagent.
 - Session start: only `session-start` records whose scope matches, target <= 800 chars, plus one pointer line saying rules fire when you take the action they govern and naming `/ac knowledge`.
 - Scope filter on every channel: project level matches the project name or cwd glob; role level matches lead vs worker and the brief role.
-- Delta note (`lib/session-delta.mjs`): stop re-sending rule text; list changed record ids with "/ac knowledge show <id>". The 400-char slice is gone; in active mode the delta also drops legacy rules that an active record replaces.
 - Budgets: rule text is never cut mid-sentence. When a whole record is dropped for budget, write a telemetry row naming the record ids and channel.
 - Modes: setting `knowledge_actions`: `operator` | `shadow` | `active` | `off`, plugin default `operator`. `operator` delivers the records with `source.by` set to `operator`, as text only: a `guard` or `deny_first` record puts its text beside the call and refuses nothing; built-in and imported records only write rows. The rollout change id `knowledge-actions-active` (rollout.json) switches `shadow` to `active` at its timestamp; a missing id means not reached. In shadow every would-be deny or injection writes a row to `telemetry/knowledge-fires.jsonl` (ts, session, agent, record ids, trigger, action, would_deny) and nothing is denied or injected; legacy channel delivery continues unchanged. When active, legacy rules superseded by active records stop their old-channel delivery.
 
@@ -216,7 +215,7 @@ How the list is built (`scripts/lib/knowledge-repeats.mjs`):
 - Each item has a short key, up to three reports, the number of leads and reports, first and last date, projects, a likely cost per week and a suggested permanent fix.
 - An item is marked `operator only` when one of its reports names a way past a guard, or when at least half of them are about a guard, hook or permission.
 - The cost is reports per week times 0.13 units, shown as a share of one account's weekly limit (28.6 units are 1%). A log younger than 28 days counts over its own age, at least one week. Both numbers were measured by the maintainer on 2026-12-13 over 14 days of transcripts on one Windows machine. The figure is a lower bound: most cases of a mistake are never reported.
-- The weekly background run (`scripts/weekly-ledger-run.mjs`) writes `<state>/ledger/repeats-<date>.json` and then starts the feature ledger. A failure in the list never stops the ledger, and a failed run writes no list. It leaves a small note, `<state>/ledger/repeats-failed.json`, with the time and the reason; the scout shows one sentence from it (signal `repeat_list_failed`) until the next good run removes it. The session that starts the run does not wait for it.
+- The weekly background run (`scripts/weekly-ledger-run.mjs`) writes `<state>/ledger/repeats-<date>.json` and then starts the feature ledger. A failure in the list never stops the ledger, and a failed run writes no list. It leaves a small note, `<state>/ledger/repeats-failed.json`, with the time and the reason; the scout shows one sentence from it (signal `repeat_list_failed`) until the next good run removes it. The session that starts the run does not wait for it. A ledger built while some files could not be read is marked incomplete in its totals, is skipped as earlier history, and leaves a second note, `<state>/ledger/ledger-incomplete.json`; the scout shows one sentence from it (signal `ledger_incomplete`) until a complete run removes it.
 
 Commands:
 

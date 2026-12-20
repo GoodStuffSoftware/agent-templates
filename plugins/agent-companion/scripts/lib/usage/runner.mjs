@@ -50,12 +50,12 @@ import { readTelemetry, telemetryRecords, versionFirstSeen, readRows, telemetryD
 import { makeRoutineSource } from './routines.mjs';
 import { sessionRecordRoot } from '../routine-model-drift.mjs';
 import { homeRoot, claudeDir } from '../../../hooks/lib/context.mjs';
-import { weeklyLimitUnits, weeklyLimitAt } from '../../../hooks/lib/plan-allowance.mjs';
+import { weeklyLimitAt } from '../../../hooks/lib/plan-allowance.mjs';
 import { accountHistory } from '../../../hooks/lib/account.mjs';
 import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
-import { computeEfficiency, transcriptLocator, leadCompactionsOf, leadTranscriptsPresent, markerValues, changedMarkers } from './efficiency.mjs';
+import { computeEfficiency, transcriptLocator, leadCompactionsOf, leadTranscriptsPresent, leadStatesDigest, markerValues, changedMarkers } from './efficiency.mjs';
 import { carryStored, keepFewer, keepScenarios, readFewer, stampSources, storedDate } from './keep.mjs';
 import { markOf, withInputs, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
 import {
@@ -539,7 +539,10 @@ function combinedOf(trailInc) {
 function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {}) {
   const { cfg, store, loadDay, sources, boundary } = ctx;
   // With claude_accounts set the checkup records the one limit the day's units were divided by (dayLimitUnits); days without it use the single limit.
-  const hist = historyRecord(ctx.root, day, ctx.unread);
+  // the history log is read again for each day: a failure of THIS read marks this day only (the files read once for the whole run mark every day that uses them)
+  const histUnread = [];
+  const hist = historyRecord(ctx.root, day, histUnread);
+  ctx.unread.push(...histUnread);
   // The checkup's history record for the day is gone now but the stored day holds figures from it: they stay (and the limit they were divided by).
   const histGone = !hist && !!prior && (isObj(prior.week) || (Array.isArray(prior.weeks) && prior.weeks.length > 0));
   const limit = hist && hist.dayLimitUnits > 0 ? hist.dayLimitUnits : histGone && prior.totals && prior.totals.limitUnits > 0 ? prior.totals.limitUnits : ctx.limit;
@@ -757,7 +760,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
     const values = { ...mk.values, claudeCode: markerValues({ cc: stands.versions }).claudeCode };
     res.efficiency.markers = { ...mk, values, changed: changedMarkers(effSeams.prev, values) };
   }
-  const mark = withInputs(markOf(res.efficiency && res.efficiency.compactions, { nowT: ctx.nowT, kept }), ctx.unread, { nowT: ctx.nowT });
+  const mark = withInputs(markOf(res.efficiency && res.efficiency.compactions, { nowT: ctx.nowT, kept }), [...ctx.unread.filter((u) => u.file !== usagePaths(ctx.root).history), ...histUnread], { nowT: ctx.nowT });
   if (mark) res.incomplete = mark;
   const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: !same ? (retryWhy ? `${reasonOf(prior, parts)}; ${retryWhy}` : reasonOf(prior, parts)) : retryWhy ? `recomputed: ${retryWhy}` : force ? 'forced recompute' : 'recomputed' });
   if (history.length) res.valueHistory = history;
@@ -795,7 +798,7 @@ function retryDay(ctx, day, prior, retryWhy) {
   const keptOthers = (Array.isArray(prior.kept) ? prior.kept : []).filter((k) => k.part !== 'efficiency.compactions');
   const keptAll = [...(keptNote ? [keptNote] : []), ...keptOthers];
   if (keptAll.length) res.kept = keptAll; else delete res.kept;
-  const mark = withInputs(markOf(comp, { nowT: ctx.nowT, kept }), [...(ctx.unread || []), ...((prior.incomplete && prior.incomplete.inputs) || [])], { nowT: ctx.nowT });
+  const mark = withInputs(markOf(comp, { nowT: ctx.nowT, kept }), (prior.incomplete && prior.incomplete.inputs) || [], { nowT: ctx.nowT }); // the retry reads no input file: it keeps the files the earlier computation could not read
   if (mark) res.incomplete = mark;
   delete res.valueHistory;
   const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: `recomputed: ${retryWhy}` });
@@ -882,7 +885,7 @@ function buildLatest(res, reportPath) {
  * Run the analysis stage. Never throws: a failure comes back as { error }.
  *   root         state root (required)
  *   nowT         the clock (ms)
- *   limitUnits   weekly limit in plan units (default: weeklyLimitUnits(), 100 x units per 1% in plan-weights.json)
+ *   limitUnits   weekly limit in plan units (default: weeklyLimitAt().limit: typed, then measured, then 100 x the shipped units per 1%)
  *   days | from,to   explicit selection (YYYY-MM-DD);
  *   scenarios    restrict to these scenario ids; a restricted run is never persisted
  *   maxSeconds   wall-clock budget; the first day always runs
@@ -907,7 +910,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
   const root = opts.root;
   if (!root) throw new Error('runAnalysis: root is required');
   const nowT = Number.isFinite(opts.nowT) ? opts.nowT : Date.now();
-  const limit = opts.limitUnits > 0 ? opts.limitUnits : weeklyLimitUnits();
+  const limit = opts.limitUnits > 0 ? opts.limitUnits : weeklyLimitAt().limit;
   const restricted = Array.isArray(opts.scenarios) && opts.scenarios.length > 0;
   const persist = !opts.dryRun && !restricted;
   const paths = usagePaths(root, opts.reportDir || null);
@@ -1001,7 +1004,8 @@ function runAnalysisUnsafe(opts, t0, clock) {
   if (!explicit && !restricted) {
     for (const d of [...stale].sort().reverse()) {
       if (retryWhyOf.size >= retryMax) break;
-      const why = retryReason(readResult(root, d), transcriptsRoot, undefined, locate);
+      const digestNow = () => { const fr = store.read(d).facts; return fr && Array.isArray(fr.rows) ? leadStatesDigest({ rows: fr.rows, transcriptsRoot, locate }) : null; };
+      const why = retryReason(readResult(root, d), transcriptsRoot, undefined, locate, digestNow);
       if (why) retryWhyOf.set(d, why);
     }
   }

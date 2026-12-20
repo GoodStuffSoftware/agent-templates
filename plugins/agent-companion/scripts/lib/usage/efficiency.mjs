@@ -16,6 +16,7 @@
 // `preTokens` is the context size just before the compaction. `version` is the Claude Code build on every record.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync, statSync, openSync, readSync, closeSync, existsSync, readdirSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { readLines } from '../read-lines.mjs';
@@ -272,6 +273,21 @@ function leadSessionsOf(rows) {
 }
 
 /**
+ * A short fingerprint of how every lead transcript of the day looks now ('missing' or size:mtime, a stat per file, no read). A mark that lists
+ * only the first MAX_UNREAD_LISTED unread files keeps it, so a later run can tell that one of the files it does not list has changed.
+ */
+export function leadStatesDigest({ rows, transcriptsRoot, locate = null }) {
+  const parts = [];
+  for (const e of [...leadSessionsOf(rows).values()].sort((a, b) => (a.sid < b.sid ? -1 : 1))) {
+    let st = null;
+    try { st = e.proj && transcriptsRoot ? statSync(join(transcriptsRoot, e.proj, `${e.sid}.jsonl`)) : null; } catch { st = null; }
+    if (!st && typeof locate === 'function') { const alt = locate(String(e.sid)); try { st = alt ? statSync(alt) : null; } catch { st = null; } }
+    parts.push(`${e.sid}:${st ? `${st.size}:${Math.floor(st.mtimeMs)}` : 'missing'}`);
+  }
+  return createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 12);
+}
+
+/**
  * How many of the day's lead transcripts exist now ({ read, total }): a stat per file, no read. For a stored compactions block that is
  * reused as stored, it says whether the files it rests on are still there.
  */
@@ -341,7 +357,8 @@ export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = 
   }
   const all = out.flatMap((s) => s.pre);
   return {
-    leadSessions: sess.size, unreadable, ...(unreadFiles.length ? { unreadFiles } : {}), sessionsWithCompaction: out.length,
+    leadSessions: sess.size, unreadable, ...(unreadFiles.length ? { unreadFiles } : {}),
+    ...(unreadable > unreadFiles.length ? { statesDigest: leadStatesDigest({ rows, transcriptsRoot, locate }) } : {}), sessionsWithCompaction: out.length,
     total: out.reduce((a, s) => a + s.n, 0), withoutTokenFigure: noFigure, medianPreTokens: median(all),
     rows: out.map(({ pre, ...rest }) => rest), versions,
   };

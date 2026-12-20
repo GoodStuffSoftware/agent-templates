@@ -1000,3 +1000,77 @@ test('a legitimate maybeHold hold is never removed, fresh or old', () => withFx(
   assert.equal(existsSync(holdFile()), true);
   assert.equal(S.isHoldActive(), true);
 }));
+
+// 0.36.22: a clear that Claude Code moved to the background (result shape: backgroundTaskId string, no exit field) names no lead yet.
+const bgClearPayload = (tp, outputPath) => ({ ...clearPayload(tp, ''), tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false, noOutputExpected: false, backgroundTaskId: 'bq7w2k9x1', timedOutAfterMs: 5000, ...(outputPath ? { backgroundOutputPath: outputPath } : {}) } });
+
+test('hold-message post: a clear that runs in the background tells the agent to read its output and send the messages it lists', () => withFx((fx) => {
+  const tp = join(fx.dir, 't.jsonl');
+  const r = runHook('hooks/hold-message.mjs', bgClearPayload(tp, join(fx.dir, 'bg.out')), { args: ['--event', 'post'] });
+  const ctx = ctxOf(r);
+  assert.match(ctx, /running in the background/);
+  assert.match(ctx, /read its output/);
+  assert.match(ctx, /SendMessage/);
+}));
+
+test('hold-message stop: a background clear whose output names leads blocks once for the ones not messaged', () => withFx((fx) => {
+  const tp = join(fx.dir, 't.jsonl');
+  const out = join(fx.dir, 'bg.out');
+  writeFileSync(tp, '');
+  runHook('hooks/hold-message.mjs', bgClearPayload(tp, out), { args: ['--event', 'post'] });
+  writeFileSync(out, clearOut(L_A, L_B));
+  appendFileSync(tp, sendUse('SendMessage', { to: L_A, message: 'hold cleared' }));
+  const b = runHook('hooks/hold-message.mjs', stopPayload(tp), { args: ['--event', 'stop'] });
+  assert.equal(b.json.decision, 'block');
+  assert.match(b.json.reason, new RegExp(L_B)); assert.doesNotMatch(b.json.reason, new RegExp(L_A));
+  assert.equal(runHook('hooks/hold-message.mjs', stopPayload(tp), { args: ['--event', 'stop'] }).json, null, 'one block at most');
+}));
+
+const stopOf = (tp, extra) => runHook('hooks/hold-message.mjs', stopPayload(tp, extra), { args: ['--event', 'stop'] });
+const postBg = (tp, out) => runHook('hooks/hold-message.mjs', bgClearPayload(tp, out), { args: ['--event', 'post'] });
+
+test('hold-message stop: a background clear whose output is still empty lets the stop through; the output that arrives later is checked once', () => withFx((fx) => {
+  const tp = join(fx.dir, 't.jsonl'); const out = join(fx.dir, 'bg.out');
+  writeFileSync(tp, ''); writeFileSync(out, '');
+  postBg(tp, out);
+  assert.equal(stopOf(tp).json, null, 'empty output: the stop passes');
+  assert.equal(stopOf(tp).json, null, 'and again');
+  writeFileSync(out, clearOut(L_A)); // the clear finished: the usual one-time check
+  const c = stopOf(tp);
+  assert.equal(c.json.decision, 'block');
+  assert.match(c.json.reason, new RegExp(L_A));
+  assert.equal(stopOf(tp).json, null, 'one block at most');
+}));
+
+test('hold-message stop: a background clear that held no leads, or no known output, never blocks', () => withFx((fx) => {
+  const tp = join(fx.dir, 't.jsonl'); const out = join(fx.dir, 'bg.out');
+  writeFileSync(tp, '');
+  postBg(tp, out); // no file yet: wait, no block
+  assert.equal(stopOf(tp).json, null);
+  writeFileSync(out, 'cleared (flag false, hold false)\nnothing to clear\n'); // finished, no lead named
+  assert.equal(stopOf(tp).json, null);
+  assert.equal(JSON.parse(readFileSync(pendingFile(), 'utf8'))['lead-self'], undefined, 'settled');
+  postBg(tp, null); // output path unknown: nothing can be checked
+  assert.equal(stopOf(tp).json, null);
+}));
+
+test('hold-message stop: a background clear whose leads were all messaged does not block, and a session that did not run the clear is never blocked', () => withFx((fx) => {
+  const tp = join(fx.dir, 't.jsonl'); const out = join(fx.dir, 'bg.out');
+  writeFileSync(tp, ''); writeFileSync(out, '');
+  postBg(tp, out);
+  writeFileSync(out, clearOut(L_A, L_B));
+  appendFileSync(tp, sendUse('SendMessage', { to: L_A, message: 'hold cleared' }) + sendUse('SendMessage', { to: L_B, message: 'hold cleared' }));
+  assert.equal(stopOf(tp, { session_id: 'lead-other' }).json, null, 'another session did not run the clear');
+  assert.equal(stopOf(tp).json, null, 'acted on');
+}));
+
+test('hold-message stop: a missing or broken state file lets the stop through', () => withFx((fx) => {
+  const tp = join(fx.dir, 't.jsonl');
+  writeFileSync(tp, '');
+  assert.equal(stopOf(tp).json, null, 'no state file');
+  mkdirSync(join(process.env.AGENT_COMPANION_STATE_DIR, 'state'), { recursive: true });
+  for (const junk of ['{not json', '[]', '{"lead-self":{"ids":"x","background":true}}', '{"lead-self":{"ids":[],"background":true,"outputPath":{"a":1}}}']) {
+    writeFileSync(pendingFile(), junk);
+    assert.equal(stopOf(tp).json, null, junk);
+  }
+}));

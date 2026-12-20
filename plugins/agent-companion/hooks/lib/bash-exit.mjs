@@ -46,6 +46,9 @@ const asNum = (v) => (typeof v === 'number' && Number.isInteger(v) ? v : (typeof
 export function exitOf(p) {
   if (p?.tool_input?.run_in_background === true) return { exit: null, failed: false, interrupted: false, background: true };
   const ev = String(p?.hook_event_name ?? '');
+  // 0.36.22: a command Claude Code moves to the background on its own (time limit, or to deliver a message) has no run_in_background in its input; the
+  // result carries backgroundTaskId (a non-empty string) and no exit field. It is neither a success nor a failure: background, exit null.
+  if (typeof p?.tool_response?.backgroundTaskId === 'string' && p.tool_response.backgroundTaskId) return { exit: null, failed: false, interrupted: false, background: true };
   const err = typeof p?.error === 'string' ? p.error : (p?.error != null ? String(p.error?.message ?? '') : '');
   const r = p?.tool_response && typeof p.tool_response === 'object' ? p.tool_response : null;
   const interrupted = p?.is_interrupt === true || r?.interrupted === true;

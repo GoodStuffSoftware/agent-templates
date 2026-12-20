@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture } from './helpers.mjs';
-import { applyAccountPlan, applyPlan, windowFigures, storeProposal, supersededBy, acceptProposal, patchOf, MIN_LASTING_WINDOWS } from '../scripts/calibrate-weights.mjs';
+import { fit, fitAccounts, applyAccountPlan, applyPlan, windowFigures, storeProposal, supersededBy, acceptProposal, patchOf, MIN_LASTING_WINDOWS } from '../scripts/calibrate-weights.mjs';
 import { _resetPlanWeightsForTests } from '../hooks/lib/plan-allowance.mjs';
 
 const DAY = 86_400_000;
@@ -135,4 +135,35 @@ test('--accept says so when a typed weekly limit applies; no note without one', 
     if (saved === undefined) delete process.env.CLAUDE_PLUGIN_OPTION_WEEKLY_LIMIT_UNITS; else process.env.CLAUDE_PLUGIN_OPTION_WEEKLY_LIMIT_UNITS = saved;
     fx.cleanup(); _resetPlanWeightsForTests();
   }
+});
+
+// The fit's own cut at the last declared limit change: weeks before it are left out of the figure (not only of the count).
+test('fit and fitAccounts: the rate is fitted over the weeks since a declared change only', () => {
+  const HOUR = 3600e3;
+  const R0 = Date.parse('2026-09-04T16:00:00.000Z');
+  const rates = [13, 13, 28, 28, 28, 28, 28];
+  const reqs = [];
+  const readings = [];
+  rates.forEach((rate, k) => {
+    const start = R0 + k * WK;
+    const out = Math.round(((55 * rate) / 42) * 1e5);
+    for (let d = 0; d < 7; d++) for (let q = 0; q < 6; q++) reqs.push({ t: start + d * DAY + (q + 1) * 3 * HOUR, fam: 'sonnet', in: 0, out, cw5: 0, cw1: 0, cr: 0, acct: ACCT });
+    for (let d = 0; d < 7; d++) for (const h of [12, 20]) {
+      const t = start + d * DAY + h * HOUR;
+      const used = reqs.filter((x) => x.t >= start && x.t <= t).reduce((s, x) => s + x.out * 1e-5, 0);
+      readings.push({ t, weekly: Math.round(used / rate), fable: null, fiveHour: null, resetMs: start + WK, source: 'samples', acct: ACCT });
+    }
+  });
+  const history = [{ at: new Date(R0 - HOUR).toISOString(), acct: ACCT }];
+  const chg = R0 + 2 * WK + 3.5 * HOUR; // after the third week opened: that week is cut too
+  const cur = { unitsPerPercent: { value: 28.6 }, unitsPerPercentByAccount: {}, models: {} };
+  const one = (r) => ({ ...r, acct: null });
+  const cut = fit(readings.map(one), reqs.map(one), { boot: 50, changes: [chg], current: cur });
+  const all = fit(readings.map(one), reqs.map(one), { boot: 50, changes: [], current: cur });
+  assert.ok(all.upp.windows > cut.upp.windows, `all ${all.upp.windows} vs cut ${cut.upp.windows}`);
+  assert.equal(cut.upp.windows, 4, 'weeks 4 to 7 only');
+  assert.ok(Math.abs(cut.upp.value - 28) < 0.8, `fit figure ${cut.upp.value}`);
+  const acc = fitAccounts(readings, reqs, history, { boot: 50, changes: { [ACCT]: [chg] }, current: cur });
+  assert.equal(acc[ACCT].upp.windows, 4);
+  assert.ok(Math.abs(acc[ACCT].upp.value - 28) < 0.8, `account figure ${acc[ACCT].upp.value}`);
 });

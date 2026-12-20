@@ -188,17 +188,6 @@
     "timeout": 5
   },
   {
-    "id": "sessionstart.session-delta.snapshot",
-    "event": "SessionStart",
-    "args": [
-      "session-delta.mjs",
-      "--event",
-      "snapshot"
-    ],
-    "timeout": 5,
-    "group": "start"
-  },
-  {
     "id": "sessionstart.settings-journal",
     "event": "SessionStart",
     "args": [
@@ -334,16 +323,6 @@
       "standing-rules.mjs",
       "--event",
       "user-prompt"
-    ],
-    "timeout": 5
-  },
-  {
-    "id": "userpromptsubmit.session-delta.diff",
-    "event": "UserPromptSubmit",
-    "args": [
-      "session-delta.mjs",
-      "--event",
-      "diff"
     ],
     "timeout": 5
   },

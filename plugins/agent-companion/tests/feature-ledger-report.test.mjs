@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './helpers.mjs';
 import { buildLedger, TEXT_FEATURE, SUFFIX_MARKS, featureOfText, attribute, splitSuffix, LEDGER_VERSION, SCAN_VERSION } from '../scripts/lib/feature-ledger-lib.mjs';
-import { REGISTRY } from '../scripts/lib/feature-registry.mjs';
+import { REGISTRY, isRetiredFeature } from '../scripts/lib/feature-registry.mjs';
 import { renderHtml } from '../scripts/lib/feature-ledger-html.mjs';
 import { launchLedger, ledgerDue, candidateSignal } from '../scripts/lib/ledger-weekly.mjs';
 import { parseArgs } from '../scripts/feature-ledger.mjs';
@@ -131,7 +131,7 @@ test('cost markers: every inject feature without a hook of its own has a text ma
   const marked = new Set([...TEXT_FEATURE.map(([, f]) => f), ...SUFFIX_MARKS.map(([f]) => f)]);
   const inject = REGISTRY.filter((e) => /inject/.test(e.cost));
   for (const e of inject) if (!e.hooks.length) assert.ok(marked.has(e.id), `${e.id} injects text through another feature's hook and needs a marker`);
-  for (const [, f] of [...TEXT_FEATURE, ...SUFFIX_MARKS.map(([f, re]) => [re, f])]) assert.ok(REGISTRY.some((e) => e.id === f), `marker names a registry feature: ${f}`);
+  for (const [, f] of [...TEXT_FEATURE, ...SUFFIX_MARKS.map(([f, re]) => [re, f])]) assert.ok(REGISTRY.some((e) => e.id === f) || isRetiredFeature(f), `marker names a registry or retired feature: ${f}`);
   const sample = {
     subagent_handoff_limits: '[agent-companion] subagent context: ac-sonnet-high (a1) passed 110K tokens of context; it was told mid-run to hand off.',
     step_budget: '[agent-companion] 20 of 25 steps used: finish, write your detail file, report what is left.',

@@ -2658,6 +2658,20 @@ export const RETIRED_OPTIONS = Object.freeze([
   'code_graph_excludes',
   'code_graph_bin',
   'code_graph_nudge_cap',
+  'redo_alert',
+  'writer_split',
+  'writer_split_max_deliverables',
+  'writer_split_window_tokens',
+  'writer_split_max_share',
+  'writer_split_map_budget_tokens',
+  'memory_search',
+  'memory_brief',
+  'memory_brief_mode',
+  'memory_brief_max_hits',
+  'memory_brief_min_score',
+  'catchup_note',
+  'read_budget',
+  'read_budget_lines',
 ]);
 export function isRetiredOption(key) { return RETIRED_OPTIONS.includes(key); }
 
@@ -2791,7 +2805,7 @@ function holdoutOwner(key) {
 
 // This session's eligible features: Map(feature -> { arm: 'holdout'|'control', base, mode }), plus the consent set.
 // The holdout_features list used when the option is not set. It must equal the manifest default (.claude-plugin/plugin.json); tests/holdout.test.mjs holds the two together.
-export const HOLDOUT_FEATURES_FALLBACK = 'checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall,writer_split';
+export const HOLDOUT_FEATURES_FALLBACK = 'checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall';
 function holdoutAssignment(sid) {
   if (_holdoutAssign && _holdoutAssign.sid === sid) return _holdoutAssign;
   const features = new Map();
@@ -3745,7 +3759,7 @@ export const REVIEWER_SESSION_ENV = 'AC_REVIEWER_SESSION';
 export const isReviewerSession = (env = process.env) => String((env && env[REVIEWER_SESSION_ENV]) || '') === '1';
 export const REVIEWER_OFF_HOOKS = Object.freeze([
   // lead and orchestration behaviour
-  'delegation-guard', 'standing-rules', 'advisory-b', 'session-delta', 'struggle-detector', 'settings-journal',
+  'delegation-guard', 'standing-rules', 'advisory-b', 'struggle-detector', 'settings-journal',
   'self-update', 'scout-surface', 'ladder-check', 'git-brief', 'telemetry-send',
   // spawn, worker and routine hooks (their tools are not in a reviewer's toolset)
   'spawn-guard', 'spawn-log', 'resume-guard', 'coordinator-gate', 'subagent-brevity', 'review-verdict', 'runaway-check', 'runaway-notice',
