@@ -2,6 +2,23 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.24 — 2026-12-20
+
+**Changed: a stopped worker's handoff record lists the files it read and changed, a one-week trial measures whether that helps, and one function can be read on its own.**
+
+### Worker handoff
+
+- **Handoff record trial.** When a worker is stopped, its handoff record now lists the files it read and changed, with line ranges, including changes made by shell commands, so the next worker does not read them again from the top. It is a one-week trial behind `subagent_handoff_trial`, on by default.
+- **Trial figures.** A new command records the before figure at install, and the weekly run compares the next week against it. The verdict is kept in the plugin's state.
+
+### Code index
+
+- **One-function reads.** `outline <file> --symbol NAME` now prints the symbol's source, and worker briefs name it.
+
+### Fixed
+
+- **PowerShell commands with curly quotes past the limit.** A stopped worker's PowerShell command that contains a curly quote is now refused, because PowerShell treats curly quotes as quotes and a second command could run.
+
 ## 0.36.23 — 2026-12-20
 
 **Changed: a worker stopped at its context limit finishes its handoff and the one file its task names, at the first try.**
