@@ -454,7 +454,7 @@ test('0.36.24 past the hard limit: a PowerShell command with curly quotes is den
     const curly = `git commit -m 'a${String.fromCharCode(0x2019)}; Set-Content x y; ${String.fromCharCode(0x2018)}b'`;
     const ps = w.call('PowerShell', { command: curly });
     assert.equal(denied(ps), true);
-    assert.match(reason(ps), /curly quotes/);
+    assert.match(reason(ps), /non-ASCII characters as quotes or spaces/);
     assert.equal(denied(w.call('Bash', { command: curly })), false);
     assert.equal(denied(w.call('PowerShell', { command: "git commit -m 'wip'" })), false);
   } finally { fx.cleanup(); }

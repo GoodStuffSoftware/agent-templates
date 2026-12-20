@@ -346,13 +346,14 @@ function checkSegment(words) {
 // null when the whole command is plain git add, commit, push, status, diff or log (a leading `cd <path>` is a no-op and passes), joined by &&, ||, ; or
 // newlines, with only the options allowed per verb (FLAGS above); otherwise the reason it was refused. Any pipe, redirect, background &, command
 // substitution or backtick is refused; a commit message is one quoted literal, a quoted-delimiter heredoc in the one anchored shape, or -F <handoff .md>.
-// 0.36.24: `shell` is 'powershell' for the PowerShell tool. Windows PowerShell 5.1 ends a '...' string at U+2018 to U+201B and a "..." string at U+201C to U+201E,
-// which scan() (ASCII quotes only) cannot see, so any of them in a PowerShell command is refused. Bash is unchanged.
-export const PS_CURLY_QUOTE = /[\u2018-\u201E]/;
+// 0.36.24: `shell` is 'powershell' for the PowerShell tool. Windows PowerShell 5.1 ends a string at the curly quotes U+2018 to U+201E and splits
+// an argument at U+00A0, U+0085, U+1680, U+2000-200A, U+2028, U+2029, U+202F, U+205F and U+3000, which scan() (ASCII only) cannot see, so a PowerShell
+// command with any character outside printable ASCII, tab, CR and LF is refused. Bash is unchanged.
+export const PS_NON_ASCII = /[^\x20-\x7E\t\r\n]/;
 export function gitCheck(command, shell = 'bash') {
   if (typeof command !== 'string' || !command.trim()) return 'empty command';
   if (command.length > 20000) return 'the command is too long';
-  if (shell === 'powershell' && PS_CURLY_QUOTE.test(command)) return 'PowerShell treats curly quotes as quotes; use straight quotes';
+  if (shell === 'powershell' && PS_NON_ASCII.test(command)) return 'PowerShell reads some non-ASCII characters as quotes or spaces. Use plain ASCII, run it in Bash, or write the text into your record or deliverable with Write or Edit.';
   let s = command;
   const h = HEREDOC.exec(command);
   if (h) {

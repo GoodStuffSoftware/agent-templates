@@ -17,7 +17,7 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 
 ### Fixed
 
-- **PowerShell commands with curly quotes past the limit.** A stopped worker's PowerShell command that contains a curly quote is now refused, because PowerShell treats curly quotes as quotes and a second command could run.
+- **PowerShell commands with non-ASCII text past the limit.** A stopped worker's PowerShell command that contains any character outside plain ASCII is now refused, because PowerShell reads some of them (curly quotes, Unicode spaces) as quotes or argument breaks and a second command could run. The refusal says to use plain ASCII, run it in Bash, or write the text with Write or Edit. Bash is unchanged.
 
 ## 0.36.23 — 2026-12-20
 

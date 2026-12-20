@@ -769,14 +769,13 @@ const PS_EXPLOITS = {
   c22: `git diff ${L1}--no-index${R1} ${L1}C:/a${R1} ${L1}C:/b${R1}`,
 };
 
-test('gitCheck(command, powershell): any curly quote U+2018..U+201E is refused with a short reason', () => {
+test('gitCheck(command, powershell): any curly quote U+2018..U+201E is refused with the non-ASCII reason', () => {
   for (const [id, c] of Object.entries(PS_EXPLOITS)) {
     const why = gitCheck(c, 'powershell');
-    assert.match(String(why), /curly quotes.*straight quotes/, id);
+    assert.match(String(why), /non-ASCII characters as quotes or spaces.*plain ASCII/, id);
   }
   for (const n of [0x2018, 0x2019, 0x201A, 0x201B, 0x201C, 0x201D, 0x201E]) assert.notEqual(gitCheck(`git status ${Q(n)}`, 'powershell'), null, n.toString(16));
-  for (const n of [0x2017, 0x201F, 0x00A0, 0x2028]) assert.equal(gitCheck(`git status ${Q(n)}`, 'powershell'), gitCheck(`git status ${Q(n)}`), n.toString(16));
-  assert.equal(refusal({ tool_name: 'PowerShell', tool_input: { command: PS_EXPLOITS.c03 } })?.includes('curly'), true);
+  assert.equal(refusal({ tool_name: 'PowerShell', tool_input: { command: PS_EXPLOITS.c03 } })?.includes('non-ASCII'), true);
 });
 
 test('gitCheck(command, powershell): ASCII-only commands that pass today still pass', () => {
@@ -796,4 +795,23 @@ test('gitCheck(command) in Bash is unchanged by 0.36.24: the same curly strings 
   }
   assert.notEqual(gitCheck(`git commit -m ${L1}hello${R1}`), null, 'a curly -m is not a quoted literal: refused as before');
   assert.notEqual(gitCheck(`git status | cat`), null);
+});
+
+test('gitCheck(command, powershell): the Unicode spaces PowerShell splits arguments at, and any other non-ASCII character, are refused', () => {
+  const spaces = [0x00A0, 0x0085, 0x1680, ...Array.from({ length: 11 }, (_, i) => 0x2000 + i), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000];
+  for (const n of [...spaces, 0x2017, 0x201F, 0x00E9, 0x4E2D]) {
+    const why = gitCheck(`git log x${Q(n)}--output=C:/some/file`, 'powershell');
+    assert.match(String(why), /non-ASCII characters as quotes or spaces/, n.toString(16));
+    assert.doesNotMatch(String(gitCheck(`git log x${Q(n)}--output=C:/some/file`)), /non-ASCII/, 'Bash does not use the new rule: ' + n.toString(16));
+  }
+  assert.match(String(gitCheck(`git commit -m 'wip${Q(0x00A0)}done${Q(0x2003)}'`, 'powershell')), /non-ASCII/);
+});
+
+test('gitCheck(command, powershell): tab, CR and LF still pass; the record and deliverable tools are untouched by the rule, non-ASCII content included', () => {
+  assert.equal(gitCheck('git add -A\r\n\tgit status', 'powershell'), null);
+  const rec = 'C:/work/out/job-handoff.md';
+  for (const name of ['Write', 'Edit', 'MultiEdit', 'Read']) {
+    const input = { file_path: rec, content: `caf${Q(0x00E9)} ${Q(0x2018)}x${Q(0x2019)}${Q(0x00A0)}`, new_string: `${Q(0x3000)}`, old_string: 'a' };
+    assert.equal(refusal({ tool_name: name, tool_input: input }), null, name);
+  }
 });
