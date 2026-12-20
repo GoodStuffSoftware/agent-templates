@@ -42,11 +42,13 @@ const shipped = () => loadRules({ AC_RESOURCE_RULES: join(tmpdir(), 'rq-no-such-
 test('the shipped rules name every measured class with a box size, RAM and a hold limit', () => {
   const r = shipped();
   const ids = r.classes.map((c) => c.id).sort();
-  assert.deepEqual(ids, ['build', 'e2e', 'e2e-spec', 'emulator', 'fs-emulator', 'gradle', 'install', 'lint', 'node-test-full', 'push-gate', 'push-light', 'test-suite', 'vitest-dir', 'vitest-full']);
+  assert.deepEqual(ids, ['build', 'e2e', 'e2e-spec', 'emulator', 'fs-emulator', 'gpu', 'gradle', 'install', 'lint', 'node-test-full', 'push-gate', 'push-light', 'test-suite', 'vitest-dir', 'vitest-full']);
   for (const c of r.classes) {
     assert.ok(c.box >= 1, `${c.id} box`);
     assert.ok(c.ramMb > 0, `${c.id} ramMb`);
-    assert.ok(c.maxHoldMs > 0, `${c.id} maxHoldMs`);
+    // the gpu class has no hold limit on purpose: a GPU run can take hours
+    if (c.id === 'gpu') assert.equal(c.maxHoldMs, undefined, 'gpu has no maxHoldMs');
+    else assert.ok(c.maxHoldMs > 0, `${c.id} maxHoldMs`);
   }
   assert.deepEqual(r.classes.find((c) => c.id === 'e2e').resources, { 'app-e2e': 1 });
   assert.equal(r.resources['app-e2e'].capacity, 1);
