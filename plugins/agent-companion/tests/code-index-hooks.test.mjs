@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 import { openCodeDb, internName, closeDb, setMeta, recordRetokFailure, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
 import { normPath, hashId } from '../scripts/lib/code-index/repos.mjs';
+import { codeIndexSpawnLine } from '../hooks/lib/sg-brief.mjs';
 import { onSessionStart, onPostEdit, onSessionEnd, sessionLine, listedRepoBelow } from '../hooks/code-store.mjs';
 import { recallFor, formatRecall, editRanges, RECALL_MAX_CHARS } from '../hooks/lesson-recall.mjs';
 import { debounce, noteNamedSymbol, namedSymbols, indexDir, findRoot, projectListed, fillUnfinished, isThrowawayCopy } from '../hooks/lib/code-index-hook.mjs';
@@ -301,14 +302,29 @@ test('the session-start line begins with the marker the feature ledger attribute
   assert.ok(sessionLine().startsWith('[code-index] '));
 });
 
-test('the session-start line asks for one name, a sentence only as fallback, and is no longer than before', () => {
+test('the session-start line asks for one name, a sentence only as fallback, and is grew by at most 30 characters since 0.36.23', () => {
   const l = sessionLine({ transcripts: false });
   assert.match(l, /search <one name>/);
   assert.match(l, /sentence only as fallback/);
   assert.doesNotMatch(l, /name or words/);
   const old = '[code-index] Search code with `node "' + '' + '" search <name or words>` first (definitions, text, memory lessons). Fall back to grep after an empty or ambiguous answer, and for logs, config and files created this session.';
   const script = /node "([^"]+)"/.exec(l)[1];
-  assert.ok(l.length <= old.length + script.length, `${l.length} > ${old.length + script.length}`);
+  assert.ok(l.length <= old.length + script.length + 30, `${l.length} > ${old.length + script.length + 30}`);
+});
+
+test('the injected lines name outline --symbol and grew by about 30 characters at most', () => {
+  const l = sessionLine({ transcripts: false });
+  assert.match(l, /one function: outline <file> --symbol NAME/);
+  const before = '[code-index] Search code with `node "" search <one name>` first (function, class, file or exact string; sentence only as fallback). Grep after an empty or ambiguous answer, and for logs, config, new files.';
+  const script = /node "([^"]+)"/.exec(l)[1];
+  assert.ok(l.length - script.length - before.length <= 30, String(l.length - script.length - before.length));
+  assert.ok(l.length - script.length - before.length >= 20);
+  const b = codeIndexSpawnLine();
+  assert.match(b, /^\n\n\[code-index\] Search first: node "[^"]+" search "<one name>"; sentence only as fallback\. Grep if empty/);
+  assert.match(b, /outline <file> --symbol NAME$/);
+  const bscript = /node "([^"]+)"/.exec(b)[1];
+  const bbefore = '\n\n[code-index] Search first: node "" search "<one name>"; sentence only as fallback. Grep if empty or for logs.';
+  assert.ok(b.length - bscript.length - bbefore.length <= 30, String(b.length - bscript.length - bbefore.length));
 });
 
 test('the session-start line names --kind transcript only while the transcript store is on', () => {

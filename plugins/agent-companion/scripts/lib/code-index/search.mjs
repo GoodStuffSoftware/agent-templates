@@ -1113,7 +1113,7 @@ export function outline(db, file, opts = {}) {
   // A borrowed answer is looked up by the path inside the folder's own checkout (the main copy holds the same relative paths).
   const root = slash((borrowed && checkoutRootOf(opts.cwd)) || view.path).replace(/\/+$/, '');
   if (rel.toLowerCase().startsWith(root.toLowerCase() + '/')) rel = rel.slice(root.length + 1);
-  const vf = db.prepare('SELECT content_id FROM view_file WHERE view_id = ? AND path = ?').get(view.view_id, rel);
+  const vf = db.prepare('SELECT content_id, size, mtime_ms FROM view_file WHERE view_id = ? AND path = ?').get(view.view_id, rel);
   if (!vf) return { ok: false, error: `${rel} is not indexed in ${view.repo_key}@${view.branch || 'detached'}` };
   const rows = db.prepare(
     `SELECT s.ord, s.parent_ord, s.qual, s.kind, s.sig, s.start_line, s.end_line, n.name
@@ -1129,6 +1129,7 @@ export function outline(db, file, opts = {}) {
     ? symbols.filter((s) => s.name === want || s.qual === want || s.qual.endsWith('.' + want))
     : symbols;
   const out = { ok: true, repo: view.repo_key, branch: view.branch || null, view: view.path, path: rel, symbols: picked, header: `index: ${view.repo_key}@${view.branch || 'detached'} ${borrowed ? MAIN_COPY_NOTE : freshness(view, opts)}`, ...(borrowed ? { fromMainCopy: true, mainCopyOf: view.path } : {}) };
+  if (want) attachSource(out, symbols, want, join(view.path, rel), vf);
   // No symbols for a file the parser should cover: say whether symbols are off or still filling, so an empty outline is not read as "nothing in it".
   if (!rows.length) {
     try {
@@ -1139,11 +1140,73 @@ export function outline(db, file, opts = {}) {
   return out;
 }
 
+export const SOURCE_MAX_LINES = 200;
+export const SOURCE_MAX_BYTES = 16 * 1024;
+const NEAREST_MAX = 8;
+
+/**
+ * --symbol: add each match's source lines (start..end) from the working file, at most SOURCE_MAX_LINES lines and
+ * SOURCE_MAX_BYTES bytes for the whole call. A file that changed since it was indexed (size or mtime) gets no source.
+ */
+function attachSource(out, all, want, file, vf) {
+  if (!out.symbols.length) {
+    const w = want.toLowerCase();
+    const names = [...new Set(all.map((s) => s.name))];
+    const near = names.filter((n) => n.toLowerCase().includes(w) || w.includes(n.toLowerCase()));
+    out.nearest = (near.length ? near : names).slice(0, NEAREST_MAX);
+    out.nearestIsMatch = near.length > 0;
+    return;
+  }
+  let lines = null;
+  try {
+    const st = statSync(file);
+    const same = (vf.size == null || st.size === vf.size) && (vf.mtime_ms == null || Math.floor(st.mtimeMs) === Number(vf.mtime_ms));
+    if (same) lines = readFileSync(file, 'utf8').split(/\r?\n/);
+  } catch { /* unreadable counts as changed */ }
+  if (!lines) {
+    out.stale = true;
+    for (const m of out.symbols) { m.source = null; m.clipped = false; }
+    return;
+  }
+  let linesLeft = SOURCE_MAX_LINES;
+  let bytesLeft = SOURCE_MAX_BYTES;
+  for (const m of out.symbols) {
+    const take = [];
+    const last = Math.min(m.end, lines.length);
+    for (let n = m.start; n <= last && take.length < linesLeft; n++) {
+      const b = Buffer.byteLength(lines[n - 1], 'utf8') + 1;
+      if (b > bytesLeft) break;
+      take.push(lines[n - 1]);
+      bytesLeft -= b;
+    }
+    linesLeft -= take.length;
+    m.source = take.length ? take.join('\n') : null;
+    m.shownTo = take.length ? m.start + take.length - 1 : null;
+    m.clipped = m.start + take.length - 1 < last || (!take.length && last >= m.start);
+  }
+}
+
 export function formatOutline(o) {
   if (!o.ok) return `error: ${o.error}`;
   const lines = [o.header, `${o.path}`];
-  for (const s of o.symbols) lines.push(`${'  '.repeat(s.depth)}${s.kind} ${s.name} ${s.start}-${s.end}${s.sig ? ' sig: ' + s.sig : ''}`);
-  if (!o.symbols.length) lines.push('no symbols');
+  for (const s of o.symbols) {
+    lines.push(`${'  '.repeat(s.depth)}${s.kind} ${s.name} ${s.start}-${s.end}${s.sig ? ' sig: ' + s.sig : ''}`);
+    if (o.stale || !('source' in s)) continue;
+    if (s.source != null) lines.push(s.source);
+    if (s.clipped) {
+      const from = s.shownTo == null ? s.start : s.shownTo + 1;
+      const rest = Math.min(s.end - from + 1, SOURCE_MAX_LINES);
+      lines.push(`[cut: ${s.shownTo == null ? 'no lines' : 'lines ' + s.start + '-' + s.shownTo} of ${s.start}-${s.end} shown (limit ${SOURCE_MAX_LINES} lines, ${SOURCE_MAX_BYTES / 1024} KB per call); rest: Read ${o.path} offset=${from} limit=${rest}]`);
+    }
+  }
+  if (o.stale) {
+    const a = o.symbols[0];
+    lines.push(`source not shown: ${o.path} changed since it was indexed, so the index is stale for this file. Run the command again in a moment (the index refreshes in the background), or Read ${o.path} offset=${a.start} limit=${Math.min(a.end - a.start + 1, SOURCE_MAX_LINES)}`);
+  }
+  if (!o.symbols.length && o.nearest?.length) {
+    lines.push(`no symbol matches that name in ${o.path}`);
+    lines.push(`${o.nearestIsMatch ? 'nearest' : 'symbols here'}: ${o.nearest.join(', ')}`);
+  } else if (!o.symbols.length) lines.push('no symbols');
   if (o.symbolsNote) lines.push(o.symbolsNote);
   return lines.join('\n');
 }
