@@ -386,7 +386,7 @@ export function createActions({ dir, readStatus, now = Date.now, log = null, ops
     const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
     if (b.action === 'end') return doEnd(b);
     if (Object.hasOwn(RUN_ACTIONS, b.action)) return doRunning(b);
-    const action = ACTIONS[b.action] ? b.action : null;
+    const action = Object.hasOwn(ACTIONS, b.action) ? b.action : null;
     if (!action) return { ok: false, code: 'bad-request', message: 'That action is not known.' };
     if (ACTIONS[action].global) return doGlobal(action, b);
     if (typeof b.id !== 'string' || !ID_RE.test(b.id)) return { ok: false, code: 'bad-request', message: 'That job number is not valid.' };
