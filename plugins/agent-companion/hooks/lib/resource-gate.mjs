@@ -384,7 +384,7 @@ const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!']);
 
 /** Strip what can sit before the real command. Returns { words, optOut }. */
-function stripPrefix(words) {
+export function stripPrefix(words) {
   let w = words.slice();
   let optOut = false;
   for (let guard = 0; guard < 20 && w.length; guard += 1) {
