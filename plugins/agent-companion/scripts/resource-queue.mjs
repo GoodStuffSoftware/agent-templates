@@ -78,7 +78,7 @@ const USAGE = [
   '       resource-queue.mjs sweep',
   '       resource-queue.mjs reap --dry-run [--json]    show which leftover processes of finished leases would be stopped (stops nothing, writes nothing)',
   '       resource-queue.mjs push-light <repo folder> <file> [<file>...] | --list | --remove <repo folder>    approve a repository\'s pre-push hook as light (no end-to-end slot) while those files stay as read',
-  '       resource-queue.mjs app [--no-open]    open the live queue page in its own window (read only; it closes itself after the window does; --no-open prints the address instead)',
+  '       resource-queue.mjs app [--no-open] [--open]    open the live queue page in its own window (read only; it closes itself after the window does; --no-open prints the address instead, which is also the default when an agent session started it; --open forces the window)',
   '       resource-queue.mjs install-launcher',
 ].join('\n');
 

@@ -1041,7 +1041,7 @@ if (typeof document !== 'undefined') (() => {
     const records = Array.isArray(view.cancels) ? view.cancels : [];
     for (const [id, e] of Array.from(app.cancelling)) {
       if (!own && view.at !== e.lastAt) { e.reads += 1; e.lastAt = view.at; }
-      const r = running.find((j) => j.id === id);
+      const r = running.find((j) => j.id === id || (e.kind === 'waiting' && j.tid === id)); // a waiting job's id is its ticket; its lease carries it as tid
       const w = waiting.find((j) => j.id === id);
       const say = (text) => app.msgs.set(id, { ok: false, text, at: Date.now(), act: 'cancel' });
       const here = r || w;

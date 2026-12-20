@@ -3381,7 +3381,7 @@ function rateActionText(ctx, m) {
 function holderOut(ctx, l, units, stale, now) {
   const hb = Math.max(num(l.heartbeatAt), num(l.hbSide), num(l.startedAt));
   return {
-    id: l.id, kind: l.kind, pid: l.pid, alive: ctx.isAlive(l.pid), label: l.label || '',
+    id: l.id, tid: l.tid || '', kind: l.kind, pid: l.pid, alive: ctx.isAlive(l.pid), label: l.label || '',
     project: l.project || l.repo || '', repo: l.repo || '', worktree: l.worktree || '', session: l.session || '',
     units, ramMb: l.ramMb || 0, startedAt: num(l.startedAt) || null, heartbeatAt: hb || null,
     // Live capacity: declared size, what it is charged now, and what its tree measured (null: not tracked or no sample yet).
