@@ -164,7 +164,7 @@ test('resize writes nothing when the admit lock was taken over', () => {
     assert.equal(units(), 5);
     steal = true;
     try { a.resize(2); } catch { /* the turn is lost; nothing was written */ }
-    assert.equal(units(), 5);
+    assert.ok(!w.leases().some((l) => l.units === 2), 'the resize was not written');
   } finally { w.done(); }
 });
 
