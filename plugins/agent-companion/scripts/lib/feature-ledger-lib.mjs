@@ -177,9 +177,10 @@ export function attributeLines(script, text, chars = String(text).length) {
   const s = String(text); const lines = s.split('\n');
   if (lines.length < 2 || !s.length) return [[attribute(script, s), chars]];
   const scale = chars / s.length; const by = new Map();
-  // No owning script and no marker on this line (a continuation of a multi-line block): it belongs to the line before it.
+  // A marker-less line continues the block before it: with no owning script always; with one, only the handed-over held notices (notice_hold),
+  // whose first line alone carries the marker and whose body is the held text. A line with a marker of its own ends the block.
   let prev = null;
-  lines.forEach((ln, i) => { let f = attribute(script, ln); if (f == null && !script) f = prev; prev = f; by.set(f, (by.get(f) || 0) + (ln.length + (i < lines.length - 1 ? 1 : 0)) * scale); });
+  lines.forEach((ln, i) => { let f = attribute(script, ln); if (featureOfText(ln) == null && (!script ? f == null : prev === 'notice_hold')) f = prev; prev = f; by.set(f, (by.get(f) || 0) + (ln.length + (i < lines.length - 1 ? 1 : 0)) * scale); });
   return [...by];
 }
 const scriptOf = (cmd) => (String(cmd || '').match(/([\w.-]+\.mjs)/) || [])[1] || null;
@@ -202,7 +203,7 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 8; // 8: the record carries the compaction times (compacts), for the moment a trial starts counting a session. 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
+export const SCAN_VERSION = 9; // 9: the lines after a held-notices header that carry no marker of their own belong to notice_hold (they were charged to the hook that delivers them). 8: the record carries the compaction times (compacts), for the moment a trial starts counting a session. 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
