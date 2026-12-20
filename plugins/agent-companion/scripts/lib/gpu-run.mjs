@@ -170,7 +170,7 @@ export function createGpuRun(opts = {}) {
     let sum = 0;
     for (const p of sample.cur.procs) {
       if (p.memB === null || p.memB === undefined) continue;
-      if (entries.some((e) => e.pid === p.pid && startsAlike(e.start, p.start))) sum += p.memB / 1048576;
+      if (entries.some((e) => e.pid === p.pid && startsAlike(e.start, p.start))) sum += p.memB / (1024 * 1024);
     }
     return sum;
   }
