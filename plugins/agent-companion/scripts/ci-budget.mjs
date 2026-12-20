@@ -136,8 +136,10 @@ const DEBRIS_MAX_AGE_MS = 600_000; // *.tmp-* / *.stale-* left by a crash betwee
 // Transient on Windows: an antivirus scanner, the search indexer or a reader without share-delete holds the file or folder
 // for a moment, and open, rename and unlink fail with one of these (graceful-fs retries rename for the same three).
 // Anything else (ENOSPC, EROFS, ENOENT of the ledger root, a bug) will not clear by waiting.
-const ADMIT_RETRY_CODES = ['EPERM', 'EBUSY', 'EACCES'];
-const isTransientFsError = (err) => ADMIT_RETRY_CODES.includes(err?.code);
+// EACCES is transient on Windows only: on Linux and macOS it is a permission setting that waiting will not change.
+// An error from one ledger entry that is still inside its 10 s window (`ledgerEntry`, see readEntry) is retried the same way.
+export const isTransientFsError = (err, platform = process.platform) => err?.ledgerEntry === true
+  || ['EPERM', 'EBUSY', ...(platform === 'win32' ? ['EACCES'] : [])].includes(err?.code);
 
 // Run a sync ledger step; on a transient error retry with backoff (50 ms doubling to 2 s) until `ctx.ledgerRetryMs` has
 // passed, then rethrow with `retriedMs` set. A non-transient error is rethrown at once (retriedMs 0).
@@ -284,14 +286,20 @@ export function isPidAlive(pid) {
 // waiter that polls every 1.5 s never spawns it twice a minute. Only the stale-heartbeat path asks.
 const PROC_START_TTL_MS = 60_000;
 const procStartCache = new Map();
-function defaultProcStart(pid) {
+// `sweep` ({rows, read}) is shared by one readState: the table is read at most once there, however many leases ask.
+// A table that could not be read is "unknown": not cached, so the next sweep asks again.
+function defaultProcStart(pid, sweep) {
   const hit = procStartCache.get(pid);
   if (hit && Date.now() - hit.at < PROC_START_TTL_MS) return hit.startedAt;
-  let startedAt = null;
-  try {
-    const p = (processTable() ?? []).find((x) => x.pid === pid);
-    startedAt = p && Number.isFinite(Number(p.startedAt)) ? Number(p.startedAt) : null;
-  } catch { /* unknown */ }
+  let rows = sweep?.rows;
+  if (rows === undefined) {
+    try { rows = (sweep?.read ?? processTable)(); } catch { rows = null; }
+    if (!Array.isArray(rows)) rows = null;
+    if (sweep) sweep.rows = rows;
+  }
+  if (!rows) return null;
+  const p = rows.find((x) => x.pid === pid);
+  const startedAt = p && Number.isFinite(Number(p.startedAt)) ? Number(p.startedAt) : null;
   if (procStartCache.size > 64) procStartCache.clear();
   procStartCache.set(pid, { at: Date.now(), startedAt });
   return startedAt;
@@ -342,7 +350,7 @@ const CTX_KEYS = [
   'dir', 'budget', 'heavyCost', 'heavyMax', 'express', 'maxFull', 'pollMs', 'staleMs',
   'heartbeatMs', 'announceMs', 'sampleMs', 'off', 'legacyDir', 'foreignDirs', 'legacyUnits', 'heavyMaxWaitMs',
   'queueMaxWaitMs', 'ledgerRetryMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
-  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir', 'jobCpu', 'sampleNote', 'jobReap', 'helperPid', 'snapCostMs', 'jobRate', 'rateControl',
+  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'procTable', 'readdir', 'readFile', 'writeFile', 'jobCpu', 'sampleNote', 'jobReap', 'helperPid', 'snapCostMs', 'jobRate', 'rateControl',
   'busyHalfLifeS', 'busyStaleS', 'rawSample',
 ];
 
@@ -515,9 +523,6 @@ export function makeCtx(o = {}) {
   // self-contained ledger (tests, other tools) and never reads the machine's real folders.
   const eenv = o.env ?? process.env;
   ctx.foreignDirs ??= (o.dir || eenv.CI_BUDGET_DIR) ? [] : legacyLedgerDirs(eenv);
-  // Rollout: copies still on the old Windows path write only the real %LOCALAPPDATA%\ci-budget, so each lease is mirrored
-  // there (a stub with its units, kept alive by the heartbeat) until every session and vendored copy has restarted.
-  ctx.mirrorDir ??= (process.platform === 'win32' && !o.dir && !eenv.CI_BUDGET_DIR && eenv.LOCALAPPDATA) ? join(eenv.LOCALAPPDATA, 'ci-budget') : null;
   ctx.legacyUnits = Math.min(ctx.legacyUnits ?? legacyRunUnits(ctx.cores), ctx.budget);
   ctx.now = o.now ?? Date.now;
   ctx.sleep = o.sleep ?? sleepMs;
@@ -647,19 +652,6 @@ function tryUnlink(file) {
   try { unlinkSync(file); } catch { /* already gone */ }
 }
 
-// Old-path mirror (Windows rollout, see ctx.mirrorDir): `rec` writes or refreshes the lease stub and its heartbeat file in
-// the old ledger; null removes both. Best effort, and never when the mirror folder is the ledger itself.
-function mirrorLease(ctx, id, rec) {
-  if (!ctx.mirrorDir || resolve(ctx.mirrorDir) === resolve(ctx.dir)) return;
-  const f = join(ctx.mirrorDir, `lease-${id}.json`); const hb = join(ctx.mirrorDir, `lease-${id}.hb`);
-  try {
-    if (!rec) { tryUnlink(f); tryUnlink(hb); return; }
-    mkdirSync(ctx.mirrorDir, { recursive: true });
-    writeFileSync(f, JSON.stringify({ ...rec, heartbeatAt: ctx.now() }));
-    writeFileSync(hb, String(ctx.now()));
-  } catch { /* best effort */ }
-}
-
 function writeAtomic(ctx, file, obj) {
   const tmp = `${file}.tmp-${newId()}`;
   writeFileSync(tmp, JSON.stringify(obj));
@@ -685,24 +677,75 @@ function dropFile(file, ...extra) {
   return won;
 }
 
-function readJson(file) {
+// A sync ledger read that survives a moment of antivirus or indexer interference: a transient error is tried again
+// a few times (10, 20 ms), then thrown. Short on purpose; a persistent failure goes the way other ledger errors go.
+function ledgerRead(ctx, fn) {
+  for (let attempt = 0; ; attempt += 1) {
+    try { return fn(); } catch (err) {
+      if (attempt >= 2 || !isTransientFsError(err)) throw err;
+      ctx.sleep(10 * (attempt + 1));
+    }
+  }
+}
+
+// With `ctx`, a file that exists but cannot be read throws (a missing one is null), so the ledger never looks smaller than it
+// is. `noDrop`: never remove debris (reads of folders this process does not own).
+function readJson(file, { ctx = null, noDrop = false } = {}) {
   let raw;
-  try { raw = readFileSync(file, 'utf8'); } catch { return null; }
+  try { raw = ctx ? ledgerRead(ctx, () => (ctx.readFile ?? readFileSync)(file, 'utf8')) : readFileSync(file, 'utf8'); } catch (err) {
+    if (ctx && err?.code !== 'ENOENT') throw err;
+    return null;
+  }
   try {
     const d = JSON.parse(raw);
     return d && typeof d === 'object' ? d : null;
   } catch {
     // A partial write or crash debris. Debris older than 30 s is removed.
-    try { if (Date.now() - statSync(file).mtimeMs > 30_000) dropFile(file); } catch { /* gone */ }
+    if (!noDrop) { try { if (Date.now() - statSync(file).mtimeMs > 30_000) dropFile(file); } catch { /* gone */ } }
     return null;
   }
 }
 
-function readHb(file) {
+// One ledger entry that stays unreadable must not stop the whole queue. Per process (per ctx): the last good content of each
+// entry file, and when its reading first failed. A failing entry is read from that memory; with none, the read throws (the
+// caller's turn is tried again) for ENTRY_FAIL_MS, then readEntry returns UNREADABLE and the caller decides.
+const ENTRY_FAIL_MS = 10_000;
+const UNREADABLE = Symbol('unreadable');
+const entryMemos = new WeakMap();
+function entryMemoOf(ctx, listed) {
+  let m = entryMemos.get(ctx);
+  if (!m) { m = { good: new Map(), failAt: new Map() }; entryMemos.set(ctx, m); }
+  const gone = new Set(listed);
+  for (const map of [m.good, m.failAt]) for (const k of [...map.keys()]) if (!gone.has(k)) map.delete(k);
+  return m;
+}
+function readEntry(ctx, memo, dir, name) {
   try {
-    const n = Number(readFileSync(file, 'utf8'));
-    return Number.isFinite(n) ? n : 0;
-  } catch { return 0; }
+    const d = readJson(join(dir, name), { ctx });
+    memo.failAt.delete(name);
+    if (d) memo.good.set(name, d); else memo.good.delete(name);
+    return d;
+  } catch (err) {
+    const good = memo.good.get(name);
+    if (good) return good;
+    const at = memo.failAt.get(name) ?? ctx.now();
+    memo.failAt.set(name, at);
+    if (ctx.now() - at < ENTRY_FAIL_MS) { err.ledgerEntry = true; throw err; }
+    return UNREADABLE;
+  }
+}
+
+// The heartbeat time: 0 for a file that is missing; for one that is empty, not a number or unreadable, its modification time
+// (a writer caught half way through must not make a live lease look stale); null only when that cannot be read either.
+function readHb(file) {
+  let raw;
+  try { raw = readFileSync(file, 'utf8').trim(); } catch (err) { if (err?.code === 'ENOENT') return 0; return mtimeOf(file); }
+  const n = Number(raw);
+  return raw !== '' && Number.isFinite(n) ? n : mtimeOf(file);
+}
+// The file's modification time (what a cut-off or unreadable heartbeat file still says), null when that cannot be read either.
+function mtimeOf(file) {
+  try { const t = statSync(file).mtimeMs; return Number.isFinite(t) ? t : null; } catch { return null; }
 }
 
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -712,6 +755,7 @@ function staleReason(ctx, e) {
   // bound pid: its wrapper has gone, so there is no heartbeat to expire.
   if (e.boundPid > 0) return ctx.isAlive(e.boundPid) ? null : 'process is gone';
   if (!ctx.isAlive(e.pid)) return 'process is gone';
+  if (e.hbSide === null) return null; // heartbeat file unreadable or empty: unknown, not stale
   const hb = Math.max(num(e.heartbeatAt), num(e.hbSide), num(e.startedAt), num(e.createdAt));
   if (ctx.now() - hb > ctx.staleMs) return 'heartbeat is stale';
   return null;
@@ -725,7 +769,7 @@ function staleReason(ctx, e) {
 // call ctx.procStart (one process-table call). Returns { pid, startedAt } or null (unverified: the
 // stale rule releases it as before).
 const LIVE_SLACK_MS = 5000;
-function verifiedLive(ctx, e, ask, cacheFile) {
+function verifiedLive(ctx, e, ask, cacheFile, sweep) {
   const file = cacheFile ?? join(ctx.dir, `lease-${e.id}.live`);
   const grant = num(e.startedAt) || num(e.createdAt);
   const fits = (s) => Number.isFinite(s) && s > 0 && grant > 0 && s <= grant + LIVE_SLACK_MS;
@@ -734,7 +778,7 @@ function verifiedLive(ctx, e, ask, cacheFile) {
   if (!ask) return null;
   let s = null;
   touchAdmit(ctx); // the call may take 20 s: keep a lock held around it from looking stale
-  try { s = ctx.procStart(e.pid); } catch { /* unknown */ }
+  try { s = ctx.procStart(e.pid, sweep); } catch { /* unknown */ }
   touchAdmit(ctx);
   s = s === null || s === undefined ? NaN : Number(s);
   if (!fits(s)) return null;
@@ -1206,12 +1250,12 @@ function restoreCtl(ctx, id, cache) {
 // The pid must be the very process that queued the ticket (its start is no later than the ticket, as for a lease), not only a
 // number another program has taken over since: such a ticket is swept at once. The start is cached in ticket-<id>.live; only a
 // sweep (ask) calls the process table.
-function ctlHolds(ctx, e, ask) {
+function ctlHolds(ctx, e, ask, sweep) {
   if (!e.ctl && !e.paused) return false;
   if (!(e.cancel || e.paused || e.sortAt > 0 || e.front)) return false;
   const hb = Math.max(num(e.heartbeatAt), num(e.createdAt));
   if (!(ctx.now() - hb < MAX_PAUSE_MS)) return false;
-  return Boolean(verifiedLive(ctx, e, ask, join(ctx.dir, `ticket-${e.id}.live`)));
+  return Boolean(verifiedLive(ctx, e, ask, join(ctx.dir, `ticket-${e.id}.live`), sweep));
 }
 // The job's own entry among the tickets the sweep left out of the live list (stale, kept for a control on it).
 const ownStale = (state, id) => (state.stale ?? []).find((s) => s.type === 'ticket' && s.id === id) ?? null;
@@ -1233,8 +1277,16 @@ const passedOver = (state, t) => Boolean(t.paused) || Boolean(reservedAgainst(st
 // it back. It records {pid, at} and stays while that pid is alive (up to 7 days), not for a fixed 300 s: a wrapper
 // that outlives the clear keeps ticking, and the tombstone going first resurrected a cleared lease. An old-format
 // tombstone (a bare timestamp, no pid) keeps the 300 s rule.
+// True when the tombstone exists afterwards (written now or already there). A transient error is retried a few times.
 function writeTombstone(ctx, id, pid) {
-  try { writeFileSync(join(ctx.dir, `lease-${id}.cleared`), JSON.stringify({ pid: num(pid), at: ctx.now() }), { flag: 'wx' }); } catch { /* already marked */ }
+  const file = join(ctx.dir, `lease-${id}.cleared`);
+  for (let attempt = 0; ; attempt += 1) {
+    try { (ctx.writeFile ?? writeFileSync)(file, JSON.stringify({ pid: num(pid), at: ctx.now() }), { flag: 'wx' }); return true; } catch (err) {
+      if (err?.code === 'EEXIST') return true;
+      if (attempt >= 5 || !isTransientFsError(err)) return false;
+      ctx.sleep(10 + attempt * 10);
+    }
+  }
 }
 function tombstoneHeld(ctx, file) {
   try {
@@ -1261,7 +1313,11 @@ const readCount = (file) => readPassed(file).count;
  */
 export function readState(ctx, { reclaim = true, cheap = false } = {}) {
   let names = [];
-  try { names = readdirSync(ctx.dir); } catch { /* no ledger yet */ }
+  // Only "folder missing" means an empty ledger; any other listing error must not look like one (the callers retry, then fail open).
+  try { names = ledgerRead(ctx, () => (ctx.readdir ?? readdirSync)(ctx.dir)); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+  const sweep = { rows: undefined, read: ctx.procTable ?? null }; // one process-table snapshot per sweep, shared by every stale lease; passed down, never kept on ctx
+  const memo = entryMemoOf(ctx, names);
+  const resIds = new Set();
   const leases = []; const tickets = []; const staleEntries = []; const reclaimed = []; const reservations = [];
   const leaseIds = new Set(); const ticketIds = new Set(); const endedLeases = [];
   const listed = new Set(names); // a ticket's pause and order files are read only when this listing shows them (one that appears later is seen at the next poll)
@@ -1276,9 +1332,15 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
     let m = /^lease-([0-9a-f]+)\.json$/.exec(name);
     if (m) {
       const file = join(ctx.dir, name);
-      const d = readJson(file);
-      if (!d) continue;
+      leaseIds.add(m[1]); // by name, before the read: a lease whose file cannot be parsed still owns its sidecars
+      const d = readEntry(ctx, memo, ctx.dir, name);
       const hbFile = join(ctx.dir, `lease-${m[1]}.hb`);
+      if (d === UNREADABLE) { // unreadable past its window: it counts at the legacy size while its heartbeat file is fresh, nothing is touched
+        const hbAt = readHb(hbFile);
+        if (hbAt > 0 && ctx.now() - hbAt <= ctx.staleMs) leases.push(unreadableLease(ctx, m[1], file, hbFile, hbAt));
+        continue;
+      }
+      if (!d) continue;
       // Another repo's writer may leave fields out or mistype them: normalize
       // so one sparse lease cannot turn the totals into NaN or break status.
       const hc = Math.trunc(num(d.heavyCost));
@@ -1323,7 +1385,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       // Stale heartbeat, but the wrapper pid is verified to be the holder (not a reused pid): a live
       // holder is flagged and kept, like the idle and max-hold flags, up to the same ceiling.
       if (why === 'heartbeat is stale' && !(e.boundPid > 0)) {
-        const live = verifiedLive(ctx, e, reclaim && !cheap);
+        const live = verifiedLive(ctx, e, reclaim && !cheap, undefined, sweep);
         if (live) {
           const hb = Math.max(num(e.heartbeatAt), num(e.hbSide), num(e.startedAt), num(e.createdAt));
           e.hbStale = { heartbeatAgeMs: Math.max(0, ctx.now() - hb), staleMs: ctx.staleMs, pidStartedAt: live.startedAt };
@@ -1338,7 +1400,6 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         // A cheap sweep (status, heartbeat) never asks the process table: a stale heartbeat with a live pid is left for a full sweep.
         if (reclaim && !(cheap && why === 'heartbeat is stale')) {
           const won = dropLeaseFiles(ctx.dir, e.id);
-          mirrorLease(ctx, e.id, null);
           endedLeases.push(e);
           if (won) { // only the process that removed it reports and logs it
             reclaimed.push({ type: 'lease', pid: e.pid, worktree: e.worktree, why });
@@ -1381,9 +1442,9 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         }
         if (v && !v.keep && reclaim) {
           // The tombstone first, so the owner's heartbeat does not put the lease back.
-          writeTombstone(ctx, m[1], e.pid);
+          // No tombstone, no drop: the heartbeat would put the lease back. It stays counted and the next sweep tries again.
+          if (!writeTombstone(ctx, m[1], e.pid)) { leases.push(e); continue; }
           const won = dropLeaseFiles(ctx.dir, e.id);
-          mirrorLease(ctx, e.id, null);
           endedLeases.push(e);
           if (won) reclaimed.push({ type: 'lease', pid: e.pid, worktree: e.worktree, why: `rule ${v.rule}` });
           if (won) noteClear(ctx, e, 'lease', v.rule, v.evidence);
@@ -1399,8 +1460,9 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
     m = /^ticket-([0-9a-f]+)\.json$/.exec(name);
     if (m) {
       const file = join(ctx.dir, name);
-      const d = readJson(file);
-      if (!d) continue;
+      ticketIds.add(m[1]); // by name, before the read (see the lease above)
+      const d = readEntry(ctx, memo, ctx.dir, name);
+      if (!d || d === UNREADABLE) continue; // unreadable past its window: left out, its sidecars untouched
       const e = {
         ...d, id: m[1], file, pid: num(d.pid),
         kind: d.kind === 'run' ? 'run' : 'full',
@@ -1435,7 +1497,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         staleEntries.push({ ...e, type: 'ticket', stale: why });
         // A frozen wrapper (live pid, stale heartbeat) keeps its ticket while the operator's cancel, pause or order is on it: the
         // sweep would take the file with the control, and the job would run on as if it had never been given. Up to the pause cap.
-        const keepControlled = why === 'heartbeat is stale' && ctlHolds(ctx, e, reclaim);
+        const keepControlled = why === 'heartbeat is stale' && ctlHolds(ctx, e, reclaim, sweep);
         if (reclaim && !keepControlled) {
           if (dropFile(file, ...ticketSideFiles(ctx.dir, m[1]))) {
             reclaimed.push({ type: 'ticket', pid: e.pid, worktree: e.worktree, why });
@@ -1448,8 +1510,9 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
     m = /^reservation-([0-9a-f]+)\.json$/.exec(name);
     if (m) {
       const file = join(ctx.dir, name);
-      const d = readJson(file);
-      if (!d) continue;
+      resIds.add(m[1]);
+      const d = readEntry(ctx, memo, ctx.dir, name);
+      if (!d || d === UNREADABLE) continue;
       const { r, rule } = readReservation(ctx, m[1], file, d);
       if (!rule) { reservations.push(r); continue; }
       staleEntries.push({ ...r, type: 'reservation', stale: rule });
@@ -1489,7 +1552,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
   if (reclaim) {
     for (const name of names) {
       const am = /^reservation-([0-9a-f]+)\.active$/.exec(name);
-      if (am && !reservations.some((r) => r.id === am[1])) tryUnlink(join(ctx.dir, name));
+      if (am && !resIds.has(am[1])) tryUnlink(join(ctx.dir, name));
     }
     for (const name of names) {
       // Crash debris: a temp file from a crash between write and rename, or a
@@ -1517,10 +1580,22 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
   return { leases, tickets, stale: staleEntries, reclaimed, legacy, reservations, stop };
 }
 
+// A lease whose file stays unreadable (see readEntry): counted at the legacy size, as a copy of unknown size.
+function unreadableLease(ctx, id, file, hbFile, hbAt) {
+  return {
+    id, file, hbFile, hbSide: hbAt, pid: 0, kind: 'run', repo: '', worktree: '', label: '', project: '', session: '', group: '', boundPid: 0,
+    resources: {}, ramMb: 0, units: ctx.legacyUnits, heavy: 0, heavyCost: ctx.heavyCost, startedAt: hbAt, createdAt: hbAt, heartbeatAt: hbAt,
+    unreadable: true, use: null, measure: null, act: null, testWorkers: null, ctlRun: null, prog: null, progress: null, stuck: null,
+  };
+}
+
 // Leases in the older ledgers (ctx.foreignDirs: the real %LOCALAPPDATA%\ci-budget and the MSIX private copies)
 // that older versions still write while they run. They count toward capacity so a split ledger cannot over-grant.
-// READ-ONLY: never dropped, cleared, resized or released from here (entries carry foreign: true), and never
-// admitted into. Dead pids and leases past the live-holder ceiling since their last sign of life are ignored.
+// READ-ONLY: never dropped, cleared, renamed, resized or released from here (entries carry foreign: true), and never
+// admitted into. Dead pids and leases past the live-holder ceiling since their last sign of life are ignored. A copy counts
+// only with proof that the pid is still the process that took it: a fresh heartbeat (the main ledger's staleness rule). No
+// process-table lookup: this runs inside the granting lock in every waiting process. A bound lease has no heartbeat: it counts
+// within the ceiling.
 function readForeignLeases(ctx, seen) {
   const out = [];
   const ceiling = liveCeilingMs(ctx.rules) || 4 * 3600_000;
@@ -1531,12 +1606,14 @@ function readForeignLeases(ctx, seen) {
     for (const name of names) {
       const m = /^lease-([0-9a-f]+)\.json$/.exec(name);
       if (!m || seen.has(m[1])) continue;
-      const d = readJson(join(dir, name));
+      const d = readJson(join(dir, name), { noDrop: true });
       if (!d || typeof d !== 'object') continue;
       const pid = num(d.pid); const boundPid = Math.max(0, Math.trunc(num(d.boundPid)));
       if (!(boundPid > 0 ? ctx.isAlive(boundPid) : ctx.isAlive(pid))) continue;
-      const hb = Math.max(num(d.heartbeatAt), num(readHb(join(dir, `lease-${m[1]}.hb`))), num(d.startedAt), num(d.createdAt));
-      if (boundPid <= 0 && ctx.now() - hb > ceiling) continue;
+      const hbRaw = readHb(join(dir, `lease-${m[1]}.hb`));
+      const hb = Math.max(num(d.heartbeatAt), num(hbRaw), num(d.startedAt), num(d.createdAt));
+      if (ctx.now() - hb > ceiling) continue;
+      if (boundPid <= 0 && !(hbRaw !== null && ctx.now() - hb <= ctx.staleMs)) continue; // no fresh heartbeat: no proof
       seen.add(m[1]);
       const hc = Math.trunc(num(d.heavyCost));
       out.push({
@@ -1646,7 +1723,7 @@ function withAdmitOnce(ctx, fn) {
     } catch (err) {
       // EPERM/EBUSY can be a file pending deletion on Windows: retry a few
       // times; a directory that really cannot be written fails open upstream.
-      if (err.code !== 'EEXIST' && !(ADMIT_RETRY_CODES.includes(err.code) && tries < 10)) throw err;
+      if (err.code !== 'EEXIST' && !(isTransientFsError(err) && tries < 10)) throw err;
       if (err.code !== 'EEXIST') { ctx.sleep(5 + tries * 5); continue; }
     }
     const h = readJson(file);
@@ -1734,7 +1811,6 @@ const tick = () => {
       return;
     }
     try { fs.writeFileSync(workerData.hbFile, String(Date.now())); } catch {}
-    if (workerData.mirrorHbFile) { try { fs.writeFileSync(workerData.mirrorHbFile, String(Date.now())); } catch {} }
     if (gone) {
       try { fs.writeFileSync(workerData.leaseFile, JSON.stringify(Object.assign({}, rec, { heartbeatAt: Date.now() })), { flag: 'wx' }); } catch {}
     }
@@ -1761,7 +1837,7 @@ function startHeartbeat(ctx, { leaseFile, hbFile, clearedFile, rec, beat, onClea
     try {
       const flags = new Int32Array(new SharedArrayBuffer(8));
       const w = new Worker(HB_WORKER_SRC, {
-        eval: true, workerData: { leaseFile, hbFile, mirrorHbFile: ctx.mirrorDir && resolve(ctx.mirrorDir) !== resolve(ctx.dir) ? join(ctx.mirrorDir, basename(hbFile)) : null, clearedFile, ms: ctx.heartbeatMs, rec, flags: flags.buffer },
+        eval: true, workerData: { leaseFile, hbFile, clearedFile, ms: ctx.heartbeatMs, rec, flags: flags.buffer },
       });
       w.on('message', (m) => { if (m && m.cleared) onCleared(); });
       w.on('error', (err) => ctx.log(`ci-budget: heartbeat thread failed (${err.message}); the lease may be reclaimed as stale`));
@@ -1869,7 +1945,6 @@ function createLease(ctx, {
   if (!admitStillOurs(ctx)) throw admitLostError(); // frozen meanwhile and the lock was taken over: create nothing
   writeFileSync(file, JSON.stringify(rec), { flag: 'wx' });
   if (!admitStillOurs(ctx)) { tryUnlink(file); throw admitLostError(); }
-  mirrorLease(ctx, id, rec);
   const tracker = makeUseTracker(lc(ctx)); // live capacity: this lease's measured usage, fed by track()
   // Rate control (ADR 0015): a warm lease far over its declared size is flagged, and on Windows demoted (cpu.rateControl)
   // until it has been back under for UNDER_TICKS ticks. No timer: it runs inside track(), the reap tick that already exists.
@@ -1953,7 +2028,6 @@ function createLease(ctx, {
     if (released || disowned) return;
     if (!existsSync(file) && existsSync(clearedFile)) { onCleared(); return; }
     try { writeFileSync(hbFile, String(ctx.now())); } catch { /* best effort */ }
-    mirrorLease(ctx, id, rec);
     if (ctx.now() - lastSweepAt >= 15_000 || ctx.now() < lastSweepAt) { // a heartbeat sweeps too, at most every 15 s
       lastSweepAt = ctx.now();
       let st = null;
@@ -1969,7 +2043,7 @@ function createLease(ctx, {
       ? { stop: () => Promise.resolve(), stopSync() {}, setRecord() {} }
       : startHeartbeat(ctx, { leaseFile: file, hbFile, clearedFile, rec: { ...rec }, beat, onCleared });
   } catch (err) { // no half-made lease: the caller never sees this one, so it must not stay in the ledger (a retry would grant twice)
-    tryUnlink(file); tryUnlink(hbFile); mirrorLease(ctx, id, null); tryUnlink(actFile);
+    tryUnlink(file); tryUnlink(hbFile); tryUnlink(actFile);
     throw err;
   }
 
@@ -2012,7 +2086,6 @@ function createLease(ctx, {
       // in the background; it has nothing left to do.
       heartbeat.stopSync();
       dropLeaseFiles(ctx.dir, id);
-      mirrorLease(ctx, id, null);
       tryUnlink(clearedFile);
       // One end row per lease, any length, box 0 included (the usage row below is skipped for short and slot-only runs).
       try { appendEnd(ctx.dir, { ts: ctx.now(), id, label, project: ctx.project || ctx.repo || '', durMs: Math.max(0, ctx.now() - t0), how: 'release' }); } catch { /* best effort */ }
@@ -2134,7 +2207,6 @@ function createLease(ctx, {
     try { heartbeat.stopSync(); } catch { /* best effort */ }
     tryUnlink(file);
     tryUnlink(hbFile);
-    mirrorLease(ctx, id, null);
     heartbeat.stop();
   }
 
@@ -2154,6 +2226,8 @@ function createLease(ctx, {
     const begin = ctx.now();
     let lastAnnounce = -Infinity;
     for (;;) {
+      let done;
+      try { // a ledger read that fails, or a lock lost 3 turns in a row, leaves the lease as it is (not degraded): the next poll or resize tries again (body not re-indented, to keep the diff small)
       const grows = want.units > rec.units || want.heavy > rec.heavy;
       // Re-sample the machine on every grow, and on request (resample: a lease that
       // is already full size asks again between slices of a long pass).
@@ -2164,7 +2238,7 @@ function createLease(ctx, {
       // one worker per lane; a later request admits more once the load is down.
       const ask = load.over ? { units: Math.min(want.units, 1), heavy: Math.min(want.heavy, 1) } : want;
       const satisfied = (g) => (want.heavy === 0 || g.heavy >= 1) && (want.units === 0 || g.units >= 1);
-      const done = withAdmit(ctx, () => {
+      done = withAdmit(ctx, () => {
         const state = readState(ctx, { reclaim: true });
         const mine = state.leases.find((l) => l.id === id);
         const t = totals(ctx, state);
@@ -2190,29 +2264,44 @@ function createLease(ctx, {
           // (each leaves the other too little room) and none would be granted.
           got = { units: 0, heavy: 0 };
         } else if (got.units + got.heavy === 0) got.units = 1; // never below one worker (<= what it held)
+        if (!admitStillOurs(ctx)) throw admitLostError(); // the lock was taken over while we were frozen: change and write nothing
         rec.units = got.units; rec.heavy = got.heavy; rec.heartbeatAt = ctx.now();
         if (!mine && existsSync(clearedFile)) return satisfied(got); // dropped from outside while we waited: leave it dropped
         writeAtomic(ctx, file, rec);
-        mirrorLease(ctx, id, rec);
         heartbeat.setRecord(rec);
         try { writeFileSync(hbFile, String(ctx.now())); } catch { /* best effort */ }
         return satisfied(got);
       });
+      } catch (err) {
+        if (err.code !== 'EADMITLOST' && !isTransientFsError(err)) throw err;
+        if (!wait) return { units: rec.units, heavy: rec.heavy };
+        done = false;
+      }
       if (done || !wait) return { units: rec.units, heavy: rec.heavy };
       if (ctx.now() - begin >= ctx.heavyMaxWaitMs) { // no unbounded wait: go on with one heavy worker
-        withAdmit(ctx, () => {
-          rec.heavy = want.heavy > 0 ? 1 : rec.heavy;
-          rec.units = want.units > 0 ? Math.max(rec.units, 1) : rec.units;
-          if (rec.units + rec.heavy === 0) rec.units = 1;
-          rec.heartbeatAt = ctx.now();
-          if (!existsSync(file) && existsSync(clearedFile)) return; // dropped from outside: leave it dropped
-          writeAtomic(ctx, file, rec);
-          mirrorLease(ctx, id, rec);
-          heartbeat.setRecord(rec);
-        });
-        ctx.log(`ci-budget: waited ${Math.round((ctx.now() - begin) / 1000)} s for a heavy-lane slot; `
-          + `running the heavy files with one heavy worker anyway (CI_LOCAL_HEAVY_MAX_WAIT_MS=${ctx.heavyMaxWaitMs}).`);
-        return { units: rec.units, heavy: rec.heavy };
+        const before = { units: rec.units, heavy: rec.heavy, heartbeatAt: rec.heartbeatAt };
+        let forced = false;
+        try { // a lost lock or a transient read error here is handled as in the poll above: keep polling, timeoutMs still ends the wait
+          withAdmit(ctx, () => {
+            if (!admitStillOurs(ctx)) throw admitLostError(); // before rec changes: memory, heartbeat thread and file stay one
+            rec.heavy = want.heavy > 0 ? 1 : rec.heavy;
+            rec.units = want.units > 0 ? Math.max(rec.units, 1) : rec.units;
+            if (rec.units + rec.heavy === 0) rec.units = 1;
+            rec.heartbeatAt = ctx.now();
+            if (!existsSync(file) && existsSync(clearedFile)) return; // dropped from outside: leave it dropped
+            writeAtomic(ctx, file, rec);
+            heartbeat.setRecord(rec);
+          });
+          forced = true;
+        } catch (err) {
+          if (err.code !== 'EADMITLOST' && !isTransientFsError(err)) throw err;
+          Object.assign(rec, before); // the turn did not finish: the record stays what the file says
+        }
+        if (forced) {
+          ctx.log(`ci-budget: waited ${Math.round((ctx.now() - begin) / 1000)} s for a heavy-lane slot; `
+            + `running the heavy files with one heavy worker anyway (CI_LOCAL_HEAVY_MAX_WAIT_MS=${ctx.heavyMaxWaitMs}).`);
+          return { units: rec.units, heavy: rec.heavy };
+        }
       }
       if (ctx.now() - begin >= ctx.timeoutMs) {
         const e = new Error('ci-budget: timed out waiting for a heavy-lane slot');
@@ -3718,7 +3807,6 @@ export function releaseLease(opts = {}) {
   const wasAlive = ctx.isAlive(e.pid) || (e.boundPid > 0 && ctx.isAlive(e.boundPid));
   writeTombstone(ctx, e.id, e.pid);
   const won = dropLeaseFiles(ctx.dir, e.id);
-  mirrorLease(ctx, e.id, null);
   if (won) noteClear(ctx, e, 'lease', 'manual', {
     by: 'manual', session: ctx.session || null, byPid: num(ctx.env.CLAUDE_PID) || null, wasAlive,
     heldMs: Math.max(0, ctx.now() - num(e.startedAt)), pid: e.pid,

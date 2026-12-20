@@ -1125,32 +1125,3 @@ test('resize on a lease released from outside does not write the lease file back
     a.release();
   } finally { w.done(); }
 });
-
-test('Windows rollout: each lease is mirrored into the old ledger (stub with units and heartbeat) and removed with it; never when the mirror is the ledger', () => {
-  const w = makeWorld({ cores: 64, budget: 16 });
-  const old = mkdtempSync(join(tmpdir(), 'rq-oldpath-'));
-  try {
-    const a = acquire({ ...w.opts, mirrorDir: old, kind: 'full', desired: 5 });
-    const [e] = w.leases();
-    const stub = () => JSON.parse(readFileSync(join(old, `lease-${e.id}.json`), 'utf8'));
-    assert.equal(stub().units, 5); assert.equal(stub().id, e.id); assert.equal(stub().repo, e.repo);
-    assert.ok(existsSync(join(old, `lease-${e.id}.hb`)), 'heartbeat file beside it');
-    a.resize(2);
-    assert.equal(stub().units, 2, 'a resize refreshes the stub');
-    a.release();
-    assert.equal(existsSync(join(old, `lease-${e.id}.json`)), false);
-    assert.equal(existsSync(join(old, `lease-${e.id}.hb`)), false);
-    // a hand release removes the stub too
-    const b = acquire({ ...w.opts, mirrorDir: old, kind: 'full', desired: 3 });
-    const id = w.leases()[0].id;
-    assert.ok(existsSync(join(old, `lease-${id}.json`)));
-    releaseLease({ ...w.opts, mirrorDir: old, id });
-    assert.equal(existsSync(join(old, `lease-${id}.json`)), false);
-    b.release();
-    // the mirror folder equal to the ledger writes nothing extra
-    const c = acquire({ ...w.opts, mirrorDir: w.dir, kind: 'full', desired: 1 });
-    assert.equal(w.leases().length, 1);
-    c.release();
-    assert.equal(w.leases().length, 0);
-  } finally { w.done(); rmSync(old, { recursive: true, force: true }); }
-});
