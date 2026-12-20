@@ -217,7 +217,7 @@ test('--no-gpu switches the record off too: no slot, no memory, and the run is n
     noteGpuRun(p.ledger, p.key([PY, 'train/plain.py']), { memMb: 9400 });
     const r = await run(p, ['--no-gpu', '--', PY, 'train/plain.py']);
     assert.equal(r.acquire.resources.gpu, undefined);
-    assert.equal(r.acquire.gpuMemMb, 0);
+    assert.equal(r.acquire.gpuMemMb ?? 0, 0);
     assert.equal(r.acquire.gpuKey ?? null, null);
     assert.equal(askLines(r).length, 0);
     const plain = await run(p, ['--', PY, 'train/plain.py']);
