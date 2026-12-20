@@ -73,7 +73,8 @@ import {
 import {
   BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, appendRotatingJsonl, recentClears, appendGrant, appendEnd, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable, nativeSamplerOn,
 } from './lib/resource-rules.mjs';
-import { snapOnce } from './lib/win-proc.mjs';
+import { snapOnce, gpuOnce } from './lib/win-proc.mjs';
+import { makeCardGate, ownProcessesOf, cardMarked, cardShown, markRefreshMs } from './lib/gpu-wait.mjs';
 import {
   ALERT_DEFAULTS, runAlertCheck, recordAlertEvent, readAlertsState, openAlerts, lastGrantAt, minText,
 } from './lib/queue-alerts.mjs';
@@ -1271,7 +1272,8 @@ function reservedAgainst(reservations, names, group) {
 }
 const namesOfTicket = (t) => [...(usesBox(t) ? [BOX] : []), ...Object.keys(t.resources ?? {})];
 // A ticket that cannot be admitted now for a reason of policy (a hold, or someone else's reservation).
-const passedOver = (state, t) => Boolean(t.paused) || Boolean(reservedAgainst(state.reservations ?? [], namesOfTicket(t), t.group));
+// A ticket that waits for the graphics card (its `cardWait` mark is recent and stands for a real reason) is passed over too: it blocks nobody.
+const passedOver = (state, t, now) => Boolean(t.paused) || Boolean(reservedAgainst(state.reservations ?? [], namesOfTicket(t), t.group)) || cardMarked(t, now);
 
 // lease-<id>.cleared: the tombstone of a lease the sweep or "release" removed, so the owner's heartbeat does not put
 // it back. It records {pid, at} and stays while that pid is alive (up to 7 days), not for a fixed 300 s: a wrapper
@@ -1354,7 +1356,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         project: typeof d.project === 'string' ? d.project : '',
         session: typeof d.session === 'string' ? d.session : '',
         group: typeof d.group === 'string' ? d.group : '', boundPid: Math.max(0, Math.trunc(num(d.boundPid))),
-        resources: normResources(d.resources), ramMb: Math.max(0, Math.trunc(num(d.ramMb))),
+        resources: normResources(d.resources), ramMb: Math.max(0, Math.trunc(num(d.ramMb))), gpuMemMb: Math.max(0, Math.trunc(num(d.gpuMemMb))),
         units: Math.max(0, Math.trunc(num(d.units))), heavy: Math.max(0, Math.trunc(num(d.heavy))),
         heavyCost: hc >= 1 ? hc : ctx.heavyCost,
       };
@@ -1471,7 +1473,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         label: typeof d.label === 'string' ? d.label : '',
         project: typeof d.project === 'string' ? d.project : '',
         session: typeof d.session === 'string' ? d.session : '',
-        resources: normResources(d.resources), ramMb: Math.max(0, Math.trunc(num(d.ramMb))),
+        resources: normResources(d.resources), ramMb: Math.max(0, Math.trunc(num(d.ramMb))), gpuMemMb: Math.max(0, Math.trunc(num(d.gpuMemMb))),
         boxUnits: Math.max(0, Math.trunc(num(d.boxUnits))),
         expCpu: d.expCpu == null ? null : Math.max(0, num(d.expCpu)), expRamMb: Math.max(0, Math.trunc(num(d.expRamMb))),
         desired: Math.max(1, Math.trunc(num(d.desired)) || 1),
@@ -1912,7 +1914,7 @@ function grantBoxLease(ctx, s, lo, extra = {}) {
 }
 
 function createLease(ctx, {
-  kind, units, heavy = 0, label = '', waitedMs = 0, resources = {}, ramMb = 0, limits = null, monitored = false,
+  kind, units, heavy = 0, label = '', waitedMs = 0, resources = {}, ramMb = 0, gpuMemMb = 0, limits = null, monitored = false,
   group = '', bindPid = 0, ukey = '', key2 = '', cls = '', expCpu = null, expRamMb = 0, expDurMs = null, tid = '', overBound = false,
 }) {
   const id = newId();
@@ -1937,6 +1939,7 @@ function createLease(ctx, {
   if (ctx.session) rec.session = ctx.session;
   if (Object.keys(resources).length) rec.resources = { ...resources };
   if (ramMb > 0) rec.ramMb = ramMb;
+  if (gpuMemMb > 0) rec.gpuMemMb = gpuMemMb;
   if (limits && Object.keys(limits).length) rec.limits = { ...limits };
   if (monitored) rec.monitored = true;
   if (ukey) { rec.ukey = ukey; if (key2) rec.key2 = key2; if (cls) rec.cls = cls; }
@@ -2720,7 +2723,7 @@ function normalizeRequest(ctx, opts) {
   }
   const group = typeof opts.group === 'string' && NAME_RE.test(opts.group) ? opts.group : '';
   const bindPid = Math.max(0, Math.trunc(num(opts.bindPid)));
-  return { box, named, ramMb: Math.max(0, Math.trunc(num(opts.ramMb))), group, bindPid, warnings };
+  return { box, named, ramMb: Math.max(0, Math.trunc(num(opts.ramMb))), gpuMemMb: Math.max(0, Math.trunc(num(opts.gpuMemMb))), group, bindPid, warnings };
 }
 
 function legacyBlock(ctx, name) {
@@ -2887,6 +2890,12 @@ export function evaluateFit(ctx, state, req, id, external, load = null) {
     });
     policy = true;
   }
+  // Waiting for the graphics card: the waiter's own reading put the mark on its ticket; the status shows its text (no reading here).
+  // The waiting job itself (req.selfCard) tests the card in its own loop.
+  if (mine && !req.selfCard && cardShown(mine, now)) {
+    reasons.push({ resource: 'gpu', kind: 'card', text: String(mine.cardWait.text || 'waiting for the graphics card') });
+    policy = true;
+  }
   // Someone else's reservation: passed over for that resource, place kept (the ticket stays where it is).
   const names = [...(req.box > 0 ? [BOX] : []), ...Object.keys(req.named)];
   if (state.stop) { // the operator stopped new jobs: nothing starts, the place is kept
@@ -2960,7 +2969,7 @@ export function evaluateFit(ctx, state, req, id, external, load = null) {
   };
   for (const e of ahead) {
     // A ticket ahead that is itself held or passed over cannot take anything now, so it blocks no one.
-    if (passedOver(state, e)) continue;
+    if (passedOver(state, e, now)) continue;
     const shared = [];
     if (req.box > 0 && usesBox(e)) shared.push(BOX);
     for (const n of Object.keys(req.named)) if (e.resources?.[n]) shared.push(n);
@@ -2996,7 +3005,7 @@ export function evaluateFit(ctx, state, req, id, external, load = null) {
         }
         let aBox = 0; let aRam = 0; let aCpu = 0;
         for (const p of ahead.slice(0, ahead.indexOf(e))) {
-          if (passedOver(state, p) || !usesBox(p)) continue;
+          if (passedOver(state, p, now) || !usesBox(p)) continue;
           if (fullSlotsOf(p).some((n) => slots.includes(n) && capacityOf(ctx.rules, ctx.env, n) <= 1)) continue; // waits for the same one-at-a-time slot: they run one after another (a larger slot lets them run side by side: they count)
           const nd = headNeed(p); aBox += nd.box; aRam += nd.ram; aCpu += nd.cpu;
         }
@@ -3187,7 +3196,10 @@ function claimFailOpenTurn(ctx) {
  * it takes the lease over budget and says so. Fails open: a broken ledger returns
  * a no-op lease. Async only so a signal can be handled while queued.
  *
- * opts: box (units), resources {name: units}, ramMb, label, limits {maxHoldMs,
+ * A request that names `gpu` also looks at the graphics card before it starts (scripts/lib/gpu-wait.mjs, docs/resource-queue.md):
+ * gpuMemMb (0 = not known) is what it needs on the card; seams gpuRead (the reader), gpuOwn (the queue's own processes), gpuCfg, gpuReadLimitMs.
+ *
+ * opts: box (units), resources {name: units}, ramMb, gpuMemMb, label, limits {maxHoldMs,
  * idleMs, minHoldMs}, monitored, maxWaitMs, plus the makeCtx option keys and seams
  * (dir, budget, now, sleep, delay, isAlive, sampler, freemem, totalmem, rules, ...).
  */
@@ -3231,11 +3243,51 @@ export async function acquireResources(opts = {}) {
   const ticket = {
     id, pid: ctx.pid, createdAt: begin, heartbeatAt: begin, repo: ctx.repo, worktree: ctx.worktree, kind: 'run', ctl: CTL_VERSION,
     desired: Math.max(1, req.box), boxUnits: req.box, resources: { ...req.named }, ramMb: req.ramMb, label,
+    ...(req.gpuMemMb > 0 ? { gpuMemMb: req.gpuMemMb } : {}),
     ...(ctx.project ? { project: ctx.project } : {}), ...(ctx.session ? { session: ctx.session } : {}),
     ...(req.group ? { group: req.group } : {}),
     ...(exp ? { expCpu: exp.cpu, expRamMb: exp.ramMb } : {}),
     ...(exp?.durMs > 0 ? { expDurMs: exp.durMs } : {}),
   };
+  // The graphics-card test: only for a request that names the gpu slot, and only where a card can be read (Windows with the helper,
+  // or a reader the caller passes). Read and judged outside the admit lock, the last test before a start.
+  req.selfCard = true; // evaluateFit leaves the card to this loop
+  const gpuOn = (req.named.gpu ?? 0) >= 1 && (typeof opts.gpuRead === 'function' || (opts.gpuPlatform ?? process.platform) === 'win32');
+  const gate = gpuOn ? makeCardGate({
+    dir: ctx.dir, read: typeof opts.gpuRead === 'function' ? opts.gpuRead : () => gpuOnce(), cfg: opts.gpuCfg, memMb: req.gpuMemMb, log: ctx.log,
+    own: typeof opts.gpuOwn === 'function' ? opts.gpuOwn : Array.isArray(opts.gpuOwn) ? opts.gpuOwn : (state) => ownProcessesOf(ctx, state),
+    ...(opts.gpuReadLimitMs > 0 ? { limitMs: opts.gpuReadLimitMs } : {}),
+  }) : null;
+  let cardWrittenAt = -Infinity; let cardWrittenText = ''; let cardWrittenReal = false;
+  const cardRefreshMs = markRefreshMs(ctx.pollMs);
+  // One card test for this poll: the reason text while the job must wait for the card, else null. It keeps the ticket's mark
+  // (cardWait: {at, text, real}) current from the last verdict: written when the text or its kind changes and at most every
+  // cardRefreshMs otherwise (well inside the mark's lifetime, also with the slowest poll), and takes it off when the card is free.
+  const cardStep = async (state, now) => {
+    let v = { wait: false };
+    try { v = await gate.test(state, now); } catch { v = { wait: false }; }
+    try {
+      if (v.wait) {
+        ticket.cardWait = { at: now, text: v.text, real: v.real === true };
+        if (v.text !== cardWrittenText || v.real !== cardWrittenReal || now - cardWrittenAt >= cardRefreshMs) {
+          writeAtomic(ctx, ticketFile, ticket); cardWrittenAt = now; cardWrittenText = v.text; cardWrittenReal = v.real === true;
+        }
+      } else cardClear();
+    } catch { /* the mark is best effort: the next poll writes it again */ }
+    return v.wait ? { resource: 'gpu', kind: 'card', text: v.text } : null;
+  };
+  // Not this job's turn at the card (another queue job holds the gpu slot, or an older gpu job looks first): no reading, no mark.
+  const cardClear = () => {
+    gate?.clear?.();
+    if (!ticket.cardWait) return;
+    delete ticket.cardWait; cardWrittenText = ''; cardWrittenAt = -Infinity; cardWrittenReal = false;
+    try { writeAtomic(ctx, ticketFile, ticket); } catch { /* the next poll tries again */ }
+  };
+  // The slot is held by another job (never a reading, never a mark), or a ticket ahead goes first. Past the longest wait the job is
+  // about to start over capacity, so a ticket ahead no longer sends it away: it tests the card and keeps its mark steady.
+  const slotHeld = (rs) => rs.some((r) => r.resource === 'gpu' && !r.kind);
+  const notMyTurn = (rs, past) => slotHeld(rs) || (!past && rs.some((r) => r.order));
+  let pastBound = false; // the last poll's wait was at the longest wait or beyond
   // Which resource blocked this request, and for how long: each poll interval is split over the resources
   // that blocked it at the start of the interval; the last interval is closed at the grant.
   const waitedBy = {}; const limited = new Set(); let prevBlockers = []; let lastAccrue = begin;
@@ -3255,7 +3307,7 @@ export async function acquireResources(opts = {}) {
     if (req.bindPid > 0 && !alive) ctx.log(`resource-queue: the bound pid ${req.bindPid} is not running any more; the lease belongs to this process instead.`);
     const held = heldAtGrant(ctx, s);
     const lease = createLease(ctx, {
-      kind: 'run', units, label, waitedMs: ctx.now() - begin, resources: req.named, ramMb: req.ramMb, tid: id,
+      kind: 'run', units, label, waitedMs: ctx.now() - begin, resources: req.named, ramMb: req.ramMb, gpuMemMb: req.gpuMemMb, tid: id,
       limits: opts.limits ?? null, monitored: Boolean(opts.monitored), group: req.group, bindPid: alive ? req.bindPid : 0, ...mark,
       ...(req.box > 0 && liveOn(ctx) ? { ukey: keys.exact, key2: keys.coarse, cls, expCpu: exp ? exp.cpu : null, expRamMb: exp ? exp.ramMb : 0, expDurMs: exp?.durMs ?? null } : {}),
     });
@@ -3342,9 +3394,33 @@ export async function acquireResources(opts = {}) {
       let sampleSeen = cachedLoad;
       const fit = cachedLoad ? evaluateFit(ctx, state, req, id, cachedLoad.external, cachedLoad) : evaluateFit(ctx, state, req, id, null);
       let reasons = fit.reasons; let policy = fit.policy; let blk = fit.blockedBy; let shownNow = fit.shown;
+      // The card is the last test before a start: tested when nothing else keeps the job out, or while it already waits for the card.
+      let cardDone = false;
+      const addCard = (cr) => { reasons = [...reasons, cr]; shownNow = [...shownNow.filter((r) => !r.order), cr]; policy = true; };
+      if (gate) {
+        if (policy || notMyTurn(reasons, pastBound)) cardClear(); // the slot is its reason: no reading and no mark, its place stays
+        else if (ticket.cardWait) {
+          cardDone = true;
+          const cr = await cardStep(state, ctx.now());
+          if (cr) addCard(cr);
+        }
+      }
       if (!reasons.length) {
         const load = req.box > 0 ? measureLoad(ctx) : null;
         sampleSeen = load;
+        const external = load ? load.external : 0;
+        if (gate && !cardDone) { // the card is the last test: only when the rest (with the measured load) lets the job start
+          const pre = evaluateFit(ctx, state, req, id, external, load);
+          if (pre.reasons.length) { reasons = pre.reasons; shownNow = pre.shown; policy = pre.policy; blk = pre.blockedBy; if (pre.policy || notMyTurn(reasons, pastBound)) cardClear(); }
+          else {
+            cardDone = true;
+            const cr = await cardStep(state, ctx.now());
+            if (cr) addCard(cr);
+          }
+        }
+      }
+      if (!reasons.length) {
+        const load = sampleSeen;
         const external = load ? load.external : 0;
         const got = withAdmit(ctx, () => {
           const s = readState(ctx, { reclaim: true });
@@ -3403,9 +3479,15 @@ export async function acquireResources(opts = {}) {
       if (lastPolicy) excluded += tickAt - lastTick;
       lastTick = tickAt; lastPolicy = policy;
       const waited = tickAt - begin - excluded;
+      pastBound = waited >= maxWait;
       // Held or passed over by a reservation: the wait is the policy's, not the queue's, so it neither
       // goes over budget nor times out here; a hold and a reservation both end by their own clock (4 h at most).
       let boundWait = '';
+      if (gate && !policy && !cardDone && waited >= maxWait && !slotHeld(reasons)) { // about to start over capacity: the card decides first
+        cardDone = true;
+        const cr = await cardStep(state, ctx.now());
+        if (cr) { addCard(cr); lastPolicy = true; }
+      }
       if (!policy && waited >= maxWait) { // no unbounded wait: go on over budget, but never over an exclusive lane, and one job at a time
         if (!boundMarked) { // the others see on the ticket that this one is past the bound (the oldest of those goes first)
           ticket.boundAt = ctx.now();
@@ -3437,7 +3519,7 @@ export async function acquireResources(opts = {}) {
             const cap = capacityOf(ctx.rules, ctx.env, name);
             return cap <= 1 && u > cap - (held[name] ?? 0);
           });
-          const ahead = s.tickets.filter((q) => q.id !== id && num(q.boundAt) > 0 && !q.cancel && !passedOver(s, q) && !laneTaken(q)
+          const ahead = s.tickets.filter((q) => q.id !== id && num(q.boundAt) > 0 && !q.cancel && !passedOver(s, q, ctx.now()) && !laneTaken(q)
             && (num(q.createdAt) < begin || (num(q.createdAt) === begin && q.id < id))).sort((x, y) => num(x.createdAt) - num(y.createdAt));
           if (ahead.length) return { ahead: ahead[0] };
           const running = s.leases.filter((l) => num(l.overBound) > 0).sort((x, y) => num(y.overBound) - num(x.overBound));
