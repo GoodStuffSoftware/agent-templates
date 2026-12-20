@@ -42,7 +42,7 @@ test('gpu: explicit device flags match', () => {
 });
 
 test('gpu: well-known tools match, only the sub-command that runs', () => {
-  for (const c of ['ollama run m', 'ollama serve', 'llama-server -m m.gguf', 'vllm serve m', 'torchrun --nproc 2 t.py', 'python -m torch.distributed.run t.py', 'accelerate launch t.py', 'yolo train data=d', 'uv run vllm serve m']) assert.equal(g(c), true, c);
+  for (const c of ['ollama run m', 'llama-cli -m m.gguf', 'vllm bench latency', 'torchrun --nproc 2 t.py', 'python -m torch.distributed.run t.py', 'accelerate launch t.py', 'yolo train data=d', 'uv run vllm bench latency']) assert.equal(g(c), true, c);
   for (const c of ['ollama list', 'ollama pull m', 'vllm --version', 'yolo settings']) assert.equal(g(c), false, c);
 });
 
@@ -186,4 +186,42 @@ test('gate: the shipped rules carry class gpu: one gpu slot, 2 box units, no hol
   assert.equal(rules.resources.gpu.capacity, 1);
   assert.equal(rules.resources.gpu.maxHoldMs, undefined);
   assert.ok(wordsOf('python x.py').length === 2);
+});
+
+// ---------------------------------------------------------------- servers are not jobs
+const SERVERS = {
+  '/work/app/api.py': 'import torch\nimport uvicorn\nmodel = M().to("cuda")\nuvicorn.run(app, port=8000)\n',
+  '/work/app/ui.py': 'import torch\nimport gradio as gr\nmodel.to("cuda")\ndemo = gr.Interface(fn, "text", "text")\ndemo.launch()\n',
+  '/work/app/ui2.py': 'import gradio as gr\nmodel.cuda()\nwith gr.Blocks() as demo:\n    pass\ndemo.queue().launch(share=False)\n',
+  '/work/app/flask_app.py': 'from flask import Flask\nmodel.to("cuda")\napp = Flask(__name__)\napp.run(host="0.0.0.0")\n',
+  '/work/app/http_srv.py': 'from http.server import ThreadingHTTPServer\nmodel.to("cuda")\nThreadingHTTPServer(("", 80), H).serve_forever()\n',
+  '/work/app/aio.py': 'from aiohttp import web\nmodel.to("cuda")\nweb.run_app(app)\n',
+  '/work/app/ws.py': 'import websockets, asyncio\nmodel.to("cuda")\nasync def main():\n    async with websockets.serve(h, "localhost", 1):\n        await asyncio.Future()\n',
+  '/work/app/both.py': 'import uvicorn\nfor b in data:\n    loss = model.to("cuda")(b)\nuvicorn.run(app)\n',
+  '/work/app/commented.py': 'import torch\n# uvicorn.run(app)\nmodel.to("cuda")\n',
+};
+const sfs = fakeFs({ ...FILES, ...SERVERS });
+const sg = (c) => classifyCommand(c, { cwd: CWD, ...sfs }).heavy.some((h) => h.gpu);
+
+test('gpu: a Python script that starts a web server is a server, not a job', () => {
+  for (const f of ['api', 'ui', 'ui2', 'flask_app', 'http_srv', 'aio', 'ws', 'both']) {
+    assert.equal(sg(`python ${f}.py`), false, f);
+    const r = gpuCommand(['python', `${f}.py`], { cwd: CWD, ...sfs });
+    assert.equal(r.gpu, false, f);
+    assert.equal(r.off, 'a server, not a job', f);
+  }
+  assert.equal(sg('python commented.py'), true, 'a server call in a comment does not count');
+  assert.equal(sg('python train.py'), true, 'a plain training script is still a job');
+});
+
+test('gpu: server tools are not jobs; ollama run stays a match', () => {
+  for (const c of [['ollama', 'serve'], ['llama-server', '-m', 'm.gguf', '-ngl', '99'], ['vllm', 'serve', 'm'], ['text-generation-launcher'], ['comfyui'], ['invokeai-web'], ['webui'], ['python', '-m', 'vllm.entrypoints.openai.api_server'], ['python', '-m', 'llama_cpp.server']]) {
+    const r = gpuCommand(c, { cwd: CWD, ...sfs });
+    assert.equal(r.gpu, false, c.join(' '));
+    assert.equal(r.off, 'a server, not a job', c.join(' '));
+  }
+  assert.equal(gpuCommand(['ollama', 'run', 'llama'], { cwd: CWD, ...sfs }).gpu, true);
+  assert.equal(gpuCommand(['vllm', 'bench', 'latency'], { cwd: CWD, ...sfs }).gpu, true);
+  assert.equal(sg('ollama serve'), false);
+  assert.equal(sg('ollama run llama'), true);
 });

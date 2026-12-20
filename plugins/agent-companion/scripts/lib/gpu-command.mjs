@@ -38,14 +38,26 @@ const isPython = (b) => /^(?:python(?:\d+(?:\.\d+)*)?w?|py|pypy3?)$/.test(b);
 
 // Tools that load the card by default, with the sub-word that makes them run (null = any use).
 const TOOLS = new Map([
-  ['ollama', new Set(['run', 'serve'])], ['llama-server', null], ['llama-cli', null], ['llama-bench', null], ['llama-embedding', null], ['llama-cpp-server', null],
-  ['vllm', new Set(['serve', 'bench'])], ['text-generation-launcher', null], ['comfyui', null], ['invokeai', null], ['invokeai-web', null],
+  ['ollama', new Set(['run'])], ['llama-cli', null], ['llama-bench', null], ['llama-embedding', null],
+  ['vllm', new Set(['bench'])], ['invokeai', null],
   ['torchrun', null], ['deepspeed', null], ['accelerate', new Set(['launch'])], ['hashcat', null], ['colmap', new Set(['feature_extractor', 'exhaustive_matcher', 'patch_match_stereo', 'automatic_reconstructor', 'mapper'])],
   ['ns-train', null], ['whisper', null], ['faster-whisper', null], ['whisperx', null], ['yolo', new Set(['train', 'predict', 'val', 'track', 'export', 'benchmark'])],
-  ['webui', null], ['sd-webui', null], ['stable-diffusion-webui', null],
 ]);
+// Servers are not jobs: one that can use the card would hold the one gpu slot for as long as it runs and block every GPU job, and it would
+// not start while another program uses the card. The gate leaves them as they were; the queue sees their card use as an outside program.
+export const SERVER_OFF = 'a server, not a job';
+const SERVER_TOOLS = new Map([
+  ['ollama', new Set(['serve'])], ['llama-server', null], ['llama-cpp-server', null], ['vllm', new Set(['serve'])], ['text-generation-launcher', null],
+  ['comfyui', null], ['invokeai-web', null], ['webui', null], ['webui-user', null], ['sd-webui', null], ['stable-diffusion-webui', null],
+]);
+const SERVER_MODULES = [/(?:^|\.)api_server$/, /^llama_cpp\.server$/, /^vllm\.entrypoints\./];
+// A Python script whose own text starts a web server.
+const SERVER_TEXT = [
+  /\buvicorn\.(?:run|Server)\(/, /\b\w*(?:demo|interface|iface|blocks|app|ui)\w*\s*(?:\.queue\([^)]*\))?\.launch\(/i, /\bapp\.run\(/, /\bserve_forever\(/, /\bweb\.run_app\(/, /\bwebsockets\.(?:\w+\.)*serve\(/, /\bhypercorn\b[^\n]*\bserve\(/, /\bwaitress\.serve\(/,
+];
+const SERVER = '\u0000server';
 // `python -m <module>`: modules that load the card by default (a prefix match on the dotted name).
-const GPU_MODULES = ['torch.distributed.run', 'torch.distributed.launch', 'accelerate.commands.launch', 'vllm', 'deepspeed', 'whisper', 'faster_whisper', 'llama_cpp.server', 'sglang', 'unsloth', 'axolotl', 'trl', 'comfy'];
+const GPU_MODULES = ['torch.distributed.run', 'torch.distributed.launch', 'accelerate.commands.launch', 'deepspeed', 'whisper', 'faster_whisper', 'sglang', 'unsloth', 'axolotl', 'trl', 'comfy'];
 
 const CUDA_WORD = /^(?:cuda|gpu)(?::\d+)?$/i;
 const FALSE_WORD = /^(?:0|no|none|false|off|-1|cpu)?$/i;
@@ -185,10 +197,16 @@ function readLimited(path, deps, budget) {
  * each, LIMITS.totalBytes together, LIMITS.ms of time; anything over, missing or unreadable is skipped (not known).
  */
 export function scriptUsesCard(scriptPath, cwd, deps) {
+  const r = inspectScript(scriptPath, cwd, deps);
+  return r === SERVER ? '' : r;
+}
+
+function inspectScript(scriptPath, cwd, deps) {
   const started = Date.now();
   const budget = { bytes: 0 };
   const text = readLimited(scriptPath, deps, budget);
   if (text === null) return '';
+  if (SERVER_TEXT.some((re) => re.test(stripComments(text)))) return SERVER;
   if (textUsesCard(text)) return `${shortName(scriptPath)} ${textUsesCard(text)}`;
   const dirs = [dirname(scriptPath)];
   if (cwd && resolve(cwd) !== resolve(dirs[0])) dirs.push(resolve(cwd));
@@ -212,6 +230,7 @@ export function scriptUsesCard(scriptPath, cwd, deps) {
   return '';
 }
 
+const stripComments = (t) => String(t).split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
 const shortName = (p) => String(p).replace(/\\/g, '/').split('/').pop();
 
 // ---------------------------------------------------------------- the command
@@ -248,6 +267,7 @@ export function gpuCommand(words, opts = {}) {
     if (args.some((a) => HELP_WORD.test(a))) return none;
     const why = findWhy(cmd, w, args, raw, opts, w !== words);
     if (!why) return none;
+    if (why === SERVER) return { gpu: false, why: '', off: SERVER_OFF };
     if (cpuFlag(args)) return { gpu: false, why: '', off: 'a CPU device flag' };
     if (cudaEnvOff(raw)) return { gpu: false, why: '', off: 'CUDA_VISIBLE_DEVICES set to empty or -1' };
     if (opts.textOff) return { gpu: false, why: '', off: 'CUDA_VISIBLE_DEVICES set to empty or -1' };
@@ -268,12 +288,13 @@ function findWhy(cmd, w, args, raw, opts, viaRunner) {
       if (a === '-m') {
         const mod = py[i + 1];
         if (!mod || NOT_A_MODULE.has(mod) || /^pip\b/.test(mod)) return '';
+        if (SERVER_MODULES.some((re) => re.test(mod))) return SERVER;
         if (GPU_MODULES.some((g) => mod === g || mod.startsWith(`${g}.`))) return `python -m ${mod} (a tool that uses the card)`;
         if (fromFlag) return fromFlag;
         const rel = mod.split('.').join('/');
         for (const cand of [`${rel}.py`, `${rel}/__main__.py`]) {
           const p = isAbsolute(cand) ? cand : join(cwd, cand);
-          const r = scriptUsesCard(p, cwd, deps);
+          const r = inspectScript(p, cwd, deps);
           if (r) return r;
         }
         return '';
@@ -281,9 +302,15 @@ function findWhy(cmd, w, args, raw, opts, viaRunner) {
       if (isFlag(a)) { if (PY_VALUE_FLAGS.has(a)) i += 1; continue; }
       if (fromFlag) return fromFlag;
       if (!/\.pyw?$/i.test(a)) return '';
-      return scriptUsesCard(isAbsolute(a) ? a : resolve(cwd, a), cwd, deps);
+      return inspectScript(isAbsolute(a) ? a : resolve(cwd, a), cwd, deps);
     }
     return fromFlag;
+  }
+  // Servers are not jobs.
+  if (SERVER_TOOLS.has(cmd)) {
+    const subs = SERVER_TOOLS.get(cmd);
+    const sub = args.find((a) => !isFlag(a));
+    if (subs === null || (sub !== undefined && subs.has(sub))) return SERVER;
   }
   // Known tools.
   if (TOOLS.has(cmd)) {
@@ -292,7 +319,6 @@ function findWhy(cmd, w, args, raw, opts, viaRunner) {
     if (subs === null || (sub !== undefined && subs.has(sub))) return `${cmd} is a tool that uses the card`;
     return '';
   }
-  if (cmd === 'webui' || /^webui(?:-user)?$/.test(cmd)) return 'a stable-diffusion web UI (uses the card)';
   if (cmd === 'blender' || cmd === 'ffmpeg' || cmd === 'handbrakecli' || cmd === 'hashcat') return deviceFlag(args);
   // Anything else: an explicit device flag, or CUDA_VISIBLE_DEVICES pointing at a card.
   const f = deviceFlag(args);
