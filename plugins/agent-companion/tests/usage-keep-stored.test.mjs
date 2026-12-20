@@ -238,7 +238,7 @@ test('the count of each part: landings, opus rows, handoff rows and accounts; fe
   assert.deepEqual(kept.map((k) => k.part), ['efficiency.landings']);
   assert.equal(fresh.landings, prior.efficiency.landings);
   assert.deepEqual(fresh.handoff, { rows: 7 }, 'the other parts refresh');
-  assert.equal(keptText(kept), 'landings per repository kept: 2 of 3 source files are gone, stored value of 2026-12-01 (runner version 3); to rebuild it, delete that day\'s stored file');
+  assert.equal(keptText(kept), 'landings per repository kept: 2 of 3 source files are gone, stored value of 2026-12-01 (runner version 3); deleting that day\'s stored file rebuilds it from the files that are left, and the kept figure is lost');
 });
 
 // ------------------------------------------------------------------ scenarios that read records beyond the day's facts --

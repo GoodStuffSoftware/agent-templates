@@ -131,7 +131,7 @@ export function keptWords(e) {
   const gone = e.of !== null ? `${e.gone} of ${e.of} source files are gone` : 'source files are gone';
   const date = e.storedAt ? `stored value of ${e.storedAt}` : 'stored value';
   const ver = e.storedRunner ? ` (runner version ${e.storedRunner})` : '';
-  return `${e.figure} kept: ${gone}, ${date}${ver}; to rebuild it, delete that day's stored file`;
+  return `${e.figure} kept: ${gone}, ${date}${ver}; deleting that day's stored file rebuilds it from the files that are left, and the kept figure is lost`;
 }
 
 /** The line text for the day's report: '' when nothing was kept. */

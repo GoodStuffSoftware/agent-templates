@@ -23,7 +23,7 @@
 //                        to --day or --from/--to, which name the days to compute); otherwise none
 //   --day D | --from D --to D   compute these days only (not limited to the default per-run count)
 //   --scenario A,B       restrict to these scenario ids (a dry look: nothing is persisted)
-//   --force              recompute days whose inputs are unchanged (not always byte-identical: the efficiency landings read git as it is now, and a commit landed since can change them). A part the report says is kept is not rebuilt by --force: delete that day's stored file (under state/usage-analysis) to rebuild it
+//   --force              recompute days whose inputs are unchanged (not always byte-identical: the efficiency landings read git as it is now, and a commit landed since can change them). A part the report says is kept is not rebuilt by --force: delete that day's stored file (under state/usage-analysis) to rebuild it from the sources that are left; the kept figure is lost
 //   --dry-run            compute, write nothing at all under --root: no transcript scan (so no scan state and no facts), no lock,
 //                        no status, no reports; it analyses the facts already on disk
 //   --no-scan            skip the transcript scan (analyse the facts already on disk)
