@@ -24,6 +24,9 @@
 // After stop() the step in progress makes no new contact except resuming (no pause, no top-up, no further reading), so stop()
 // takes at most: the contact in progress (callMs, or pauseCallMs for a suspend) + two resume rounds of pauseCallMs for each
 // resume function. With the default limits and two resume functions that is 20 s + 2 x 2 x 20 s = 100 s; usually far less.
+// The side file lease-<id>.gpu carries `entries`: [{pid, start}] every process frozen and not yet resumed. It is written BEFORE
+// a suspend call (listing what is about to be frozen), so a wrapper killed hard at any moment leaves a file that names every
+// process that may be frozen. When that write fails, nothing is frozen and the pause counts as failed.
 // Nothing is thrown to the caller; any error is logged once and the next reading tries again.
 
 import fs from 'node:fs';
@@ -73,6 +76,7 @@ export function createGpuRun(opts = {}) {
   const leave = new Set(); // entries refused by a suspend: paused by someone else, never ours to touch
   let chain = Promise.resolve();
   let paused = []; // entries we suspended and have not resumed, in the order suspended
+  let pending = []; // entries a suspend call in progress is about to freeze (on disk before the call)
   let frozenSince = null;
   let frozenMs = 0;
   let retryAt = 0;
@@ -93,16 +97,26 @@ export function createGpuRun(opts = {}) {
 
   const phase = () => (paused.length ? 'paused' : 'running');
   const frozenNow = (t) => frozenMs + (frozenSince === null ? 0 : Math.max(0, t - frozenSince));
+  // Every process this code has frozen and not resumed, plus the ones a suspend call in progress is about to freeze (listed on
+  // disk BEFORE the call, so a wrapper killed hard at any moment leaves a file that names everything that may be frozen).
+  const heldEntries = () => {
+    const seen = new Set();
+    const out = [];
+    for (const e of [...paused, ...pending]) { if (!seen.has(idOf(e))) { seen.add(idOf(e)); out.push({ pid: e.pid, start: e.start ?? null }); } }
+    return out;
+  };
 
+  /** Writes the side file (on a change, and at most every writeEveryMs otherwise). False when it was due and could not be written. */
   function writeSide(force = false) {
-    if (!o.dir || o.leaseId == null) return;
+    if (!o.dir || o.leaseId == null) return true;
     const t = now();
+    const entries = heldEntries();
     const body = {
       v: 1, at: t, phase: phase(), program: ys.program ?? null, text, pausedSince: frozenSince,
-      pausedMs: Math.round(frozenNow(t)), memMb: Math.round(memMb), peakMb: Math.round(peakMb), undeclared,
+      pausedMs: Math.round(frozenNow(t)), memMb: Math.round(memMb), peakMb: Math.round(peakMb), undeclared, entries,
     };
-    const sig = [body.phase, body.program, body.text, body.undeclared, body.pausedSince].join('|');
-    if (!force && sig === lastWrite.sig && t - lastWrite.at < c.writeEveryMs) return;
+    const sig = [body.phase, body.program, body.text, body.undeclared, body.pausedSince, entries.map(idOf).join(',')].join('|');
+    if (!force && sig === lastWrite.sig && t - lastWrite.at < c.writeEveryMs) return true;
     const file = sideFile(o.dir, o.leaseId);
     const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     try {
@@ -110,9 +124,11 @@ export function createGpuRun(opts = {}) {
       fs.writeFileSync(tmp, JSON.stringify(body));
       fs.renameSync(tmp, file);
       lastWrite = { at: t, sig };
+      return true;
     } catch (err) {
       try { fs.rmSync(tmp, { force: true }); } catch { /* none */ }
       sayOnce(failText('the side file could not be written', err));
+      return false;
     }
   }
 
@@ -163,7 +179,10 @@ export function createGpuRun(opts = {}) {
    * Returns {failed, got, unanswered}: unanswered = the entries to resume right away (all of them when there was no answer).
    */
   async function suspendBatch(fresh) {
+    pending = fresh;
+    if (!writeSide(true)) { pending = []; return { failed: true, got: 0, unanswered: [] }; } // the list could not be put on disk: nothing is frozen
     const rows = await bounded('the pause failed', () => o.suspend(fresh), c.pauseCallMs, (late) => lateSuspend(fresh, late));
+    pending = [];
     if (!Array.isArray(rows)) {
       fresh.forEach(addPaused);
       markFrozen(now());

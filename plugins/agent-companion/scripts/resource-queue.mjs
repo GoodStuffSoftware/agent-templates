@@ -39,6 +39,7 @@ import {
 } from './lib/resource-rules.mjs';
 import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason, endProcessesOnce } from './lib/win-proc.mjs';
 import { askGpu } from './lib/gpu-ask.mjs';
+import { startGpuWire } from './lib/gpu-wire.mjs';
 import { createRunControl, cancelMessage, ctlFile, CONTROL_SIDE_EXTS, CANCEL_WAIT_MAX_MS, isNameableSpared } from './lib/run-control.mjs';
 import { collectJobsReport, formatJobs, JOB_ROWS_DEFAULT } from './lib/lease-jobs.mjs';
 import { readTree } from './lib/reaper.mjs';
@@ -597,6 +598,7 @@ export async function runUnderQueue({
     return Array.isArray(rows) ? rows : defaultReapTable();
   };
   let control = null;
+  let gpuWire = null; // the pause controller of a graphics-card job (lib/gpu-wire.mjs), made once the command is running
   let leaseStartedAt = 0; let leaseLabel = label;
   const sideFiles = () => (leased && lease.dir && lease.id ? CONTROL_SIDE_EXTS.flatMap((x) => [join(lease.dir, `lease-${lease.id}${x}`), join(lease.dir, `lease-${lease.id}${x}.tmp`)]) : []);
   if (leased && !lease.bound && lease.dir && lease.id) {
@@ -645,6 +647,7 @@ export async function runUnderQueue({
   };
   const controlEnd = () => { // the very end: the files the control and its requests left (the ledger removes them too; either is enough)
     try { control?.stop(); } catch { /* best effort */ }
+    try { gpuWire?.cleanup(); } catch { /* best effort */ }
     for (const f of sideFiles()) { try { unlinkSync(f); } catch { /* gone */ } }
   };
   // How a cancelled job ended, written to the queue folder BEFORE the lease goes (the page reads the lease gone, then looks for this).
@@ -702,7 +705,9 @@ export async function runUnderQueue({
     return e.code === 'EACCES' ? 126 : 127;
   }
   let childEnded = false; // a throw while the command still runs must not let it outlive its lease
+  let signalled = false; // a signal was passed on to the command: it is ended, not started again
   try {
+    gpuWire = startGpuWire({ io, platform: io.platform ?? process.platform, lease, nestedIn, declared: Boolean(request?.resources?.gpu), key: gpuKey, needMb: gpuMemMb, sampler, getControl: () => control, err });
     // The probe tick, shared by both drivers below. With the native sampler its table is the wrapper's shared
     // snapshot (one per tick), else sampleTree's own default (PowerShell). Windows parent links from msys stay
     // on `ps -a -l` (msysLinks) while the job tree (leg B) is not in use.
@@ -718,7 +723,7 @@ export async function runUnderQueue({
       if (!s) return; // unreadable: leave the sidecar alone, the lease reads "unknown", never "idle"
       if (s.ev && typeof s.ev === 'object' && !jr && sampler.job) s.ev.job = `off (${jobWhy()})`; // the fallback reason, as the replay record shows it
       probePrev = s;
-      if (s.active) probeActiveAt = s.at;
+      if (s.active || gpuWire?.paused()) probeActiveAt = s.at; // a paused job is waiting for the card, not idle
       lease.recordActivity(s.at, probeActiveAt, s.ev);
     };
     const sampleMs = io.probeMs ?? (ruleOf(rulesNow, 'idle') ?? {}).sampleMs ?? 30_000;
@@ -757,6 +762,7 @@ export async function runUnderQueue({
     }
 
     const fwd = (sig) => () => {
+      signalled = true;
       try { child.kill(sig); } catch { /* gone */ }
       if (!abort.timer) {
         abort.timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 5000);
@@ -777,10 +783,12 @@ export async function runUnderQueue({
     clearInterval(probeTimer);
     stopped = true;
     clearTimeout(reapTimer);
+    await gpuWire?.finish({ ending: Boolean(control?.cancelled) || signalled }); // before the lease is released and the helper closes
     // A cancel waits here until a fresh reading shows no process of the job left: the job meter and the helper stay up for it,
     // and the lease is released only after it. The forwarders to the dead child go first: a signal now ends the wrapper (waitForControl).
     if (control?.cancelled) for (const [s, h] of handlers) process.off(s, h); // an untouched job keeps them as before
     await controlDone();
+    await gpuWire?.thaw(); // a program the clean-up spared is not left frozen
     // jobReap: one last job read and one last tick record before the helper closes, so a daemon started since the last
     // tick is a reap target too. Best effort; without it the record is as of the last tick.
     if (sampler.job && rulesNow?.cpu?.jobReap === true && lease && !lease.off && !lease.released) {
@@ -804,7 +812,9 @@ export async function runUnderQueue({
     controlEnd();
     return wasCancelled ? cancelRunExit(cancelAt, err) : code;
   } catch (e) { // a throw: the same rule as every other way out; the lease stays until a cancelled job's processes are gone
+    await gpuWire?.finish({ ending: Boolean(control?.cancelled) || signalled });
     await controlDone();
+    await gpuWire?.thaw();
     await readSpared();
     writeCancelRecord(); // a throw after a cancel: the ledger's exit hook releases the lease later, so the record goes first
     if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the Slow down limit does not outlive the wrapper
