@@ -1,7 +1,5 @@
 // Covers the worktree memory-scope resolution bug fix:
-// hooks/lib/memory-index.mjs's encodeProjectDir()/resolveMemoryScopeDir(),
-// their use in buildMemoryNudge()/buildMemoryBrief() (hooks/lib/memory-brief.mjs),
-// and the spawn-guard.mjs telemetry observability that rides on the same facts.
+// hooks/lib/memory-index.mjs encodeProjectDir() and resolveMemoryScopeDir().
 //
 // Real git repos/worktrees are created under a temp dir for the worktree
 // cases — a fake .git file would not exercise `git rev-parse
@@ -13,13 +11,12 @@ import assert from 'node:assert/strict';
 import {
   mkdirSync, writeFileSync, existsSync, rmSync, symlinkSync,
 } from 'node:fs';
-import { join, dirname, delimiter } from 'node:path';
+import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
-  makeFixture, runHook, readJsonl, assertNotRealHome,
+  makeFixture, assertNotRealHome,
 } from './helpers.mjs';
 import { encodeProjectDir, resolveMemoryScopeDir } from '../hooks/lib/memory-index.mjs';
-import { buildMemoryNudge } from '../hooks/lib/memory-brief.mjs';
 import { cleanGitEnv } from '../scripts/lib/git-env.mjs';
 
 function git(args, cwd) {
@@ -205,128 +202,6 @@ test('resolveMemoryScopeDir(): autoMemoryDirectory from cwd .claude/settings.jso
   }
 });
 
-test('buildMemoryNudge(): from a worktree cwd, reports the MAIN repo\'s file count as "here", not zero', () => {
-  const { dir, stateDir, cleanup } = makeFixture();
-  try {
-    const { repoRoot, worktreeDir } = makeRepoWithWorktree(dir);
-    const memRoot = join(dir, 'mem-root');
-    makeMemoryStore(memRoot, encodeProjectDir(repoRoot), 7);
-    makeMemoryStore(memRoot, 'some-other-project', 3);
-
-    const dataDirPath = join(stateDir, 'data');
-    mkdirSync(dataDirPath, { recursive: true });
-
-    const { text, facts } = buildMemoryNudge({
-      cwd: worktreeDir,
-      root: memRoot,
-      dataDirPath,
-      repoEnabled: false, // isolate the user-scope count being tested
-    });
-
-    assert.equal(facts.hereCount, 7, 'must report the MAIN repo\'s 7 files, not the empty worktree store\'s 0');
-    assert.equal(facts.hereSource, 'worktree-main');
-    assert.equal(facts.otherCount, 1);
-    assert.equal(facts.attached, true);
-    assert.match(text, /user 7 here, 1 elsewhere/);
-  } finally {
-    cleanup();
-  }
-});
-
-test('buildMemoryNudge(): ordinary (non-worktree) cwd is unaffected by this fix', () => {
-  const { dir, stateDir, cleanup } = makeFixture();
-  try {
-    const repoRoot = makePlainRepo(dir);
-    const memRoot = join(dir, 'mem-root');
-    makeMemoryStore(memRoot, encodeProjectDir(repoRoot), 4);
-
-    const dataDirPath = join(stateDir, 'data');
-    mkdirSync(dataDirPath, { recursive: true });
-
-    const { facts } = buildMemoryNudge({
-      cwd: repoRoot, root: memRoot, dataDirPath, repoEnabled: false,
-    });
-    assert.equal(facts.hereCount, 4);
-    assert.equal(facts.hereSource, 'literal');
-  } finally {
-    cleanup();
-  }
-});
-
-// --- End-to-end through the actual hook, so the observability half (the
-// spawn-telemetry facts) is covered too, not just the pure functions.
-test('spawn-guard.mjs: worktree spawn telemetry records the MAIN repo\'s here-count and "worktree-main" as the source', () => {
-  const { dir, stateDir, cleanup } = makeFixture();
-  try {
-    const { repoRoot, worktreeDir } = makeRepoWithWorktree(dir);
-    const memRoot = join(dir, 'mem-root');
-    makeMemoryStore(memRoot, encodeProjectDir(repoRoot), 6);
-
-    const pluginDataDir = join(dir, '.claude', 'plugins', 'data', 'agent-companion-x');
-    const payload = {
-      session_id: 'sess-memscope-1',
-      agent_type: 'main',
-      cwd: worktreeDir,
-      tool_input: {
-        subagent_type: 'general-purpose',
-        prompt: 'WEIGHT: 2\ndo the thing',
-      },
-    };
-    const res = runHook('hooks/spawn-guard.mjs', payload, {
-      env: {
-        CLAUDE_PLUGIN_DATA: pluginDataDir,
-        AGENT_COMPANION_MEMORY_ROOT: memRoot,
-        CLAUDE_PLUGIN_OPTION_MEMORY_SEARCH: 'true',
-        CLAUDE_PLUGIN_OPTION_MEMORY_BRIEF: 'true',
-        CLAUDE_PLUGIN_OPTION_MEMORY_SEARCH_REPO: 'false',
-        CLAUDE_PLUGIN_OPTION_WARRANT_REQUIRED: 'false',
-      },
-    });
-    assert.equal(res.status, 0, `spawn-guard exited ${res.status}: ${res.stderr}`);
-
-    const rows = readJsonl(join(stateDir, 'telemetry', 'spawns.jsonl'));
-    assert.equal(rows.length, 1);
-    const row = rows[0];
-
-    assert.equal(row.memory_addition_mode, 'nudge');
-    assert.equal(row.memory_addition_attached, true);
-    assert.equal(row.memory_addition_here_count, 6, 'telemetry must show the MAIN repo\'s count');
-    assert.equal(row.memory_addition_here_source, 'worktree-main');
-
-    // The prompt actually sent to the subagent carries the nudge too — the
-    // telemetry facts and the delivered text must agree.
-    const updatedPrompt = res.json?.hookSpecificOutput?.updatedInput?.prompt || '';
-    assert.match(updatedPrompt, /user 6 here/);
-  } finally {
-    cleanup();
-  }
-});
-
-test('spawn-guard.mjs: memory feature off -> memory_addition_* fields are all null (not false/0)', () => {
-  const { dir, stateDir, cleanup } = makeFixture();
-  try {
-    const payload = {
-      session_id: 'sess-memscope-2',
-      agent_type: 'main',
-      cwd: dir,
-      tool_input: { subagent_type: 'general-purpose', prompt: 'plain spawn' },
-    };
-    const res = runHook('hooks/spawn-guard.mjs', payload, {
-      env: { CLAUDE_PLUGIN_DATA: join(dir, '.claude', 'plugins', 'data', 'agent-companion-x') },
-    });
-    assert.equal(res.status, 0);
-    const rows = readJsonl(join(stateDir, 'telemetry', 'spawns.jsonl'));
-    assert.equal(rows.length, 1);
-    const row = rows[0];
-    assert.equal(row.memory_addition_mode, null);
-    assert.equal(row.memory_addition_attached, null);
-    assert.equal(row.memory_addition_here_count, null);
-    assert.equal(row.memory_addition_here_source, null);
-  } finally {
-    cleanup();
-  }
-});
-
 // --- Production concern: the git-timeout fallback must degrade SAFELY -----
 //
 // Under load, the git subprocess in mainWorktreeDir() can miss its 2 s
@@ -427,12 +302,6 @@ for (const [name, build] of Object.entries(LAYOUTS)) {
       assert.equal(scope.source, 'literal');
       assert.equal(scope.dir, encodeProjectDir(cwd));
       assert.ok(calls >= 1, 'an unusual `.git`-file layout still asks git first, as 0.29.1 did');
-
-      // And the delivered nudge says "4 here", as before.
-      const dataDirPath = join(dir, 'data');
-      mkdirSync(dataDirPath, { recursive: true });
-      const { text } = buildMemoryNudge({ cwd, root: memRoot, dataDirPath, repoEnabled: false, gitRunner: GIT_FAILS });
-      assert.match(text, /user 4 here, 0 elsewhere/);
     } finally {
       cleanup();
     }
@@ -495,73 +364,6 @@ test('resolveMemoryScopeDir(): the same worktree without the junction resolves f
     makeMemoryStore(memRoot, encodeProjectDir(other.wt), 1);
     const s2 = resolveMemoryScopeDir({ cwd: other.wt, root: memRoot, gitRunner: GIT_FAILS });
     assert.equal(s2.source, 'literal');
-  } finally {
-    cleanup();
-  }
-});
-
-test('buildMemoryNudge(): worktree-unresolved is said in the text, never delivered as "0 here"', () => {
-  const { dir, stateDir, cleanup } = makeFixture();
-  try {
-    const { main, wt } = fakeLinkedWorktree(dir, { gitdirVia: 'alias' });
-    const memRoot = join(dir, 'mem-root');
-    makeMemoryStore(memRoot, encodeProjectDir(main), 5);
-    mkdirSync(join(memRoot, encodeProjectDir(wt), 'memory'), { recursive: true });
-    const dataDirPath = join(stateDir, 'data');
-    mkdirSync(dataDirPath, { recursive: true });
-
-    const { text, facts } = buildMemoryNudge({
-      cwd: wt, root: memRoot, dataDirPath, repoEnabled: false, gitRunner: GIT_FAILS,
-    });
-    assert.equal(facts.hereSource, 'worktree-unresolved');
-    assert.equal(facts.hereProject, null);
-    assert.match(text, /memory scope unresolved \(git unavailable\); this worktree's memory not loaded; user 1 elsewhere/);
-    assert.doesNotMatch(text, /\b0 here\b/);
-  } finally {
-    cleanup();
-  }
-});
-
-// PATH with every directory that holds a git executable removed, under the
-// same key the environment already uses (Windows spells it "Path").
-function pathWithoutGit() {
-  const key = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') || 'PATH';
-  const kept = String(process.env[key] || '').split(delimiter).filter((d) => d
-    && !existsSync(join(d, 'git.exe')) && !existsSync(join(d, 'git')) && !existsSync(join(d, 'git.cmd')));
-  return { [key]: kept.join(delimiter) };
-}
-
-test('spawn-guard.mjs end to end, git off PATH: an unresolvable worktree delivers the unresolved message and records "worktree-unresolved"', () => {
-  const { dir, stateDir, cleanup } = makeFixture();
-  try {
-    const { main, wt } = fakeLinkedWorktree(dir, { gitdirVia: 'alias' });
-    const memRoot = join(dir, 'mem-root');
-    makeMemoryStore(memRoot, encodeProjectDir(main), 6);
-    makeMemoryStore(memRoot, 'some-other-project', 2);
-
-    const res = runHook('hooks/spawn-guard.mjs', {
-      session_id: 'sess-memscope-unresolved',
-      agent_type: 'main',
-      cwd: wt,
-      tool_input: { subagent_type: 'general-purpose', prompt: 'WEIGHT: 2\ndo the thing' },
-    }, {
-      env: {
-        ...pathWithoutGit(),
-        CLAUDE_PLUGIN_DATA: join(dir, '.claude', 'plugins', 'data', 'agent-companion-x'),
-        AGENT_COMPANION_MEMORY_ROOT: memRoot,
-        CLAUDE_PLUGIN_OPTION_MEMORY_SEARCH: 'true',
-        CLAUDE_PLUGIN_OPTION_MEMORY_BRIEF: 'true',
-        CLAUDE_PLUGIN_OPTION_MEMORY_SEARCH_REPO: 'false',
-        CLAUDE_PLUGIN_OPTION_WARRANT_REQUIRED: 'false',
-      },
-    });
-    assert.equal(res.status, 0, `spawn-guard exited ${res.status}: ${res.stderr}`);
-    const [row] = readJsonl(join(stateDir, 'telemetry', 'spawns.jsonl'));
-    assert.equal(row.memory_addition_here_source, 'worktree-unresolved');
-    assert.equal(row.memory_addition_attached, true);
-    const prompt = res.json?.hookSpecificOutput?.updatedInput?.prompt || '';
-    assert.match(prompt, /memory scope unresolved \(git unavailable\); this worktree's memory not loaded; user 2 elsewhere/);
-    assert.doesNotMatch(prompt, /\b0 here\b/);
   } finally {
     cleanup();
   }

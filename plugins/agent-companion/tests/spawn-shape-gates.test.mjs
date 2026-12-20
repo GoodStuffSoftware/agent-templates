@@ -352,7 +352,7 @@ test('gate3: naming the spawn suppresses it even without isolation, and it can b
   }
 });
 
-test('regression: fit-autofill + premium warrant + memory nudge + gates all coexist behind exactly one updatedInput', () => {
+test('regression: fit-autofill + premium warrant + gates all coexist behind exactly one updatedInput', () => {
   const { dir, stateDir, cleanup } = makeFixture();
   try {
     const payload = {
@@ -369,9 +369,6 @@ test('regression: fit-autofill + premium warrant + memory nudge + gates all coex
     const res = runHook('hooks/spawn-guard.mjs', payload, {
       env: {
         ...baseEnv(dir),
-        CLAUDE_PLUGIN_OPTION_MEMORY_SEARCH: 'true',
-        CLAUDE_PLUGIN_OPTION_MEMORY_BRIEF: 'true',
-        CLAUDE_PLUGIN_OPTION_MEMORY_SEARCH_REPO: 'false',
       },
     });
     assert.equal(res.status, 0, `exited ${res.status}: ${res.stderr}`);
@@ -389,7 +386,6 @@ test('regression: fit-autofill + premium warrant + memory nudge + gates all coex
     const row = readJsonl(join(stateDir, 'telemetry', 'spawns.jsonl'))[0];
     assert.equal(row.model_autofilled, true);
     assert.equal(row.declared_weight, 5);
-    assert.equal(row.memory_addition_mode, 'nudge', 'memory nudge must still run alongside the gates');
     // The unnamed, unisolated spawn is backgrounded by the foreground fix (0.31.36), then named by
     // namegate, so gate3 no longer fires: every fix rides the same single updatedInput.
     assert.equal(out.updatedInput.run_in_background, true);

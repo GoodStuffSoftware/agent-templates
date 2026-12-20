@@ -1,13 +1,12 @@
-// Token bleed guard, phase 2: the new-file tripwire (hooks/scope-tripwire.mjs) and the redo
-// alert (hooks/lib/redo-alert.mjs, spawn-guard.mjs, advisory-b.mjs ledger rows).
+// Token bleed guard, phase 2: the new-file tripwire (hooks/scope-tripwire.mjs) and the brief
+// matching helpers (hooks/lib/brief-match.mjs).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, utimesSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { makeFixture, runHook, decisionOf, readJsonl } from './helpers.mjs';
+import { makeFixture, runHook, decisionOf } from './helpers.mjs';
 import { briefSketch, sketchSimilarity, briefBody, firstUserText } from '../hooks/lib/brief-match.mjs';
-import { redoNote, REDO_NOTE } from '../hooks/lib/redo-alert.mjs';
 import { LOOKUP_DENY_REASON, WRITER_DENY_REASON, isNamedOrExempt } from '../hooks/lib/scope-tripwire.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
@@ -245,137 +244,5 @@ test('briefBody drops the plugin\'s appended text and the declaration lines; fir
     const { file } = helperTranscript(dir, 'hello brief', 'f1');
     assert.equal(firstUserText(file), 'hello brief');
     assert.equal(firstUserText(join(dir, 'missing.jsonl')), '');
-  } finally { cleanup(); }
-});
-
-// --- Redo alert -----------------------------------------------------------------------
-
-// One helper that ran and stopped: its transcript plus the SubagentStop hook, which writes the ledger row.
-function runHelper(dir, brief, agentId, status, sid = SID) {
-  const { lead } = helperTranscript(dir, brief, agentId, sid);
-  const r = runHook('hooks/advisory-b.mjs', {
-    session_id: sid, agent_id: agentId, agent_type: 'agent-companion:ac-sonnet-high', transcript_path: lead,
-    last_assistant_message: status ? `STATUS: ${status}\nthe rest` : 'no status line',
-  }, { args: ['--event', 'worker-stop'] });
-  assert.equal(r.status, 0, r.stderr);
-}
-
-function ledgerRows(stateDir, sid = SID) {
-  const f = join(stateDir, 'state', 'worker-ledger', `${sid}.jsonl`);
-  return readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-}
-
-test('ledger: a stop row carries the brief sketch and TYPE next to the STATUS word', () => {
-  const { dir, stateDir, cleanup } = makeFixture();
-  try {
-    runHelper(dir, BRIEF_A, 'h1', 'partial');
-    const [row] = ledgerRows(stateDir);
-    assert.equal(row.ev, 'stop');
-    assert.equal(row.status, 'partial');
-    assert.equal(row.bty, 'bounded-feature');
-    assert.ok(Array.isArray(row.bfp) && row.bfp.length > 20 && row.bfp.every((h) => /^[0-9a-f]{7}$/.test(h)));
-    assert.ok(!JSON.stringify(row).includes('uploader'), 'the row holds hashes, never brief text');
-  } finally { cleanup(); }
-});
-
-function spawn(dir, prompt, sid = 'lead-sess-2') {
-  return runHook('hooks/spawn-guard.mjs', {
-    session_id: sid, cwd: dir,
-    tool_input: { subagent_type: 'agent-companion:ac-sonnet-high', model: 'sonnet', description: 'x', prompt },
-  });
-}
-const noteIn = (r) => String(r.json?.hookSpecificOutput?.additionalContext || '').includes(REDO_NOTE);
-
-test('redo alert: two earlier runs (one partial), spawned a third time with a re-sent brief, gets the note; one partial run does not', () => {
-  const { dir, stateDir, cleanup } = makeFixture();
-  try {
-    runHelper(dir, BRIEF_A, 'h1', 'partial');
-    assert.ok(!noteIn(spawn(dir, BRIEF_A_RESENT)), 'one partial run is a normal handoff');
-    runHelper(dir, BRIEF_A, 'h1b', 'partial');
-    const r = spawn(dir, BRIEF_A_RESENT);
-    assert.equal(r.status, 0, r.stderr);
-    assert.notEqual(decisionOf(r.json), 'deny', r.stdout);
-    assert.ok(noteIn(r), r.stdout);
-    assert.equal(REDO_NOTE, 'third attempt at this task: re-brief it or move it up a rung instead of retrying');
-    // One telemetry row per time the note goes out (0.31.35), and none for the silent spawn before it.
-    const rows = readJsonl(join(stateDir, 'telemetry', 'denials.jsonl')).filter((d) => d.guard === 'redo-alert');
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0].outcome, 'note');
-    assert.equal(rows[0].session_id, 'lead-sess-2');
-    assert.match(rows[0].detail, /^2 earlier close matches, TYPE bounded-feature, spawn agent-companion:ac-sonnet-high/);
-    assert.equal(rows[0].agent_id, undefined, 'a lead spawn carries no agent_id');
-  } finally { cleanup(); }
-});
-
-test('redo alert: distinct tasks of the same type and boilerplate never match', () => {
-  const { dir, cleanup } = makeFixture();
-  try {
-    runHelper(dir, BRIEF_A, 'h1', 'partial');
-    runHelper(dir, BRIEF_B, 'h2', 'partial');
-    assert.ok(!noteIn(spawn(dir, BRIEF_C)), 'C vs A+B');
-    runHelper(dir, BRIEF_B, 'h3', 'partial');
-    assert.ok(noteIn(spawn(dir, BRIEF_B.replace('three cases', 'four cases'))), 'control: a lightly edited B matches the two B runs');
-  } finally { cleanup(); }
-});
-
-test('redo alert: a finished task is not a redo once; run twice it is (any status), across sessions', () => {
-  const { dir, cleanup } = makeFixture();
-  try {
-    runHelper(dir, BRIEF_B, 'h1', 'done');
-    assert.ok(!noteIn(spawn(dir, BRIEF_B)), 'one done run');
-    runHelper(dir, BRIEF_B, 'h2', 'blocked', 'lead-sess-other'); // a different lead session
-    assert.ok(noteIn(spawn(dir, BRIEF_B)), 'two earlier runs');
-    // A helper continued with the same agent id is the same run, not a second one.
-  } finally { cleanup(); }
-});
-
-test('redo alert: not for a review (it quotes the writer brief), a different TYPE, a run older than 24 hours, a helper\'s own spawn, or option off', () => {
-  const { dir, stateDir, cleanup } = makeFixture();
-  try {
-    runHelper(dir, BRIEF_A, 'h1', 'partial');
-    runHelper(dir, BRIEF_A, 'h1b', 'partial');
-    const review =`TYPE: code-review\nROLE: reviewer\n\nReview this change against the brief below.\n\n${BRIEF_A}`;
-    assert.ok(!noteIn(spawn(dir, review)), 'review');
-    assert.ok(!noteIn(spawn(dir, BRIEF_A_RESENT.replace('TYPE: bounded-feature', 'TYPE: integration'))), 'other type');
-    const sub = runHook('hooks/spawn-guard.mjs', {
-      session_id: 'lead-sess-2', agent_id: 'sub9', agent_type: 'agent-companion:ac-sonnet-high', cwd: dir,
-      tool_input: { subagent_type: 'agent-companion:ac-sonnet-high', model: 'sonnet', description: 'x', prompt: BRIEF_A_RESENT },
-    });
-    assert.ok(!noteIn(sub), 'a helper spawning');
-    const off = runHook('hooks/spawn-guard.mjs', {
-      session_id: 'lead-sess-2', cwd: dir,
-      tool_input: { subagent_type: 'agent-companion:ac-sonnet-high', model: 'sonnet', description: 'x', prompt: BRIEF_A_RESENT },
-    }, { env: { CLAUDE_PLUGIN_OPTION_REDO_ALERT: 'false' } });
-    assert.ok(!noteIn(off), 'option off');
-    assert.ok(noteIn(spawn(dir, BRIEF_A_RESENT)), 'control: the same spawn with the option on');
-    // Age the ledger past 24 hours: file mtime and the row's own time.
-    const f = join(stateDir, 'state', 'worker-ledger', `${SID}.jsonl`);
-    const old = new Date(Date.now() - 30 * 3600 * 1000);
-    writeFileSync(f, readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.stringify({ ...JSON.parse(l), at: old.toISOString() })).join('\n') + '\n');
-    utimesSync(f, old, old);
-    assert.ok(!noteIn(spawn(dir, BRIEF_A_RESENT)), 'older than 24 hours');
-  } finally { cleanup(); }
-});
-
-test('redoNote: pure check over a ledger directory', () => {
-  const { stateDir, cleanup } = makeFixture();
-  try {
-    const dir = join(stateDir, 'state', 'worker-ledger');
-    mkdirSync(dir, { recursive: true });
-    const sk = briefSketch(BRIEF_A);
-    const row = (id, status, extra = {}) => JSON.stringify({ at: new Date().toISOString(), ev: 'stop', agent_id: id, bfp: sk, bty: 'bounded-feature', status, ...extra });
-    writeFileSync(join(dir, 's1.jsonl'), `${row('x1', 'done')}\n`);
-    assert.equal(redoNote(BRIEF_A_RESENT), null);
-    writeFileSync(join(dir, 's1.jsonl'), `${row('x1', 'partial')}\n`);
-    assert.equal(redoNote(BRIEF_A_RESENT), null);
-    writeFileSync(join(dir, 's1.jsonl'), `${row('x1', 'partial')}\n${row('x2', 'partial')}\n`);
-    assert.equal(redoNote(BRIEF_A_RESENT), REDO_NOTE);
-    // The same agent id twice is one run.
-    writeFileSync(join(dir, 's1.jsonl'), `${row('x1', 'done')}\n${row('x1', 'done')}\n`);
-    assert.equal(redoNote(BRIEF_A_RESENT), null);
-    writeFileSync(join(dir, 's1.jsonl'), `${row('x1', 'done')}\n${row('x2', null)}\n`);
-    assert.equal(redoNote(BRIEF_A_RESENT), REDO_NOTE);
-    assert.equal(redoNote('too short'), null);
-    assert.equal(readdirSync(dir).length, 1);
   } finally { cleanup(); }
 });

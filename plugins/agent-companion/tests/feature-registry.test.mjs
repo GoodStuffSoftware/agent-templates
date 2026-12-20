@@ -54,14 +54,14 @@ test('no entry lists a hook script or an option that does not exist', () => {
 // The features of the 0.35.0 metric review (plan section 1) that are still in the registry, plus the split-out window_check. The review had 35;
 // 0.36.18 removed four of them (memory_budget, compact_floor, mcp_failure, status_checks).
 const REVIEWED = ['api_budget', 'artifact_watch', 'capacity_probe', 'checkpoint', 'coordinator_gate', 'daily_ops', 'git_brief', 'keep_warm',
-  'knowledge_capture', 'knowledge_check', 'ladder_check', 'memory_brief', 'memory_vault', 'namegate', 'plan_allowance',
-  'poll_guard', 'pr_wait', 'project_tier', 'question_dialog', 'read_cap', 'redo_alert', 'resource_gate', 'resume_guard', 'routine_pins', 'runaway',
+  'knowledge_capture', 'knowledge_check', 'ladder_check', 'memory_vault', 'namegate', 'plan_allowance',
+  'poll_guard', 'pr_wait', 'project_tier', 'question_dialog', 'read_cap', 'resource_gate', 'resume_guard', 'routine_pins', 'runaway',
   'scout_surface', 'self_review_parity', 'self_update', 'session_signals', 'struggle_detector', 'telemetry'];
 // Holdout features whose arm cannot be assigned yet (listed in the leg report): their metric is declared, the holdout is not.
-const NO_ARM_YET = ['memory_brief', 'plan_allowance', 'session_signals'];
+const NO_ARM_YET = ['plan_allowance', 'session_signals'];
 
 test('every reviewed feature still in the registry has a metric spec or a proposed mark', () => {
-  assert.equal(REVIEWED.length, 31);
+  assert.equal(REVIEWED.length, 29);
   const missing = [];
   for (const id of REVIEWED) {
     const e = entryById(id);
@@ -106,7 +106,7 @@ test('every holdout differs from its option default; the holdout set is as decla
   assert.deepEqual(registryProblems(REGISTRY, { defaults: decl }), []);
   const held = REGISTRY.filter((e) => e.holdout).map((e) => e.id).sort();
   for (const id of held) assert.ok(decl.has(id), `${id}: the held-out option must exist in the manifest`);
-  for (const id of ['checkpoint', 'git_brief', 'knowledge_capture', 'knowledge_check', 'poll_guard', 'question_dialog', 'redo_alert', 'self_review_parity', 'struggle_detector']) {
+  for (const id of ['checkpoint', 'git_brief', 'knowledge_capture', 'knowledge_check', 'poll_guard', 'question_dialog', 'self_review_parity', 'struggle_detector']) {
     assert.ok(held.includes(id), `${id} has a holdout`);
     assert.ok(entryById(id).holdout.outcome, `${id} has an outcome`);
   }
@@ -235,7 +235,7 @@ test('shippedOff exempts only the equals-default check', () => {
 // ---- 0.36.18: the four removed features --------------------------------------------------------------------------
 
 test('removed features: gone from the registry, kept as retired ids, and nothing else claims their hooks', () => {
-  assert.deepEqual(RETIRED_FEATURES.map((e) => e.id).sort(), ['code_graph', 'compact_floor', 'mcp_failure', 'memory_budget', 'status_checks']);
+  assert.deepEqual(RETIRED_FEATURES.map((e) => e.id).sort(), ['code_graph', 'compact_floor', 'mcp_failure', 'memory_brief', 'memory_budget', 'redo_alert', 'status_checks', 'writer_split']);
   for (const e of RETIRED_FEATURES) {
     assert.equal(entryById(e.id), null, `${e.id} is not a current feature`);
     assert.ok(isRetiredFeature(e.id), e.id);

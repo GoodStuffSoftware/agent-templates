@@ -121,7 +121,7 @@ try {
     gate1Applicable, gate1Exempt, gate1Mode, gate2Fired, gate4Applicable, gate3Fired, gateMessage,
   } = memoryAndShapeGatesOut;
   let {
-    memoryAddition, memoryFacts, selfReviewSuffix, gate1Action, gate4Action, namegateName,
+    selfReviewSuffix, gate1Action, gate4Action, namegateName,
   } = memoryAndShapeGatesOut;
   ({ updatedInput } = memoryAndShapeGatesOut);
   const fitAndParityOut = fitAndParity({
@@ -170,7 +170,7 @@ try {
     declaredConsequence, declaredTypeRaw, declaredType, declaredRole, route, fit, routeLabel,
     parityFloorLabel, routed, writer, writerInferred, selfReviewSpawn, reviewBySubagent, selfReviewExpected,
     selfReviewInjected, pinned, pin, pinModelOverridden, callerRow, callerDeclaredType, consequenceFromCaller,
-    memoryFacts, silentFixes, fitBeforeFix, gate1Mode, gate1Applicable, gate1Exempt, gate1Action, gate2Fired,
+    silentFixes, fitBeforeFix, gate1Mode, gate1Applicable, gate1Exempt, gate1Action, gate2Fired,
     gate3Fired, gate4Applicable, gate4Action, fitRoute, lookupRouted,
   });
   hardDenials({
@@ -197,7 +197,7 @@ try {
   if (opusRw) fit = null;
   await finishSpawn({
     selfReviewSuffix, input, isCanary, sid, ladderRewrite, declaredType, declaredRole, declaredTypeRaw, decls,
-    brief, memoryAddition, roleInserted, parityRoute, writer, writerInferred, declaredWeight,
+    brief, roleInserted, parityRoute, writer, writerInferred, declaredWeight,
     autofilled, model, routeLabel, routeLayerNote, route, autofillAdvisory, fit, def, parityFloorLabel,
     parityNote, typeReqIsRung, isPremiumForSpawn, pinned, spawnAlias, browserVariants, isLadderSpawn,
     neededTools, browserVariantFor, missingModelNote, parityNoWriter, writerInferNote, parityNoWriterNote,

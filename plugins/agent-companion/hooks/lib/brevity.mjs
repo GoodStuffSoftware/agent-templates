@@ -4,14 +4,12 @@
 // This module is PURE FUNCTIONS AND CONFIG I/O — it is NOT a second
 // PreToolUse hook on ^Agent$. hooks/spawn-guard.mjs already owns the single
 // PreToolUse response for that matcher (it fills in a blank `model` from the
-// routing table, then appends the memory brief/nudge into that SAME
+// routing table, then appends its own text into that SAME
 // updatedInput). A second hook on the same matcher returning its own
 // updatedInput would silently clobber spawn-guard's — exactly one
 // PreToolUse response wins per tool call, the other's updatedInput is simply
 // dropped, and a live cost-control feature goes quiet with no error anywhere.
-// That is the same failure lib/memory-brief.mjs's own banner documents as its
-// reason to be pure functions rather than a hook, and the same fix applies
-// here: spawn-guard.mjs calls buildContract() and merges the text into the
+// So spawn-guard.mjs calls buildContract() and merges the text into the
 // updatedInput it is already building.
 //
 // Precedence is BIDIRECTIONAL by design, and that is the operator's headline
