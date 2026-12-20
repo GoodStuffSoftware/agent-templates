@@ -14,7 +14,7 @@ import { denyText, endGuardText, hardCheck, handoffExtra } from '../hooks/lib/ha
 import { subagentNoticeText, HANDOFF_RETURN, HANDOFF_FIELDS } from '../hooks/lib/subagent-context.mjs';
 import { holdWaitText } from '../hooks/lib/release-watch-state.mjs';
 import { isDesignedDeny } from '../hooks/lib/designed-denies.mjs';
-import { shellHandoffCheck } from '../hooks/lib/handoff-append.mjs';
+import { shellHandoffCheck, briefDeliverable } from '../hooks/lib/handoff-append.mjs';
 import { createEvidence } from '../hooks/lib/handoff-final.mjs';
 import { NEXT_STEPS_HEADING } from '../hooks/lib/auto-handoff.mjs';
 
@@ -211,12 +211,16 @@ test('a refused shell command gives the parser\'s reason when it was aimed at th
     assert.equal(denied(r), true);
     assert.ok(whys.some((parserWhy) => reason(r).includes(`this command was refused: ${parserWhy}.`)), reason(r));
     assert.doesNotMatch(reason(r), /is not git/);
+    // The refresh happened on the first refusal; every later one says only Read, then Edit.
+    assert.match(reason(r), /Read it again \(it was refreshed\), then Edit it to add at most 10 lines of next steps under its heading\./);
     const other = w.call('Bash', { command: 'node --test tests/a.test.mjs' });
     assert.match(reason(other), /this command was refused: "node" is not git\./);
+    assert.match(reason(other), /: Read it, then Edit it to add at most 10 lines of next steps under its heading\./);
+    assert.doesNotMatch(reason(other), /it was refreshed/);
     // The same words, either way, say what passes and what to do instead.
     for (const t of [reason(r), reason(other)]) {
-      assert.match(t, /Bash allows plain git add\/commit\/push\/status\/diff\/log or plain appends to or reads of the record or the deliverable \(no cd, sed -i, other file or other pipe\)/);
-      assert.match(t, /Read it again \(it was refreshed\), then Edit it to add at most 10 lines of next steps under its heading\./);
+      assert.match(t, /Bash allows plain git add\/commit\/push\/status\/diff\/log or plain appends to or reads of the record or the deliverable by full path \(no sed -i, other file or other pipe\)/);
+      assert.doesNotMatch(t, /no cd/);
       assert.match(t, /Findings go to .*widget-detail\.md; Write or Edit works on it\./);
     }
     // PowerShell: the old git-only sentence, no claim about appends.
@@ -413,4 +417,32 @@ test('the refusal of a command aimed at the deliverable gives the parser\'s reas
     assert.ok(parserWhy && !/is not git/.test(parserWhy), 'the parser names its own reason, not the git one');
     assert.ok(reason(w.call('Bash', { command: aimed })).includes(`this command was refused: ${parserWhy}.`));
   } finally { fx.cleanup(); }
+});
+
+test('denyText: "Read it again (it was refreshed)" only where the refresh happened, and the Bash rule says full path and mentions no cd', () => {
+  const rec = '/w/out/gadget-1234-auto-handoff.md';
+  const del = '/w/out/gadget-detail.md';
+  const first = denyText(155000, 150000, 'writer', 'x', false, rec, { deliverable: del, tool: 'Bash', refreshed: true });
+  const later = denyText(155000, 150000, 'writer', 'x', false, rec, { deliverable: del, tool: 'Bash', refreshed: false });
+  const bare = denyText(155000, 150000, 'writer', 'x', false, rec, { deliverable: del, tool: 'Bash' });
+  assert.match(first, /The record is at \S+: Read it again \(it was refreshed\), then Edit it to add/);
+  for (const t of [later, bare]) {
+    assert.match(t, /The record is at \S+: Read it, then Edit it to add/);
+    assert.doesNotMatch(t, /refreshed/);
+  }
+  for (const t of [first, later]) {
+    assert.match(t, /plain appends to or reads of the record or the deliverable by full path \(no sed -i, other file or other pipe\)/);
+    assert.doesNotMatch(t, /no cd/);
+  }
+  const rOnly = denyText(155000, 150000, 'writer', 'x', false, rec, { deliverable: null, tool: 'Bash' });
+  assert.match(rOnly, /plain appends to or reads of the record by full path \(no sed -i/);
+});
+
+test('handoffExtra: the deliverable a brief names as /c/... is passed back as C:/... and Write, Edit and Read take it in that spelling', () => {
+  const find = { record: () => null, deliverable: () => briefDeliverable('Longer notes: /c/work/out/gadget-detail.md', 'win32'), platform: 'win32' };
+  assert.equal(find.deliverable(), 'C:/work/out/gadget-detail.md');
+  for (const tool of ['Write', 'Edit', 'Read']) assert.equal(handoffExtra({ tool_name: tool, tool_input: { file_path: 'C:/work/out/gadget-detail.md' } }, find), true, tool);
+  assert.equal(handoffExtra({ tool_name: 'Write', tool_input: { file_path: 'C:\\work\\out\\gadget-detail.md' } }, find), true);
+  assert.equal(handoffExtra({ tool_name: 'Write', tool_input: { file_path: 'C:/work/out/other-detail.md' } }, find), null);
+  assert.equal(handoffExtra({ tool_name: 'Bash', tool_input: { command: "cat >> /c/work/out/gadget-detail.md <<'E'\nmore\nE" } }, find), true, 'the shell takes either spelling');
 });

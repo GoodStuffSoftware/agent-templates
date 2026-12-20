@@ -200,7 +200,7 @@ try {
       const { hadHardDeny, hardEndRow } = await import('./lib/hard-end.mjs');
       if (hadHardDeny(p.agent_id) && claimOnce(`hard-end-${p.agent_id}`)) { // the claim is taken only for a stopped worker
         const hc = handoffConfig(handoffThreshold(p.agent_type));
-        const row = hardEndRow(p, readContextSignal(path), readBrief(path), hc.hard);
+        const row = hardEndRow(p, readContextSignal(path), readBrief(path), hc.hard, { stopped: true });
         if (row) appendLog(HANDOFF_LOG, row);
       }
     }

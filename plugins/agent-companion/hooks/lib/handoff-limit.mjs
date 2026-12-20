@@ -24,7 +24,7 @@ import { openSync, fstatSync, readSync, closeSync, existsSync } from 'node:fs';
 import { isAbsolute, resolve, join } from 'node:path';
 import { opt, telemetryDir } from './context.mjs';
 import { isHandoffPath as isHandoffPathShared, bashHandoffNames, createEvidence, plannedHandoff, HANDOFF_PATH_MAX as HANDOFF_PATH_MAX_SHARED } from './handoff-final.mjs';
-import { readStamp, writeStamp, HANDOFF_RETURN, HANDOFF_FIELDS, kTokens, nameablePath, EDIT_RECORD, deliverableNote } from './subagent-context.mjs';
+import { readStamp, writeStamp, HANDOFF_RETURN, HANDOFF_FIELDS, kTokens, nameablePath, EDIT_RECORD, EDIT_RECORD_REFRESHED, deliverableNote } from './subagent-context.mjs';
 import { shellHandoffCheck, samePath } from './handoff-append.mjs';
 
 export const HANDOFF_LOG = 'handoff-limit.jsonl';
@@ -79,7 +79,7 @@ export function warnText(ctx, handoff, hard, variant = 'writer', deliverable = n
     const file = typeof deliverable === 'string' && deliverable && !/[\s`]/.test(deliverable) ? deliverable : null;
     const readonly = variant === 'readonly';
     const write = file ? `write ${file} now with what you have and add to it from there`
-      : readonly ? 'write the file your brief names now with what you have and add to it from there'
+      : readonly ? 'write your findings file now with what you have and add to it from there'
         : 'write any file your brief names with what you have and add to it';
     const first = readonly ? write.charAt(0).toUpperCase() + write.slice(1) : `Commit and push now; ${write}`;
     return `[agent-companion] Context at ${kTokens(ctx)}: about ${kTokens(left)} left, then calls are refused. ${first}. If about ${warnCalls(left)} more calls finish the work, finish; if not, note what is left in <task>-handoff.md now and go on. One call at a time, no whole-file prints.`;
@@ -157,7 +157,7 @@ function heldDenyText(why, variant, auto) {
 }
 
 // `why`: for a refused Bash/PowerShell command, the specific reason (gitCheck, or the append parser's when the command was aimed at the record or
-// the deliverable); null for every other tool. `more`: { deliverable, tool } from the hook (0.36.23); the post-release hold ignores it.
+// the deliverable); null for every other tool. `more`: { deliverable, tool, refreshed } from the hook (0.36.23; refreshed: the plugin refreshed the record on this very refusal); the post-release hold ignores it.
 export function denyText(ctx, hard, variant = 'writer', why = null, held = false, auto = null, more = null) {
   if (held) return heldDenyText(why, variant, auto);
   const rec = nameablePath(auto);
@@ -166,7 +166,7 @@ export function denyText(ctx, hard, variant = 'writer', why = null, held = false
   // What the shell allows must be said as it is: plain git everywhere; in Bash, with a record, also a plain append to it (PowerShell stays git-only).
   const own = rec && del ? 'the record or the deliverable' : (rec ? 'the record' : (del ? 'the deliverable' : ''));
   const rules = own && more && more.tool === 'Bash'
-    ? `Bash allows plain git add/commit/push/status/diff/log or plain appends to or reads of ${own} (no cd, sed -i, other file or other pipe)`
+    ? `Bash allows plain git add/commit/push/status/diff/log or plain appends to or reads of ${own} by full path (no sed -i, other file or other pipe)`
     :'Bash and PowerShell allow only plain git add/commit/push/status/diff/log (no pipe, redirect, backtick, $(...) or other command, and only the listed options)';
   const head = `[agent-companion] Context at ${kTokens(ctx)} is past the hard limit of ${kTokens(hard)}: this call is blocked, and so is every call except the handoff. `
     + (why ? `${rules}; this command was refused: ${why}. ` : '');
@@ -175,7 +175,7 @@ export function denyText(ctx, hard, variant = 'writer', why = null, held = false
     const readonly = variant === 'readonly';
     const push = readonly ? '' : ' Push anything safe (plain git add, commit, push, status, diff and log).';
     const what = del ? (readonly ? 'what is left' : 'next steps') : (readonly ? 'findings and what is left' : 'next steps and findings');
-    return `${head}The record is at ${rec}: ${EDIT_RECORD} at most 10 lines of ${what} under its heading.${del ? ` ${deliverableNote(del)}` : ''}${push} End with "${ret.replace('<path>', rec)}". Everything else, including starting agents, stays blocked.`;
+    return `${head}The record is at ${rec}: ${more && more.refreshed ? EDIT_RECORD_REFRESHED : EDIT_RECORD} at most 10 lines of ${what} under its heading.${del ? ` ${deliverableNote(del)}` : ''}${push} End with "${ret.replace('<path>', rec)}". Everything else, including starting agents, stays blocked.`;
   }
   const dnote = del ? ` Your deliverable is ${del}: Write or Edit works on it.` : '';
   if (variant === 'readonly') {

@@ -22,7 +22,7 @@ test('every variant with a hard limit: named points, 62 words or fewer', () => {
   const ro = warnText(131000, 130000, 180000, 'readonly', PATH);
   assert.equal(ro, `[agent-companion] Context at 131K: about 49K left, then calls are refused. Write ${PATH} now with what you have and add to it from there. If about 8 more calls finish the work, finish; if not, note what is left in <task>-handoff.md now and go on. One call at a time, no whole-file prints.`);
   const roNone = warnText(131000, 130000, 180000, 'readonly', null);
-  assert.match(roNone, /calls are refused\. Write the file your brief names now with what you have and add to it from there\. If about 8 more calls/);
+  assert.match(roNone, /calls are refused\. Write your findings file now with what you have and add to it from there\. If about 8 more calls/);
   const wNone = warnText(131000, 130000, 180000, 'writer', null);
   assert.match(wNone, /calls are refused\. Commit and push now; write any file your brief names with what you have and add to it\. If about 8 more calls/);
   for (const t of [w, ro, roNone, wNone, warnText(131000, 130000, 180000)]) {
@@ -151,6 +151,16 @@ test('end row: none for a worker that was never stopped', () => {
 test('hardEndRow never throws and gives null with no agent', () => {
   assert.equal(hardEndRow(null, {}, '', 150000), null);
   assert.equal(hardEndRow({}, {}, '', 150000), null);
+});
+
+test('hardEndRow with stopped: the caller has read the log, so it is not read again', () => {
+  const p = { agent_id: 'no-such-worker', session_id: 's1', agent_type: 'ac-sonnet-high' };
+  const dir = join(tmpdir(), 'ac-no-such-log-dir');
+  assert.equal(hardEndRow(p, {}, '', 150000, { dir }), null, 'no deny row on disk: not stopped');
+  const row = hardEndRow(p, { ctx: 152000 }, '', 150000, { dir, stopped: true });
+  assert.equal(row.limit, 'hard');
+  assert.equal(row.action, 'end');
+  assert.equal(row.deliverable, 'unknown');
 });
 
 test('readers: an end row is no deny, notice or new limit crossing', () => {

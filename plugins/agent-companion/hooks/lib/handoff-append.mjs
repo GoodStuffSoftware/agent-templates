@@ -270,20 +270,23 @@ export function shellHandoffCheck(command, { record = null, deliverable = null }
 // the worker writes it. Default-deny: a path counts only when
 //   - its file name holds detail, plan or review as a whole word and ends in .md (rejoin-review.md, REVIEW-s45.md, x-plan-2026-12-16.md),
 //   - one sentence before it says, in one of the fixed ways below, that this worker writes or saves findings, notes, the plan, the detail
-//     or the review there (write/save/put <what> to|in|into|at <path>; <what> go(es) to <path>; a "Detail file:" or "Output:" label), and
+//     or the review there (write/save/put <what> to|in|into|at <path>; <what> go(es) to <path>; produce ... at|as <path>; a "Detail file:",
+//     "Output:" or "Full notes:" label; "Plan file:", "Review file:", "Detail:" and "Findings:" label inputs as often, so they are no cue), and
 //   - no word of that sentence marks it as an input (read, evidence, earlier, based on, under review, ...), and no other mention of the same
 //     file does either.
 // Exactly one such file: it is the deliverable. Two or none: null. A placeholder such as <task>-detail.md is not an absolute path, so never one.
 const NAME = /(?:^|[^A-Za-z0-9])(?:detail|plan|review)(?:[^A-Za-z0-9].*)?\.md$/i;
 const PATH_G = /(?<![A-Za-z0-9_.~\\/-])(?:[A-Za-z]:[\\/]|\/)[^\s"'`<>|*?()[\]{},;]+/g;
 const INPUT_CUE = /\b(?:read|reads|reading|input|inputs|evidence|under review|to review|review of|build from|built from|based on|earlier|previous|prior|existing|reference|references|context|source|sources|see|per|from|given|attached|baseline|spec|follow|follows|following|according|implement|implements|implementing|using|use|uses|consult|check|compare|against|old|older|original|first)\b/i;
-const NOT = /n't\b|\b(?:not|never)\b/i; // a negation in the sentence: it is no instruction to write
+const NOT = /n't\b|\b(?:not|never)\b/i; // a negation in the sentence before the path: it is no instruction to write
+const NOT_AFTER = /^[\s()"'*]*(?:(?:is|are|was|were)\s+not\b|(?:isn|aren|wasn|weren)'t\b|not\s+(?:wanted|needed|required)\b|no need\b)/i; // "Write it to <path> is NOT wanted": a negation right after the path
 const NOUN = '(?:it|detail|details|detailed notes|plan|review|findings?|notes?|results?|report|output|analysis|answer|deliverable|write-?up)';
 const WRITE_CUES = [
   new RegExp(`\\b(?:write|writes|save|saves|put|puts|append|store|place)\\s+(?:(?:your|the|all|a|an|my|its|this|that|full|final|longer|longer|detailed|short|full)\\s+)*${NOUN}(?:\\s+(?:file|document|doc))?(?:\\s+so far)?\\s+(?:to|in|into|at)\\s*:?\\s*$`, 'i'),
   new RegExp(`\\b${NOUN}\\s+(?:go|goes|belong|belongs)\\s+(?:to|in|into)\\s*:?\\s*$`, 'i'),
-  /^\s*(?:[-*>]\s*)*\**\s*(?:the\s+)?(?:(?:detail|output|deliverable|report|findings?)(?:\s+(?:file|path))?|(?:plan|review)\s+(?:file|path))\s*\**\s*[:=]\s*$/i,
+  /^\s*(?:[-*>]\s*)*\**\s*(?:the\s+)?(?:detail\s+(?:file|path)|(?:output|report|deliverable)(?:\s+(?:file|path))?|(?:full|longer)\s+(?:notes|findings))\s*\**\s*[:=]\s*$/i, // a label that names the output; Plan file, Review file, Detail and Findings label inputs as often
   /\b(?:write|save|create)\s*$/i, // "Write <path>": the verb straight before the path
+  /\bproduce\b[^.!?\n]*\b(?:at|as)\s*:?\s*$/i, // "Produce the review at <path>"
   /\b(?:output|deliverable|report)\s+(?:is|will be|=)\s+(?:the\s+)?(?:(?:plan|detail|review)\s+)?(?:file)?$/i,
   new RegExp(`\\b(?:write|save|put)\\b.*\\band\\s+(?:(?:the|your|a)\\s+)?${NOUN}\\s+(?:to|in|into|at)\\s*$`, 'i'), // "Write A to x and the plan to <path>"
 ];
@@ -291,9 +294,9 @@ const TRIM_TAIL = /[.:;!,)\]]+$/;
 const REL = /(?<![A-Za-z0-9_.~\\/<>-])(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]*[A-Za-z0-9_]\.md(?![A-Za-z0-9_])/g;
 const WHERE = /^\s*(?:in|into|under|inside|next to|beside|alongside)\s/i; // "REVIEW-a.md in that folder"
 
-// With a third argument `{ cwd, exists }` (exists defaults to fs.existsSync) a relative name is read too: one with a folder part joins cwd; a
-// bare one joins the one absolute folder its own sentence or the sentence directly before names (a path to a file there counts as its folder
-// only when the name is followed by "in|next to ..."). Either way the folder must exist. Without it, only absolute paths count.
+// With a third argument `{ cwd, exists }` (exists defaults to fs.existsSync) a relative name is read too: one with a folder part is tried against cwd,
+// then each parent up to and including the folder that holds .git (file or folder), nearest first (no .git: cwd only); a bare one joins the one
+// absolute folder its own sentence or the sentence directly before names (a path to a file there counts as its folder only when the name is followed by "in|next to ..."). Either way the folder must exist. Without it, only absolute paths count.
 export function briefDeliverable(brief, platform = process.platform, opts = null) {
   try {
     const text = String(brief || '').slice(0, 200000);
@@ -311,6 +314,19 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
       }
       return found.size === 1 ? [...found.values()][0] : null;
     };
+    let roots = null; // cwd, then its parents up to the one holding .git
+    const cwdRoots = () => {
+      if (roots) return roots;
+      const c = cwd && pathKey(cwd, platform) ? (win ? cwd.replace(/\\/g, '/') : cwd).replace(/\/+$/, '') : null;
+      const list = [];
+      for (let cur = c; cur && list.length < 40;) {
+        list.push(cur);
+        if (exists(cur + '/.git')) return (roots = list);
+        const up = cur.replace(/\/[^/]*$/, '');
+        cur = up !== cur && pathKey(up, platform) ? up : null;
+      }
+      return (roots = c ? [c] : []); // no .git found: the worker's own folder only
+    };
     const writes = new Map(); // key -> { spelling, ids }
     const inputs = new Set();
     for (const m of [...text.matchAll(PATH_G), ...(opts ? text.matchAll(REL) : [])]) {
@@ -318,18 +334,19 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
       const at = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
       if (!NAME.test(p.slice(at + 1))) continue;
       const rel = !/^(?:[A-Za-z]:|[\\/])/.test(p);
-      let full = rel ? null : p;
+      let full = rel ? null : (win ? p.replace(/^\/([A-Za-z])(?=\/|$)/, (_, d) => `${d.toUpperCase()}:`) : p); // /c/x is C:/x, the spelling every tool takes
       if (rel) {
         const q = win ? p.replace(/\\/g, '/') : p;
         const cut = q.lastIndexOf('/');
-        const dir = cut < 0 ? folderNear(m.index, WHERE.test(text.slice(m.index + p.length, m.index + p.length + 40))) : cwd && pathKey(cwd, platform) && (win ? cwd.replace(/\\/g, '/') : cwd).replace(/\/+$/, '') + '/' + q.slice(0, cut);
-        if (dir && exists(dir)) full = `${dir}/${q.slice(cut + 1)}`;
+        const dirs = cut < 0 ? [folderNear(m.index, WHERE.test(text.slice(m.index + p.length, m.index + p.length + 40)))] : cwdRoots().map((r) => `${r}/${q.slice(0, cut)}`);
+        const dir = dirs.find((d) => d && exists(d));
+        if (dir) full = `${dir}/${q.slice(cut + 1)}`;
       }
       const key = full && pathKey(full, platform, true);
       const ids = rel ? [`name:${p.slice(at + 1).toLowerCase()}`, key] : [key];
       const line = text.slice(text.lastIndexOf('\n', m.index - 1) + 1, m.index);
       const before = line.split(/[.!?;]\s+/).pop().replace(/[\s"'`(<[]+$/, '');
-      if (INPUT_CUE.test(before) || NOT.test(before)) ids.forEach((i) => i && inputs.add(i));
+      if (INPUT_CUE.test(before) || NOT.test(before) || NOT_AFTER.test(text.slice(m.index + p.length, m.index + p.length + 60))) ids.forEach((i) => i && inputs.add(i));
       else if (key && WRITE_CUES.some((re) => re.test(before)) && !writes.has(key)) writes.set(key, { full, ids });
     }
     const ok = [...writes.values()].filter((w) => !w.ids.some((i) => i && inputs.has(i)));

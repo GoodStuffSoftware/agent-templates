@@ -168,14 +168,15 @@ if (IS_MAIN) try {
   const hard = hardCheck(p, sig, { ...hcfg, on: handoffOn }, { record: ownRecord, deliverable, platform: process.platform });
   if (hard) {
     let autoAtHard = null;
+    let refreshed = false; // true only on the refusal where the plugin refreshed the record
     try { // once per agent: refresh the record (the worker's next-steps lines are kept), then name it in the reason
-      if (handoffOn && !hard.held && opt('subagent_auto_handoff', true) !== false && claimOnce(`auto-handoff-hard-${p.agent_id}`)) autoAtHard = writeAutoHandoff(p, { transcript: path, sig, threshold, hard: hcfg.hard, brief: getBrief(), refresh: true });
+      if (handoffOn && !hard.held && opt('subagent_auto_handoff', true) !== false && claimOnce(`auto-handoff-hard-${p.agent_id}`)) { autoAtHard = writeAutoHandoff(p, { transcript: path, sig, threshold, hard: hcfg.hard, brief: getBrief(), refresh: true }); refreshed = !!autoAtHard; }
       if (!autoAtHard && handoffOn && !hard.held && opt('subagent_auto_handoff', true) !== false) autoAtHard = existingAutoHandoff(p, getBrief());
     } catch { /* advisory */ }
     appendLog(HANDOFF_LOG, hard.row);
     if (hard.held) { try { (await import('./lib/release-watch-state.mjs')).noteHeld(p); } catch { /* advisory */ } }
     recordDenial('handoff-hard-limit', p, hard.held ? `${p.tool_name} while the release hold is on` : `${p.tool_name} at ${sig.ctx} tokens, limit ${hcfg.hard}`);
-    deny(streakPrefix(noteDeny(p.agent_id)) + denyText(sig ? sig.ctx : 0, hcfg.hard, noticeVariant(getBrief(), p.agent_type), hard.why, hard.held, autoAtHard, { deliverable: hard.held ? null : deliverable(), tool: p.tool_name }));
+    deny(streakPrefix(noteDeny(p.agent_id)) + denyText(sig ? sig.ctx : 0, hcfg.hard, noticeVariant(getBrief(), p.agent_type), hard.why, hard.held, autoAtHard, { deliverable: hard.held ? null : deliverable(), tool: p.tool_name, refreshed }));
   }
   if (handoffOn && sig && hcfg.hard > 0 && sig.ctx >= hcfg.hard) clearDeny(p.agent_id); // a call the limit let through ends the streak
   if (kd.deny) deny(kd.deny); // a knowledge guard or deny_first record (after the handoff limit, which never blocks the handoff itself)

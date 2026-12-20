@@ -262,7 +262,8 @@ export const HANDOFF_RETURN = 'DONE: partial, handoff at <path>';
 // 0.36.23: the notice, the hard-stop deny and the end guard all say HOW a worker adds to its record: Edit on that file, after a Read (a refresh of the
 // record makes an earlier Read stale), and where the findings go: the brief's one deliverable when it has one, else the record itself.
 export const nameablePath = (s) => (typeof s === 'string' && s && s.length <= 400 && !/[\r\n`]/.test(s) ? s : '');
-export const EDIT_RECORD = 'Read it again (it was refreshed), then Edit it to add';
+export const EDIT_RECORD = 'Read it, then Edit it to add';
+export const EDIT_RECORD_REFRESHED = 'Read it again (it was refreshed), then Edit it to add'; // only on the refusal where the plugin refreshed the record
 export const deliverableNote = (d) => `Findings go to ${d}; Write or Edit works on it.`;
 
 // Which handoff text a worker gets: 'writer' (commit, push, handoff file) or 'readonly' (write what you have to the detail or plan

@@ -12,7 +12,8 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 - **Past the limit a worker can also write, edit and read the one file its task names.** Plain shell appends to and reads of that file and of the worker's own record pass too, and everything else stays blocked.
 - **The warning below the handoff line now says how much room is left.** It tells the worker to write the file its task names now and to take one call at a time.
 - **A stopped worker leaves one log row saying whether its named file exists at the end.** The row holds no path and no task text.
-- **A task that names its file relative to the worker's folder is found.** The same file is named in the warning, the notice, the refusal and the end row.
+- **A task that names its file relative to the worker's folder is found.** The search goes up from that folder to the top of the repo, nearest first, and the same file is named in the warning, the notice, the refusal and the end row.
+- **Only a file the task says the worker writes counts.** A file shown as "Plan file:" or "Review file:" is as often an input as an output, so it is no longer taken for one. "Full notes:", "Longer notes:" and "Produce ... at" now count, and a file the task says "is not wanted" does not.
 
 ## 0.36.22 — 2026-12-19
 

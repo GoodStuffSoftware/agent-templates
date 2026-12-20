@@ -28,9 +28,10 @@ export function hadHardDeny(agentId, dir) {
 }
 
 // The row, or null (never stopped, or anything went wrong). `exists` is a seam for tests.
-export function hardEndRow(p, sig, brief, hardTokens, { dir, exists = existsSync, platform } = {}) {
+// `stopped`: the caller already read the log and knows this worker was stopped (the log is then not read a second time).
+export function hardEndRow(p, sig, brief, hardTokens, { dir, exists = existsSync, platform, stopped = false } = {}) {
   try {
-    if (!p || !p.agent_id || !hadHardDeny(p.agent_id, dir)) return null;
+    if (!p || !p.agent_id || !(stopped || hadHardDeny(p.agent_id, dir))) return null;
     const file = payloadDeliverable(p, brief, platform);
     let deliverable = 'unknown';
     if (file) { try { deliverable = exists(file) ? 'present' : 'missing'; } catch { deliverable = 'unknown'; } }

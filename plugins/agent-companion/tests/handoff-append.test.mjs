@@ -337,14 +337,14 @@ const BD = (brief, platform = 'win32') => briefDeliverable(brief, platform);
 test('brief: one deliverable', () => {
   assert.equal(BD('Review the change. Write the findings to C:/work/out/task-review.md, most serious first.'), 'C:/work/out/task-review.md');
   assert.equal(BD('Write the detail to C:\\work\\out\\t-detail.md.'), 'C:\\work\\out\\t-detail.md');
-  assert.equal(BD('Write the findings to /c/work/out/t-review.md.'), '/c/work/out/t-review.md');
+  assert.equal(BD('Write the findings to /c/work/out/t-review.md.'), 'C:/work/out/t-review.md', 'the /c/ spelling comes back as the drive spelling every tool takes');
   assert.equal(BD('Put the plan in "C:/work/out/x-plan.md" when done.'), 'C:/work/out/x-plan.md');
   assert.equal(BD('Detail file: C:/work/out/q-detail.md'), 'C:/work/out/q-detail.md');
   assert.equal(BD('Output: C:/work/out/q-plan.md'), 'C:/work/out/q-plan.md');
   assert.equal(BD('Write `C:/work/out/q-plan.md` for the next step.'), 'C:/work/out/q-plan.md');
   assert.equal(BD('Write it to C:/work/out/q-plan.md.'), 'C:/work/out/q-plan.md');
   assert.equal(BD('Your only output is the plan file C:/work/out/q-plan.md.'), 'C:/work/out/q-plan.md');
-  assert.equal(BD('PLAN FILE: C:/work/out/q-plan.md'), 'C:/work/out/q-plan.md');
+  assert.equal(BD('PLAN FILE: C:/work/out/q-plan.md'), null, 'a plan file is as often an input as an output');
 });
 
 test('brief: the name holds detail, plan or review as a whole word, not only at the end', () => {
@@ -565,4 +565,67 @@ test('real shell: the appended text is exactly the literal text, also with $ bac
     assert.equal(run.status, 0, run.stderr);
     assert.equal(readFileSync(rec, 'utf8'), `start\n${body}\ndone $HOME\n`);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// --- 0.36.23 fixes: labels, new output cues, the /c/ spelling, the parent folders, a negation after the path ---------------------------------
+test('brief: Plan file, Plan path, Review file, Detail and Findings label inputs as often as outputs, so on their own they name nothing', () => {
+  for (const t of [
+    'Plan file: C:/repo/docs/gadget-plan.md\nImplement step 3.',
+    'Plan path: C:/repo/docs/gadget-plan.md',
+    'Review file: C:/repo/docs/gadget-review.md',
+    'Detail: C:/work/in/gadget-detail.md (earlier)',
+    'Detail: C:/work/in/gadget-detail.md',
+    'Findings: C:/work/in/gadget-review.md',
+    '**Plan file:** C:/repo/docs/gadget-plan.md',
+  ]) assert.equal(BD(t), null, t);
+  // The plan under review is no candidate, so the one output the brief does name still stands.
+  assert.equal(BD('ROLE: reviewer\nPlan file: C:/repo/docs/gadget-plan.md\nReview it against the code. Full notes: C:/work/out/gadget-check-detail.md'), 'C:/work/out/gadget-check-detail.md');
+  assert.equal(BD('Review file: C:/repo/docs/gadget-review.md\nOutput: C:/work/out/gadget-second-review.md'), 'C:/work/out/gadget-second-review.md');
+});
+
+test('brief: Full notes, Longer notes, Notes go to and Produce ... at|as name the output', () => {
+  assert.equal(BD('Do the work. Full notes: C:/work/out/gadget-detail.md. Then reply.'), 'C:/work/out/gadget-detail.md');
+  assert.equal(BD('Hand back the sha. Longer notes: C:/work/out/gadget-detail.md'), 'C:/work/out/gadget-detail.md');
+  assert.equal(BD('Notes go to C:/work/out/gadget-detail.md.'), 'C:/work/out/gadget-detail.md');
+  assert.equal(BD('Longer notes go to C:/work/out/gadget-detail.md.'), 'C:/work/out/gadget-detail.md');
+  assert.equal(BD('Produce the review at C:/work/out/gadget-review.md.'), 'C:/work/out/gadget-review.md');
+  assert.equal(BD('Produce a short plan as C:/work/out/gadget-plan.md and reply.'), 'C:/work/out/gadget-plan.md');
+  assert.equal(BD('Produce the review from C:/work/in/gadget-plan.md.'), null, 'from is an input');
+  assert.equal(BD('Read C:/work/in/gadget-detail.md. Longer notes: C:/work/in/gadget-detail.md'), null, 'the same file is also an input');
+});
+
+test('brief: a negation right after the path means the file is not wanted', () => {
+  assert.equal(BD('Write your review to C:/work/o/gadget-review.md is NOT wanted; return findings in your final message.'), null);
+  assert.equal(BD('Full notes: C:/work/o/gadget-detail.md (not needed here).'), null);
+  assert.equal(BD('Write the findings to C:/work/o/gadget-review.md (never commit it).'), 'C:/work/o/gadget-review.md', 'a rule about the file is no refusal');
+  assert.equal(BD('Write the findings to C:/work/o/gadget-review.md, which is not tracked.'), 'C:/work/o/gadget-review.md');
+});
+
+test('brief on win32: /c/ and /C/ come back as C:/, on Linux nothing changes, and the shell check takes either spelling', () => {
+  assert.equal(BD('Longer notes: /C/work/out/gadget-detail.md'), 'C:/work/out/gadget-detail.md');
+  assert.equal(BD('Longer notes: /c/work/out/gadget-detail.md'), 'C:/work/out/gadget-detail.md');
+  assert.equal(BD('Read /c/work/in/gadget-plan.md. Write the plan to C:/work/in/gadget-plan.md.'), null, 'the two spellings are one file');
+  assert.equal(BD('Longer notes: /c/work/out/gadget-detail.md', 'linux'), '/c/work/out/gadget-detail.md');
+  assert.equal(BD('Write the plan to /work/out/gadget-plan.md.'), null, 'a rooted path without a drive is no Windows path');
+  const del = BD('Longer notes: /c/work/out/gadget-detail.md');
+  accepts('cat >> C:/work/out/gadget-detail.md <<\'E\'\nmore\nE', 'win32', { record: R, deliverable: del });
+  accepts('cat >> /c/work/out/gadget-detail.md <<\'E\'\nmore\nE', 'win32', { record: R, deliverable: del });
+});
+
+test('brief with { cwd, exists }: a name with a folder part is tried against cwd, then each parent up to the folder that holds .git, nearest first', () => {
+  const has = (...dirs) => ({ cwd: 'C:/work/repo/pkg/sub', exists: (d) => dirs.includes(d) });
+  const B = (o, t = 'Write the plan to docs/gadget-plan.md.', pf = 'win32') => briefDeliverable(t, pf, o);
+  assert.equal(B(has('C:/work/repo/.git', 'C:/work/repo/docs')), 'C:/work/repo/docs/gadget-plan.md', 'the folder that holds .git');
+  assert.equal(B(has('C:/work/repo/.git', 'C:/work/repo/docs', 'C:/work/repo/pkg/docs')), 'C:/work/repo/pkg/docs/gadget-plan.md', 'nearest first');
+  assert.equal(B(has('C:/work/repo/.git', 'C:/work/repo/pkg/sub/docs', 'C:/work/repo/docs')), 'C:/work/repo/pkg/sub/docs/gadget-plan.md', 'cwd first');
+  assert.equal(B(has('C:/work/repo/.git', 'C:/work/docs')), null, 'not above the folder that holds .git');
+  assert.equal(B(has('C:/work/repo/pkg/.git', 'C:/work/repo/docs')), null, 'the nearest .git ends the climb');
+  assert.equal(B(has('C:/work/repo/docs')), null, 'no .git found: the worker\'s own folder only');
+  assert.equal(B(has('C:/work/repo/pkg/sub/docs')), 'C:/work/repo/pkg/sub/docs/gadget-plan.md', 'no .git found: cwd itself still counts');
+  assert.equal(B(has('C:/work/repo/.git')), null, 'a folder that does not exist counts for nothing');
+  assert.equal(B(has('C:/work/repo/pkg/sub/.git', 'C:/work/repo/docs')), null, 'cwd holds .git: no parent');
+  assert.equal(B({ cwd: 'C:\\work\\repo\\pkg', exists: (d) => ['C:/work/repo/.git', 'C:/work/repo/docs'].includes(d) }), 'C:/work/repo/docs/gadget-plan.md', 'backslashes in cwd');
+  assert.equal(B({ cwd: '/srv/repo/pkg', exists: (d) => ['/srv/repo/.git', '/srv/repo/docs'].includes(d) }, 'Write the plan to docs/gadget-plan.md.', 'linux'), '/srv/repo/docs/gadget-plan.md');
+  assert.equal(B(has('C:/work/repo/.git', 'C:/work/repo/docs'), 'Write the plan to ../docs/gadget-plan.md.'), null, 'a .. segment is never trusted');
+  assert.equal(B({ cwd: 'C:/work/repo', exists: () => { throw new Error('boom'); } }), null, 'an error is no answer');
 });
