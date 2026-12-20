@@ -55,7 +55,7 @@ import { accountHistory } from '../../../hooks/lib/account.mjs';
 import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
-import { computeEfficiency, transcriptLocator, leadCompactionsOf, leadTranscriptsPresent, markerValues, changedMarkers } from './efficiency.mjs';
+import { computeEfficiency, transcriptLocator, leadCompactionsOf, leadTranscriptsPresent, leadStatesDigest, markerValues, changedMarkers } from './efficiency.mjs';
 import { carryStored, keepFewer, keepScenarios, readFewer, stampSources, storedDate } from './keep.mjs';
 import { markOf, withInputs, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
 import {
@@ -1001,7 +1001,8 @@ function runAnalysisUnsafe(opts, t0, clock) {
   if (!explicit && !restricted) {
     for (const d of [...stale].sort().reverse()) {
       if (retryWhyOf.size >= retryMax) break;
-      const why = retryReason(readResult(root, d), transcriptsRoot, undefined, locate);
+      const digestNow = () => { const fr = store.read(d).facts; return fr && Array.isArray(fr.rows) ? leadStatesDigest({ rows: fr.rows, transcriptsRoot, locate }) : null; };
+      const why = retryReason(readResult(root, d), transcriptsRoot, undefined, locate, digestNow);
       if (why) retryWhyOf.set(d, why);
     }
   }
