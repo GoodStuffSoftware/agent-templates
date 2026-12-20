@@ -69,7 +69,7 @@ export const command = {
 
 ## Problem (measured)
 
-- Rules are delivered per channel (session start, prompt, spawn brief, event turn) under char caps. Measured on a real install: lead session start 2957/3400, child lead 3311/3400, one spawn brief 4131/4200; a brief that matches every keyword wants 12,438 chars and drops 4+ whole rules. `lib/session-delta.mjs` slices rule text at 400 chars, so rules arrive cut mid-sentence.
+- Rules are delivered per channel (session start, prompt, spawn brief, event turn) under char caps. Measured on a real install: lead session start 2957/3400, child lead 3311/3400, one spawn brief 4131/4200; a brief that matches every keyword wants 12,438 chars and drops 4+ whole rules.
 - A rule read hours before the action it governs gets ignored (IFScale; Lost in the Middle; context-curation work showing irrelevant rules lower compliance).
 - Learning has no scope. A global operator preference lands in whichever project's memory the session ran in. The same rule lives in up to four stores and drifts. Nothing in the plugin promotes a project lesson to global or proposes generic lessons to the public library.
 

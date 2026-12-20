@@ -124,8 +124,9 @@ behalf without asking; this is a setup step for the user or an explicit request.
 
 Two facts to tell the user: the task runs **only while the desktop app is
 open** (a missed run fires on next launch), and its last result is surfaced at
-the start of the next interactive session by the `scout-surface` hook, so a
-signal is not lost if nobody reads the run.
+the start of the next interactive session by the `scout-surface` hook, but only the
+main-CI note, open release-watch flags and the checkup line, plus the triage line in the
+sessions named by `scout_triage_cwds`. Other scout signals are in the run report only.
 
 If a task with that id already exists, `update_scheduled_task` it: never
 create a duplicate.
@@ -175,7 +176,7 @@ node "$AC/scripts/audit.mjs" --dir <project> --only guard-canary,routing-doc,age
 ```
 
 Then start a fresh session: the `scout-surface` hook should say nothing on a
-quiet day and one line per signal otherwise.
+quiet day and one line per CI, release-watch or checkup signal otherwise.
 
 ## 5. Short form: `/ac`
 
