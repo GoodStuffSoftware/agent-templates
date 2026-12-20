@@ -1414,7 +1414,7 @@
     "subagent_context_warn_tokens": {
       "type": "number",
       "title": "Subagent context warning: tokens",
-      "description": "Once per worker, below its handoff line: the worker is told to keep its <task>-handoff.md current so a handoff at any moment loses nothing. Our value, shipped default 110000 since 0.31.65. It shows only for a rung whose handoff line is higher (the higher rungs, 130000 or 120000 for the opus rungs); where the two lines coincide only the handoff notice fires. 0 = no warning.",
+      "description": "Once per worker, below its handoff line: the worker is told how much room is left before the hard stop, to write the file its brief names now, and to finish if a few more calls do it or note what is left in <task>-handoff.md if not. With no hard limit it is the old advice to keep the handoff file current. Our value, shipped default 110000 since 0.31.65. It shows only for a rung whose handoff line is higher (the higher rungs, 130000 or 120000 for the opus rungs); where the two lines coincide only the handoff notice fires. 0 = no warning.",
       "default": 110000
     },
     "subagent_ceiling_tokens": {

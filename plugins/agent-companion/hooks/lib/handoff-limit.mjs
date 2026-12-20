@@ -67,7 +67,22 @@ export function warnThreshold(agentType) {
 }
 
 // The warn text: advice, once.
-export function warnText(ctx, handoff, hard, variant = 'writer') {
+// With a hard limit set (0.36.23) it says what to do about the stop: how much room is left, write the deliverable now, and either finish in a few calls or
+// note what is left. `deliverable` is the one path the brief names (briefDeliverable) or null. It never asks for an early handoff: measured, that costs more
+// than it saves. With no hard limit the old text stands.
+export const WARN_CALLS_MAX = 8; // our own runs, 49 of 64 finishers past 140K needed 8 calls or fewer (2026-12); 8 is the cap, one call per 5K left below 40K
+export const warnCalls = (leftTokens) => (leftTokens >= 40000 ? WARN_CALLS_MAX : Math.max(2, Math.floor(leftTokens / 5000)));
+export function warnText(ctx, handoff, hard, variant = 'writer', deliverable = null) {
+  if (hard > 0) {
+    const left = Math.max(0, hard - ctx);
+    const file = typeof deliverable === 'string' && deliverable && !/[\s`]/.test(deliverable) ? deliverable : null;
+    const readonly = variant === 'readonly';
+    const write = file ? `write ${file} now with what you have and add to it from there`
+      : readonly ? 'write the file your brief names now with what you have and add to it from there'
+        : 'write any file your brief names with what you have and add to it';
+    const first = readonly ? write.charAt(0).toUpperCase() + write.slice(1) : `Commit and push now; ${write}`;
+    return `[agent-companion] Context at ${kTokens(ctx)}: about ${kTokens(left)} left, then calls are refused. ${first}. If about ${warnCalls(left)} more calls finish the work, finish; if not, note what is left in <task>-handoff.md now and go on. One call at a time, no whole-file prints.`;
+  }
   const lines = `handoff notice at ${kTokens(handoff)}${hard ? `, hard stop at ${kTokens(hard)}` : ''}`;
   if (variant === 'readonly') return `[agent-companion] Context at ${kTokens(ctx)} (${lines}): keep your findings so far in your detail file, so a handoff at any moment loses nothing.`;
   // 0.31.67: the plugin writes the handoff record itself at the notice (lib/auto-handoff.mjs; option subagent_auto_handoff); commit and push as you go.

@@ -197,7 +197,9 @@ if (IS_MAIN) try {
 
   const variant = (kinds.includes('size') || repeatNote) ? noticeVariant(getBrief(), p.agent_type) : 'writer';
   const info = { ctx: sig ? sig.ctx : undefined, hard: handoffOn ? hcfg.hard : 0, transcript: path, auto: autoPath };
-  const warnLine = warn ? warnText(sig.ctx, threshold, handoffOn ? hcfg.hard : 0, noticeVariant(readBrief(path), p.agent_type)) : '';
+  let deliverable = null; // 0.36.23: the file the brief names, so the warn line says where to write now; an error here means no path, never a lost notice
+  if (warn && handoffOn && hcfg.hard > 0) { try { deliverable = (await import('./lib/handoff-append.mjs')).briefDeliverable(getBrief()) || null; } catch { deliverable = null; } }
+  const warnLine = warn ? warnText(sig.ctx, threshold, handoffOn ? hcfg.hard : 0, noticeVariant(readBrief(path), p.agent_type), deliverable) : '';
   const text = [warnLine, kinds.length ? subagentNoticeText(kinds, threshold, variant, info) : '', repeatNote ? subagentNoticeText(['size'], threshold, variant, info) : '', nudge ? nudge.text : '', step ? step.warn : '', longRun ? longRun.text : '', allowance || '', nearLimit || '', kd.context, cg]
     .filter(Boolean).join('\n');
   if (!text) passthrough();

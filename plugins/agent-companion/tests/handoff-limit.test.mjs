@@ -494,7 +494,7 @@ test('0.31.65 higher rungs: one warn at 110K, silence to 130K, the handoff notic
       const { lead, agentFile } = layout(fx);
       assert.equal(at(lead, agentFile, 109000, agentType).stdout.trim(), '', `${agentType} at 109K`);
       const w = text(at(lead, agentFile, 111000, agentType));
-      assert.match(w, new RegExp(`^\\[agent-companion\\] Context at 111K \\(handoff notice at ${line}K, hard stop at 150K\\): keep your handoff file`), agentType);
+      assert.match(w, new RegExp(`^\\[agent-companion\\] Context at 111K: about 39K left, then calls are refused`), agentType);
       assert.equal(at(lead, agentFile, 112000, agentType).stdout.trim(), '', `${agentType}: the warn is once`);
       assert.equal(at(lead, agentFile, line * 1000 - 1000, agentType).stdout.trim(), '', `${agentType} between the lines`);
       assert.match(text(at(lead, agentFile, line * 1000 + 1000, agentType)), new RegExp(`^\\[agent-companion\\] Context at ${line + 1}K, limit 150K: finish the current step`), agentType);
@@ -564,7 +564,8 @@ test('0.31.65 threshold library: rung classes and lines', async () => {
   assert.equal(lib.warnThreshold('ac-opus-high'), 110000);
   assert.equal(lib.warnThreshold('ac-sonnet-low'), 0, 'warn equals the lower line: none');
   assert.equal(lib.warnThreshold('ac-sonnet-high'), 110000);
-  assert.match(lib.warnText(111000, 130000, 150000), /Context at 111K \(handoff notice at 130K, hard stop at 150K\)/);
+  assert.match(lib.warnText(111000, 130000, 150000), /^\[agent-companion\] Context at 111K: about 39K left, then calls are refused\. /);
+  assert.match(lib.warnText(111000, 130000, 0), /Context at 111K \(handoff notice at 130K\): /); // no hard limit: the old text
 });
 
 test('0.31.65 threshold library: high rungs never hand off before the lower ones, nor past the hard stop', async () => {
