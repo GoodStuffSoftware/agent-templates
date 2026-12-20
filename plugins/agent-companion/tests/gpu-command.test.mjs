@@ -214,6 +214,54 @@ test('gpu: a Python script that starts a web server is a server, not a job', () 
   assert.equal(sg('python train.py'), true, 'a plain training script is still a job');
 });
 
+// A thin starter that calls into a module whose function starts the server; the model is further down the imports.
+const SERVER_MOD = 'import http.server\nimport engine\n\ndef main():\n    srv = http.server.ThreadingHTTPServer(("", 80), H)\n    srv.serve_forever()\n';
+const THIN = {
+  '/work/app/thin.py': 'import os, sys\nimport launch\nif __name__ == "__main__":\n    launch.use_python(sys.argv)\n    import page_server\n    page_server.main()\n',
+  '/work/app/launch.py': 'def use_python(argv):\n    return argv\n',
+  '/work/app/page_server.py': SERVER_MOD,
+  '/work/app/engine.py': 'import torch\nmodel.to("cuda")\n',
+  '/work/app/thin_from.py': 'from page_server import main\nmain()\n',
+  '/work/app/thin_as.py': 'from page_server import main as go\nif __name__ == "__main__":\n    go()\n',
+  '/work/app/thin_fn.py': 'def run():\n    import page_server as ps\n    ps.main()\nrun()\n',
+  '/work/app/thin_pkg.py': 'from pkgsrv import page\npage.start()\n',
+  '/work/app/pkgsrv/__init__.py': '',
+  '/work/app/pkgsrv/page.py': 'def start():\n    helper()\ndef helper():\n    srv.serve_forever()\n',
+  '/work/app/two.py': 'import launcher\nlauncher.go()\n',
+  '/work/app/launcher.py': 'import page_server\ndef go():\n    page_server.main()\n',
+  '/work/app/lib_job.py': 'import hubclient\nimport engine\nc = hubclient.Client()\nc.fetch()\n',
+  '/work/app/hubclient.py': 'class Hub:\n    def listen(self):\n        self.srv.serve_forever()\nclass Client:\n    def fetch(self):\n        return 1\n',
+  '/work/app/no_call.py': 'import page_server\nimport engine\nprint(1)\n',
+  '/work/app/deep_nocall.py': 'import mid\nmid.work()\n',
+  '/work/app/mid.py': 'import page_server\nimport engine\ndef work():\n    return 1\n',
+  '/work/app/three.py': 'import l1\nl1.go()\n',
+  '/work/app/l1.py': 'import l2\ndef go():\n    l2.go()\n',
+  '/work/app/l2.py': 'import page_server\ndef go():\n    page_server.main()\n',
+};
+const tfs = fakeFs({ ...FILES, ...SERVERS, ...THIN });
+const tg = (script, limits) => gpuCommand(['python', script], { cwd: CWD, ...tfs, ...(limits ? { limits } : {}) });
+
+test('gpu: a starter that calls into a module that starts a server is a server', () => {
+  for (const f of ['thin', 'thin_from', 'thin_as', 'thin_fn', 'thin_pkg', 'two']) {
+    const r = tg(`${f}.py`);
+    assert.equal(r.gpu, false, f);
+    assert.equal(r.off, 'a server, not a job', f);
+  }
+});
+
+test('gpu: importing a module with a server, or a library with a server class, without calling it is still a job', () => {
+  assert.equal(tg('no_call.py').gpu, true, 'imported, never called');
+  assert.equal(tg('deep_nocall.py').gpu, true, 'a server deeper in the imports that nothing calls');
+  assert.equal(tg('lib_job.py').gpu, true, 'a client class from a package that also holds a server class');
+  assert.equal(tg('three.py').gpu, true, 'more than two modules deep is not followed');
+});
+
+test('gpu: the call chain stays inside the hook limits', () => {
+  const t0 = Date.now();
+  for (let i = 0; i < 200; i += 1) tg('thin.py');
+  assert.ok((Date.now() - t0) / 200 < 25);
+});
+
 test('gpu: server tools are not jobs; ollama run stays a match', () => {
   for (const c of [['ollama', 'serve'], ['llama-server', '-m', 'm.gguf', '-ngl', '99'], ['vllm', 'serve', 'm'], ['text-generation-launcher'], ['comfyui'], ['invokeai-web'], ['webui'], ['python', '-m', 'vllm.entrypoints.openai.api_server'], ['python', '-m', 'llama_cpp.server']]) {
     const r = gpuCommand(c, { cwd: CWD, ...sfs });

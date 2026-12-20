@@ -221,6 +221,45 @@ function sysPathParts(text) {
   return out.slice(0, 8);
 }
 
+const DEF_RE = /^([ \t]*)(?:async[ \t]+)?def[ \t]+(\w+)[ \t]*\(/;
+/** The body text of each `def` of a Python text, by name (bodies of the same name are joined): the lines indented deeper than the def line. */
+function defBodies(text) {
+  const lines = stripComments(text).split('\n');
+  const out = new Map();
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = DEF_RE.exec(lines[i]);
+    if (!m) continue;
+    const ind = m[1].length;
+    const body = [];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const l = lines[j];
+      if (l.trim() !== '' && /^[ \t]*/.exec(l)[0].length <= ind) break;
+      body.push(l);
+    }
+    out.set(m[2], `${out.get(m[2]) ?? ''}\n${body.join('\n')}`);
+  }
+  return out;
+}
+
+/** The names an import statement binds: { level, mod, bind } for `import a.b as c`, { level, mod, name, bind } for `from m import n as y`. */
+function importBindings(text) {
+  const out = [];
+  const src = stripComments(text);
+  for (const m of src.matchAll(/^[ \t]*(?:try:[ \t]*|else:[ \t]*)?import[ \t]+([^\n;#]+)/gm)) {
+    for (const p of m[1].split(',')) {
+      const w = p.trim().split(/\s+/);
+      if (/^[\w.]+$/.test(w[0])) out.push({ level: 0, mod: w[0], bind: w[1] === 'as' && /^\w+$/.test(w[2] || '') ? w[2] : w[0] });
+    }
+  }
+  for (const m of src.matchAll(/^[ \t]*(?:try:[ \t]*|else:[ \t]*)?from[ \t]+(\.*)([\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n;#]+)/gm)) {
+    for (const p of m[3].replace(/[()]/g, ' ').split(',')) {
+      const w = p.trim().split(/\s+/);
+      if (/^\w+$/.test(w[0]) && (m[1].length || m[2])) out.push({ level: m[1].length, mod: m[2], name: w[0], bind: w[1] === 'as' && /^\w+$/.test(w[2] || '') ? w[2] : w[0] });
+    }
+  }
+  return out;
+}
+
 function realDeps() {
   return {
     read: (p) => readFileSync(p, 'utf8'),
@@ -262,12 +301,14 @@ function inspectScript(scriptPath, cwd, deps, limits = LIMITS, st = {}) {
   };
   const bytes = { n: 0 };
   const load = (f) => {
+    if (f.counted) return f.text;
     if (f.size > limits.fileBytes || bytes.n + f.size > limits.totalBytes) { st.cut = true; return null; }
     if (f.text === null) {
       try { const t = deps.read(f.path); if (typeof t !== 'string') return null; f.text = t; } catch { return null; }
     }
     if (f.text.length > limits.fileBytes || bytes.n + f.text.length > limits.totalBytes) { st.cut = true; return null; }
     bytes.n += f.text.length;
+    f.counted = true;
     return f.text;
   };
 
@@ -276,9 +317,6 @@ function inspectScript(scriptPath, cwd, deps, limits = LIMITS, st = {}) {
   const text = load(main);
   if (text === null) return '';
   if (SERVER_TEXT.some((re) => re.test(stripComments(text)))) return SERVER;
-  const mainWhy = textUsesCard(text);
-  if (mainWhy) return `${shortName(scriptPath)} ${mainWhy}`;
-
   const mainDir = dirname(scriptPath);
   const work = cwd ? resolve(cwd) : null;
   const ancestors = (d) => {
@@ -326,6 +364,57 @@ function inspectScript(scriptPath, cwd, deps, limits = LIMITS, st = {}) {
     }
     return null;
   };
+  // A server is found first: a script that calls into a local module whose function starts a web server is a server, whatever the card use
+  // is. Only calls are followed (the call chain, two modules deep), so a module that merely contains a server class does not count.
+  let serverFiles = 0;
+  const prep = (f, path, t) => {
+    if (!f.bodies) { f.bodies = defBodies(t); f.binds = importBindings(t); addPathParts(t, dirname(path)); }
+    return { f, dir: dirname(path), text: t };
+  };
+  const entryOf = (hit) => {
+    let t = hit.f.text;
+    if (t === null || t === undefined) {
+      if (over() || serverFiles >= limits.files) { st.cut = true; return null; }
+      serverFiles += 1;
+      t = load(hit.f);
+      if (t === null) return null;
+    }
+    return prep(hit.f, hit.path, t);
+  };
+  const esc = (s) => s.replace(/\./g, '\\.');
+  const serves = (ent, fn, depth, vis) => {
+    const body = fn === null ? stripComments(ent.text) :ent.f.bodies.get(fn);
+    if (!body) return false;
+    const vk = `${slash(ent.f.path)}#${fn}`;
+    if (vis.has(vk)) return false;
+    vis.add(vk);
+    if (SERVER_TEXT.some((re) => re.test(body))) return true;
+    for (const d of ent.f.bodies.keys()) {
+      if (d !== fn && new RegExp(`(?<![\\w.])(?:self\\.|cls\\.)?${d}\\s*\\(`).test(body) && serves(ent, d, depth, vis)) return true;
+    }
+    if (depth >= 2) return false;
+    const via = (level, mod, name) => {
+      const hit = find(level, mod, ent.dir);
+      const t = hit ? entryOf(hit) : null;
+      return t && serves(t, name, depth + 1, vis);
+    };
+    for (const b of ent.f.binds) {
+      if (over()) { st.cut = true; return false; }
+      if (b.level === 0 && SKIP_MODULES.has(b.mod.split('.')[0])) continue;
+      const attrs = [...new Set([...body.matchAll(new RegExp(`(?<![\\w.])${esc(b.bind)}\\.(\\w+)\\s*\\(`, 'g'))].map((m) => m[1]))];
+      if (b.name === undefined) {
+        for (const a of attrs) if (via(0, b.mod, a)) return true;
+        continue;
+      }
+      if (new RegExp(`(?<!\\bdef\\s+)(?<![\\w.])${b.bind}\\s*\\(`).test(body) && via(b.level, b.mod, b.name)) return true;
+      if (attrs.length) for (const a of attrs) if (via(b.level, b.mod ? `${b.mod}.${b.name}` : b.name, a)) return true;
+    }
+    return false;
+  };
+  if (serves(prep(main, scriptPath, text), null, 0, new Set())) return SERVER;
+  const mainWhy = textUsesCard(text);
+  if (mainWhy) return `${shortName(scriptPath)} ${mainWhy}`;
+
   for (let qi = 0; qi < queue.length; qi += 1) {
     const cur = queue[qi];
     if (qi > 0) {
