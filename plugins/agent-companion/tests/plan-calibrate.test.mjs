@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { makeFixture, runHook, runScript } from './helpers.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
 import { parseUsage } from '../hooks/lib/plan-meter.mjs';
-import { applyPlan, applyAccountPlan, patchOf, storeProposal, acceptProposal, readSamples, dedupeReadings, windowFigures, scanTranscripts, main, lastingChange, ordinaryHeld, MIN_WINDOW_READINGS, MIN_WINDOW_PCT, KEEP_PREVIOUS } from '../scripts/calibrate-weights.mjs';
+import { weightVerdict, applyPlan, applyAccountPlan, patchOf, storeProposal, acceptProposal, readSamples, dedupeReadings, windowFigures, scanTranscripts, main, lastingChange, ordinaryHeld, MIN_WINDOW_READINGS, MIN_WINDOW_PCT, KEEP_PREVIOUS } from '../scripts/calibrate-weights.mjs';
 import { _resetPlanWeightsForTests, planWeights } from '../hooks/lib/plan-allowance.mjs';
 import { readLines } from '../scripts/lib/read-lines.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
@@ -327,6 +327,18 @@ test('applyPlan: a weight changes only when its range leaves out the value in fo
   assert.equal(applyPlan(neg, current).patch.models, undefined);
   // no weight in force: the fit is written
   assert.deepEqual(Object.keys(applyPlan(planResult({ opus: fitModel(1.4, [1.3, 1.5]) }), { ...current, models: { sonnet: { weight: 1 } } }).patch.models), ['opus']);
+});
+
+test('weightVerdict: a weight on the fit bound or a range collapsed to a point is never applied; a sound fit still is', () => {
+  const m = (weight, interval) => ({ weight, interval, readings: 50 });
+  const top = weightVerdict(m(8, [7.9, 8]), 1.4, 6);
+  assert.equal(top.apply, false);
+  assert.match(top.reason, /upper bound/);
+  assert.equal(weightVerdict(m(8, [7.9, 8]), null, 6).apply, false, 'also with no value in force');
+  const point = weightVerdict(m(2, [2, 2]), 1.4, 6);
+  assert.equal(point.apply, false);
+  assert.match(point.reason, /single point/);
+  assert.equal(weightVerdict(m(2, [1.8, 2.2]), 1.4, 6).apply, true, 'a sound fit that leaves out the value in force applies');
 });
 
 test('calibrator inputs: samples file reads both line shapes; near-identical readings dedupe', () => {
