@@ -33,7 +33,7 @@ test('nothing is written to an old ledger folder any more', () => {
   } finally { w.done(); rmSync(old, { recursive: true, force: true }); }
 });
 
-test('old ledger: a stale copy on a reused pid does not count, and reading deletes nothing', () => {
+test('old ledger: a stale copy does not count whatever the process table says, and reading deletes nothing', () => {
   const w = makeWorld(); const old = makeWorld();
   try {
     const pid = fakePid();
@@ -42,10 +42,9 @@ test('old ledger: a stale copy on a reused pid does not count, and reading delet
     const torn = readdirSync(old.dir).find((n) => !n.includes(id));
     utimesSync(join(old.dir, torn), new Date(w.t - 3_600_000), new Date(w.t - 3_600_000));
     const before = snapshot(old.dir);
-    w.starts[pid] = w.t - 60_000; // the pid now belongs to a process that started after the grant
-    assert.equal(readState(ctxOf(w, { foreignDirs: [old.dir] })).leases.length, 0, 'not counted');
-    w.starts[pid] = w.t - 700_000; // started before the grant: it is the process that took the lease
-    assert.equal(readState(ctxOf(w, { foreignDirs: [old.dir] })).leases.length, 1, 'counted with proof');
+    w.starts[pid] = w.t - 700_000; // a start time that fits the grant is no proof here
+    const ask = () => { throw new Error('the process table must not be read for an old folder'); };
+    assert.equal(readState(ctxOf(w, { foreignDirs: [old.dir], procStart: ask, procTable: ask })).leases.length, 0, 'not counted');
     assert.deepEqual(snapshot(old.dir), before, 'old folder untouched');
   } finally { w.done(); old.done(); }
 });
@@ -74,13 +73,59 @@ test('a listing error other than a missing folder is not an empty ledger', () =>
   } finally { w.done(); }
 });
 
-test('a lease file that exists but cannot be read is not absent; a persistent error is thrown', () => {
+const busyFor = (re) => (f, enc) => { if (re.test(f)) { const e = new Error('busy'); e.code = 'EIO'; throw e; } return readFileSync(f, enc); };
+
+test('one unreadable entry: last good content, then a 10 s throw, then the legacy size or left out', () => {
   const w = makeWorld();
   try {
-    plant(w, w.dir, { pid: fakePid(), ageMs: 1000, hbAgeMs: 1000 });
-    const busy = (f, enc) => { if (/lease-.*\.json$/.test(f)) { const e = new Error('busy'); e.code = 'EBUSY'; throw e; } return readFileSync(f, enc); };
-    assert.throws(() => readState(ctxOf(w, { readFile: busy })), { code: 'EBUSY' });
-    assert.equal(readState(ctxOf(w)).leases.length, 1, 'readable again: counted');
+    // A lease that was read once keeps counting from the last good content.
+    const id = plant(w, w.dir, { pid: fakePid(), ageMs: 1000, hbAgeMs: 1000 });
+    let bad = false;
+    const ctx = ctxOf(w, { readFile: (f, enc) => (bad && /lease-.*\.json$/.test(f) ? busyFor(/./)(f, enc) : readFileSync(f, enc)) });
+    assert.equal(readState(ctx).leases.length, 1);
+    bad = true;
+    const st = readState(ctx);
+    assert.equal(st.leases.length, 1, 'last good content');
+    assert.equal(st.leases[0].units, 1);
+    // No good content: throws inside the window (marked so the waiters retry), then the legacy size while the heartbeat is fresh.
+    const id2 = plant(w, w.dir, { pid: fakePid(), ageMs: 1000, hbAgeMs: 1000 });
+    rmSync(join(w.dir, `lease-${id}.json`)); rmSync(join(w.dir, `lease-${id}.hb`));
+    const ctx2 = ctxOf(w, { readFile: busyFor(/lease-.*\.json$/), legacyUnits: 3 });
+    assert.throws(() => readState(ctx2), (e) => e.code === 'EIO' && isTransientFsError(e));
+    w.t += 5_000;
+    assert.throws(() => readState(ctx2), { code: 'EIO' });
+    w.t += 6_000;
+    writeFileSync(join(w.dir, `lease-${id2}.hb`), String(w.t - 1000)); // heartbeat still fresh
+    const late = readState(ctx2);
+    assert.equal(late.leases.length, 1);
+    assert.equal(late.leases[0].units, 3, 'legacy size');
+    assert.ok(existsSync(join(w.dir, `lease-${id2}.json`)), 'nothing removed');
+    writeFileSync(join(w.dir, `lease-${id2}.hb`), String(w.t - 600_000)); // heartbeat gone stale: left out
+    utimesSync(join(w.dir, `lease-${id2}.hb`), new Date(w.t - 600_000), new Date(w.t - 600_000));
+    assert.equal(readState(ctx2).leases.length, 0);
+    assert.ok(existsSync(join(w.dir, `lease-${id2}.json`)), 'still not removed');
+  } finally { w.done(); }
+});
+
+test('an unreadable ticket or reservation is left out after its window, sidecars untouched', () => {
+  const w = makeWorld();
+  try {
+    const tid = hex();
+    writeFileSync(join(w.dir, `ticket-${tid}.json`), JSON.stringify({ pid: fakePid(), createdAt: w.t, heartbeatAt: w.t, kind: 'run' }));
+    const side = join(w.dir, `ticket-${tid}.passed`);
+    writeFileSync(side, '2');
+    utimesSync(side, new Date(w.t - 3_600_000), new Date(w.t - 3_600_000));
+    const rid = hex();
+    writeFileSync(join(w.dir, `reservation-${rid}.json`), JSON.stringify({ id: rid, resource: 'box', forGroup: 'g', owner: { pid: 0 }, createdAt: w.t, expiresAt: w.t + 60_000 }));
+    const active = join(w.dir, `reservation-${rid}.active`);
+    writeFileSync(active, '1');
+    const ctx = ctxOf(w, { readFile: busyFor(/(ticket|reservation)-.*\.json$/) });
+    assert.throws(() => readState(ctx), { code: 'EIO' });
+    w.t += 11_000;
+    const st = readState(ctx);
+    assert.equal(st.tickets.length, 0);
+    assert.equal(st.reservations.length, 0);
+    assert.ok(existsSync(side) && existsSync(active) && existsSync(join(w.dir, `ticket-${tid}.json`)), 'all files kept');
   } finally { w.done(); }
 });
 
@@ -103,16 +148,18 @@ test('sidecars of a lease or ticket that exists by name are not swept as orphans
   } finally { w.done(); }
 });
 
-test('an empty or non-numeric heartbeat file is unknown, not stale', () => {
+test('an empty or non-numeric heartbeat file counts by its modification time', () => {
   const w = makeWorld();
   try {
     const pid = fakePid();
-    const idEmpty = plant(w, w.dir, { pid, ageMs: 600_000, hb: '' });
+    const idEmpty = plant(w, w.dir, { pid, ageMs: 600_000, hb: '' }); // written just now: fresh
     const idJunk = plant(w, w.dir, { pid, ageMs: 600_000, hb: '12ab' });
-    const idOld = plant(w, w.dir, { pid, ageMs: 600_000 }); // a real old number: stale
+    const idCut = plant(w, w.dir, { pid, ageMs: 600_000, hb: '' }); // cut off long ago, pid reused: stale
+    const old = new Date(w.t - 3_600_000);
+    utimesSync(join(w.dir, `lease-${idCut}.hb`), old, old);
     const ids = readState(ctxOf(w), { reclaim: false }).leases.map((l) => l.id).sort();
     assert.deepEqual(ids, [idEmpty, idJunk].sort());
-    assert.ok(!ids.includes(idOld));
+    assert.ok(!ids.includes(idCut));
   } finally { w.done(); }
 });
 
@@ -151,7 +198,7 @@ test('tombstone write: retried on a transient error, and the lease is kept when 
   } finally { w.done(); }
 });
 
-test('resize writes nothing when the admit lock was taken over', () => {
+test('resize changes nothing when the admit lock was taken over, and the lease stays managed', () => {
   const w = makeWorld({ cores: 64, budget: 16 });
   try {
     let steal = false;
@@ -160,11 +207,16 @@ test('resize writes nothing when the admit lock was taken over', () => {
       return readFileSync(f, enc);
     };
     const a = acquire({ ...w.opts, readFile, kind: 'full', desired: 5 });
-    const units = () => w.leases()[0].units;
-    assert.equal(units(), 5);
+    assert.equal(w.leases()[0].units, 5);
     steal = true;
-    try { a.resize(2); } catch { /* the turn is lost; nothing was written */ }
-    assert.ok(!w.leases().some((l) => l.units === 2), 'the resize was not written');
+    const got = a.resize(2);
+    assert.equal(got.units, 5, 'memory still says 5');
+    assert.equal(w.leases()[0].units, 5, 'file still says 5');
+    steal = false;
+    rmSync(join(w.dir, 'admit.lock'), { force: true });
+    assert.equal(a.resize(2).units, 2, 'the lease was not degraded: a later resize works');
+    assert.equal(w.leases()[0].units, 2);
+    a.release();
   } finally { w.done(); }
 });
 

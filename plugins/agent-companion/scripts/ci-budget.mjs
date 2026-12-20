@@ -137,8 +137,9 @@ const DEBRIS_MAX_AGE_MS = 600_000; // *.tmp-* / *.stale-* left by a crash betwee
 // for a moment, and open, rename and unlink fail with one of these (graceful-fs retries rename for the same three).
 // Anything else (ENOSPC, EROFS, ENOENT of the ledger root, a bug) will not clear by waiting.
 // EACCES is transient on Windows only: on Linux and macOS it is a permission setting that waiting will not change.
-const ADMIT_RETRY_CODES = process.platform === 'win32' ? ['EPERM', 'EBUSY', 'EACCES'] : ['EPERM', 'EBUSY'];
-export const isTransientFsError = (err, platform = process.platform) => ['EPERM', 'EBUSY', ...(platform === 'win32' ? ['EACCES'] : [])].includes(err?.code);
+// An error from one ledger entry that is still inside its 10 s window (`ledgerEntry`, see readEntry) is retried the same way.
+export const isTransientFsError = (err, platform = process.platform) => err?.ledgerEntry === true
+  || ['EPERM', 'EBUSY', ...(platform === 'win32' ? ['EACCES'] : [])].includes(err?.code);
 
 // Run a sync ledger step; on a transient error retry with backoff (50 ms doubling to 2 s) until `ctx.ledgerRetryMs` has
 // passed, then rethrow with `retriedMs` set. A non-transient error is rethrown at once (retriedMs 0).
@@ -705,13 +706,46 @@ function readJson(file, { ctx = null, noDrop = false } = {}) {
   }
 }
 
-// The heartbeat time, 0 for a file that is missing, null (unknown) for one that is empty or not a number: a writer
-// caught half way through must not make a live lease look stale.
+// One ledger entry that stays unreadable must not stop the whole queue. Per process (per ctx): the last good content of each
+// entry file, and when its reading first failed. A failing entry is read from that memory; with none, the read throws (the
+// caller's turn is tried again) for ENTRY_FAIL_MS, then readEntry returns UNREADABLE and the caller decides.
+const ENTRY_FAIL_MS = 10_000;
+const UNREADABLE = Symbol('unreadable');
+const entryMemos = new WeakMap();
+function entryMemoOf(ctx, listed) {
+  let m = entryMemos.get(ctx);
+  if (!m) { m = { good: new Map(), failAt: new Map() }; entryMemos.set(ctx, m); }
+  const gone = new Set(listed);
+  for (const map of [m.good, m.failAt]) for (const k of [...map.keys()]) if (!gone.has(k)) map.delete(k);
+  return m;
+}
+function readEntry(ctx, memo, dir, name) {
+  try {
+    const d = readJson(join(dir, name), { ctx });
+    memo.failAt.delete(name);
+    if (d) memo.good.set(name, d); else memo.good.delete(name);
+    return d;
+  } catch (err) {
+    const good = memo.good.get(name);
+    if (good) return good;
+    const at = memo.failAt.get(name) ?? ctx.now();
+    memo.failAt.set(name, at);
+    if (ctx.now() - at < ENTRY_FAIL_MS) { err.ledgerEntry = true; throw err; }
+    return UNREADABLE;
+  }
+}
+
+// The heartbeat time: 0 for a file that is missing; for one that is empty, not a number or unreadable, its modification time
+// (a writer caught half way through must not make a live lease look stale); null only when that cannot be read either.
 function readHb(file) {
   let raw;
-  try { raw = readFileSync(file, 'utf8').trim(); } catch (err) { return err?.code === 'ENOENT' ? 0 : null; }
+  try { raw = readFileSync(file, 'utf8').trim(); } catch (err) { if (err?.code === 'ENOENT') return 0; return mtimeOf(file); }
   const n = Number(raw);
-  return raw !== '' && Number.isFinite(n) ? n : null;
+  return raw !== '' && Number.isFinite(n) ? n : mtimeOf(file);
+}
+// The file's modification time (what a cut-off or unreadable heartbeat file still says), null when that cannot be read either.
+function mtimeOf(file) {
+  try { const t = statSync(file).mtimeMs; return Number.isFinite(t) ? t : null; } catch { return null; }
 }
 
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -722,7 +756,7 @@ function staleReason(ctx, e) {
   if (e.boundPid > 0) return ctx.isAlive(e.boundPid) ? null : 'process is gone';
   if (!ctx.isAlive(e.pid)) return 'process is gone';
   if (e.hbSide === null) return null; // heartbeat file unreadable or empty: unknown, not stale
-  const hb =Math.max(num(e.heartbeatAt), num(e.hbSide), num(e.startedAt), num(e.createdAt));
+  const hb = Math.max(num(e.heartbeatAt), num(e.hbSide), num(e.startedAt), num(e.createdAt));
   if (ctx.now() - hb > ctx.staleMs) return 'heartbeat is stale';
   return null;
 }
@@ -735,7 +769,7 @@ function staleReason(ctx, e) {
 // call ctx.procStart (one process-table call). Returns { pid, startedAt } or null (unverified: the
 // stale rule releases it as before).
 const LIVE_SLACK_MS = 5000;
-function verifiedLive(ctx, e, ask, cacheFile) {
+function verifiedLive(ctx, e, ask, cacheFile, sweep) {
   const file = cacheFile ?? join(ctx.dir, `lease-${e.id}.live`);
   const grant = num(e.startedAt) || num(e.createdAt);
   const fits = (s) => Number.isFinite(s) && s > 0 && grant > 0 && s <= grant + LIVE_SLACK_MS;
@@ -744,7 +778,7 @@ function verifiedLive(ctx, e, ask, cacheFile) {
   if (!ask) return null;
   let s = null;
   touchAdmit(ctx); // the call may take 20 s: keep a lock held around it from looking stale
-  try { s = ctx.procStart(e.pid, ctx.sweepTable ?? undefined); } catch { /* unknown */ }
+  try { s = ctx.procStart(e.pid, sweep); } catch { /* unknown */ }
   touchAdmit(ctx);
   s = s === null || s === undefined ? NaN : Number(s);
   if (!fits(s)) return null;
@@ -1216,12 +1250,12 @@ function restoreCtl(ctx, id, cache) {
 // The pid must be the very process that queued the ticket (its start is no later than the ticket, as for a lease), not only a
 // number another program has taken over since: such a ticket is swept at once. The start is cached in ticket-<id>.live; only a
 // sweep (ask) calls the process table.
-function ctlHolds(ctx, e, ask) {
+function ctlHolds(ctx, e, ask, sweep) {
   if (!e.ctl && !e.paused) return false;
   if (!(e.cancel || e.paused || e.sortAt > 0 || e.front)) return false;
   const hb = Math.max(num(e.heartbeatAt), num(e.createdAt));
   if (!(ctx.now() - hb < MAX_PAUSE_MS)) return false;
-  return Boolean(verifiedLive(ctx, e, ask, join(ctx.dir, `ticket-${e.id}.live`)));
+  return Boolean(verifiedLive(ctx, e, ask, join(ctx.dir, `ticket-${e.id}.live`), sweep));
 }
 // The job's own entry among the tickets the sweep left out of the live list (stale, kept for a control on it).
 const ownStale = (state, id) => (state.stale ?? []).find((s) => s.type === 'ticket' && s.id === id) ?? null;
@@ -1281,7 +1315,8 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
   let names = [];
   // Only "folder missing" means an empty ledger; any other listing error must not look like one (the callers retry, then fail open).
   try { names = ledgerRead(ctx, () => (ctx.readdir ?? readdirSync)(ctx.dir)); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
-  ctx.sweepTable = { rows: undefined, read: ctx.procTable ?? null }; // one process-table snapshot per sweep, shared by every stale lease
+  const sweep = { rows: undefined, read: ctx.procTable ?? null }; // one process-table snapshot per sweep, shared by every stale lease; passed down, never kept on ctx
+  const memo = entryMemoOf(ctx, names);
   const resIds = new Set();
   const leases = []; const tickets = []; const staleEntries = []; const reclaimed = []; const reservations = [];
   const leaseIds = new Set(); const ticketIds = new Set(); const endedLeases = [];
@@ -1298,9 +1333,14 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
     if (m) {
       const file = join(ctx.dir, name);
       leaseIds.add(m[1]); // by name, before the read: a lease whose file cannot be parsed still owns its sidecars
-      const d = readJson(file, { ctx });
-      if (!d) continue;
+      const d = readEntry(ctx, memo, ctx.dir, name);
       const hbFile = join(ctx.dir, `lease-${m[1]}.hb`);
+      if (d === UNREADABLE) { // unreadable past its window: it counts at the legacy size while its heartbeat file is fresh, nothing is touched
+        const hbAt = readHb(hbFile);
+        if (hbAt > 0 && ctx.now() - hbAt <= ctx.staleMs) leases.push(unreadableLease(ctx, m[1], file, hbFile, hbAt));
+        continue;
+      }
+      if (!d) continue;
       // Another repo's writer may leave fields out or mistype them: normalize
       // so one sparse lease cannot turn the totals into NaN or break status.
       const hc = Math.trunc(num(d.heavyCost));
@@ -1345,7 +1385,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       // Stale heartbeat, but the wrapper pid is verified to be the holder (not a reused pid): a live
       // holder is flagged and kept, like the idle and max-hold flags, up to the same ceiling.
       if (why === 'heartbeat is stale' && !(e.boundPid > 0)) {
-        const live = verifiedLive(ctx, e, reclaim && !cheap);
+        const live = verifiedLive(ctx, e, reclaim && !cheap, undefined, sweep);
         if (live) {
           const hb = Math.max(num(e.heartbeatAt), num(e.hbSide), num(e.startedAt), num(e.createdAt));
           e.hbStale = { heartbeatAgeMs: Math.max(0, ctx.now() - hb), staleMs: ctx.staleMs, pidStartedAt: live.startedAt };
@@ -1421,8 +1461,8 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
     if (m) {
       const file = join(ctx.dir, name);
       ticketIds.add(m[1]); // by name, before the read (see the lease above)
-      const d = readJson(file, { ctx });
-      if (!d) continue;
+      const d = readEntry(ctx, memo, ctx.dir, name);
+      if (!d || d === UNREADABLE) continue; // unreadable past its window: left out, its sidecars untouched
       const e = {
         ...d, id: m[1], file, pid: num(d.pid),
         kind: d.kind === 'run' ? 'run' : 'full',
@@ -1457,7 +1497,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         staleEntries.push({ ...e, type: 'ticket', stale: why });
         // A frozen wrapper (live pid, stale heartbeat) keeps its ticket while the operator's cancel, pause or order is on it: the
         // sweep would take the file with the control, and the job would run on as if it had never been given. Up to the pause cap.
-        const keepControlled = why === 'heartbeat is stale' && ctlHolds(ctx, e, reclaim);
+        const keepControlled = why === 'heartbeat is stale' && ctlHolds(ctx, e, reclaim, sweep);
         if (reclaim && !keepControlled) {
           if (dropFile(file, ...ticketSideFiles(ctx.dir, m[1]))) {
             reclaimed.push({ type: 'ticket', pid: e.pid, worktree: e.worktree, why });
@@ -1471,8 +1511,8 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
     if (m) {
       const file = join(ctx.dir, name);
       resIds.add(m[1]);
-      const d = readJson(file, { ctx });
-      if (!d) continue;
+      const d = readEntry(ctx, memo, ctx.dir, name);
+      if (!d || d === UNREADABLE) continue;
       const { r, rule } = readReservation(ctx, m[1], file, d);
       if (!rule) { reservations.push(r); continue; }
       staleEntries.push({ ...r, type: 'reservation', stale: rule });
@@ -1536,17 +1576,27 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
   leases.sort((a, b) => num(a.startedAt) - num(b.startedAt) || num(a.pid) - num(b.pid));
   tickets.sort(ticketCmp);
   reservations.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
-  for (const f of readForeignLeases(ctx, leaseIds, reclaim && !cheap)) leases.push(f);
+  for (const f of readForeignLeases(ctx, leaseIds)) leases.push(f);
   return { leases, tickets, stale: staleEntries, reclaimed, legacy, reservations, stop };
+}
+
+// A lease whose file stays unreadable (see readEntry): counted at the legacy size, as a copy of unknown size.
+function unreadableLease(ctx, id, file, hbFile, hbAt) {
+  return {
+    id, file, hbFile, hbSide: hbAt, pid: 0, kind: 'run', repo: '', worktree: '', label: '', project: '', session: '', group: '', boundPid: 0,
+    resources: {}, ramMb: 0, units: ctx.legacyUnits, heavy: 0, heavyCost: ctx.heavyCost, startedAt: hbAt, createdAt: hbAt, heartbeatAt: hbAt,
+    unreadable: true, use: null, measure: null, act: null, testWorkers: null, ctlRun: null, prog: null, progress: null, stuck: null,
+  };
 }
 
 // Leases in the older ledgers (ctx.foreignDirs: the real %LOCALAPPDATA%\ci-budget and the MSIX private copies)
 // that older versions still write while they run. They count toward capacity so a split ledger cannot over-grant.
 // READ-ONLY: never dropped, cleared, renamed, resized or released from here (entries carry foreign: true), and never
 // admitted into. Dead pids and leases past the live-holder ceiling since their last sign of life are ignored. A copy counts
-// only with proof that the pid is still the process that took it: a fresh heartbeat (the main ledger's staleness rule) or,
-// when a sweep may ask (`ask`), a start time that fits the grant. A bound lease has no heartbeat: it counts within the ceiling.
-function readForeignLeases(ctx, seen, ask) {
+// only with proof that the pid is still the process that took it: a fresh heartbeat (the main ledger's staleness rule). No
+// process-table lookup: this runs inside the granting lock in every waiting process. A bound lease has no heartbeat: it counts
+// within the ceiling.
+function readForeignLeases(ctx, seen) {
   const out = [];
   const ceiling = liveCeilingMs(ctx.rules) || 4 * 3600_000;
   for (const dir of ctx.foreignDirs ?? []) {
@@ -1563,13 +1613,7 @@ function readForeignLeases(ctx, seen, ask) {
       const hbRaw = readHb(join(dir, `lease-${m[1]}.hb`));
       const hb = Math.max(num(d.heartbeatAt), num(hbRaw), num(d.startedAt), num(d.createdAt));
       if (ctx.now() - hb > ceiling) continue;
-      if (boundPid <= 0 && !(hbRaw !== null && ctx.now() - hb <= ctx.staleMs)) {
-        // Heartbeat not fresh: only a start time that fits the grant shows this pid is still the one that took it.
-        const grant = num(d.startedAt) || num(d.createdAt);
-        let s = NaN;
-        if (ask) { try { s = Number(ctx.procStart(pid, ctx.sweepTable ?? undefined)); } catch { /* unknown */ } }
-        if (!(Number.isFinite(s) && s > 0 && grant > 0 && s <= grant + LIVE_SLACK_MS)) continue;
-      }
+      if (boundPid <= 0 && !(hbRaw !== null && ctx.now() - hb <= ctx.staleMs)) continue; // no fresh heartbeat: no proof
       seen.add(m[1]);
       const hc = Math.trunc(num(d.heavyCost));
       out.push({
@@ -2182,6 +2226,8 @@ function createLease(ctx, {
     const begin = ctx.now();
     let lastAnnounce = -Infinity;
     for (;;) {
+      let done;
+      try { // a ledger read that fails, or a lock lost 3 turns in a row, leaves the lease as it is (not degraded): the next poll or resize tries again (body not re-indented, to keep the diff small)
       const grows = want.units > rec.units || want.heavy > rec.heavy;
       // Re-sample the machine on every grow, and on request (resample: a lease that
       // is already full size asks again between slices of a long pass).
@@ -2192,7 +2238,7 @@ function createLease(ctx, {
       // one worker per lane; a later request admits more once the load is down.
       const ask = load.over ? { units: Math.min(want.units, 1), heavy: Math.min(want.heavy, 1) } : want;
       const satisfied = (g) => (want.heavy === 0 || g.heavy >= 1) && (want.units === 0 || g.units >= 1);
-      const done = withAdmit(ctx, () => {
+      done = withAdmit(ctx, () => {
         const state = readState(ctx, { reclaim: true });
         const mine = state.leases.find((l) => l.id === id);
         const t = totals(ctx, state);
@@ -2218,23 +2264,28 @@ function createLease(ctx, {
           // (each leaves the other too little room) and none would be granted.
           got = { units: 0, heavy: 0 };
         } else if (got.units + got.heavy === 0) got.units = 1; // never below one worker (<= what it held)
+        if (!admitStillOurs(ctx)) throw admitLostError(); // the lock was taken over while we were frozen: change and write nothing
         rec.units = got.units; rec.heavy = got.heavy; rec.heartbeatAt = ctx.now();
         if (!mine && existsSync(clearedFile)) return satisfied(got); // dropped from outside while we waited: leave it dropped
-        if (!admitStillOurs(ctx)) throw admitLostError(); // the lock was taken over while we were frozen: write nothing
         writeAtomic(ctx, file, rec);
         heartbeat.setRecord(rec);
         try { writeFileSync(hbFile, String(ctx.now())); } catch { /* best effort */ }
         return satisfied(got);
       });
+      } catch (err) {
+        if (err.code !== 'EADMITLOST' && !isTransientFsError(err)) throw err;
+        if (!wait) return { units: rec.units, heavy: rec.heavy };
+        done = false;
+      }
       if (done || !wait) return { units: rec.units, heavy: rec.heavy };
       if (ctx.now() - begin >= ctx.heavyMaxWaitMs) { // no unbounded wait: go on with one heavy worker
         withAdmit(ctx, () => {
+          if (!admitStillOurs(ctx)) throw admitLostError(); // before rec changes: memory, heartbeat thread and file stay one
           rec.heavy = want.heavy > 0 ? 1 : rec.heavy;
           rec.units = want.units > 0 ? Math.max(rec.units, 1) : rec.units;
           if (rec.units + rec.heavy === 0) rec.units = 1;
           rec.heartbeatAt = ctx.now();
           if (!existsSync(file) && existsSync(clearedFile)) return; // dropped from outside: leave it dropped
-          if (!admitStillOurs(ctx)) throw admitLostError();
           writeAtomic(ctx, file, rec);
           heartbeat.setRecord(rec);
         });
