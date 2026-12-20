@@ -31,13 +31,14 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { yieldStep, initialYieldState, YIELD_DEFAULTS } from './gpu-yield.mjs';
-import { outsideUser, fits as fitsCard, gpuConfig } from './gpu-card.mjs';
+import { yieldStep, initialYieldState, awaitingConfirm, YIELD_DEFAULTS } from './gpu-yield.mjs';
+import { outsideUser, fits as fitsCard, gpuConfig, renameRetry } from './gpu-card.mjs';
 import { noteGpuRun, gpuRecord, USED_CARD_MB } from './gpu-jobs.mjs';
 
 export const GPU_RUN_DEFAULTS = Object.freeze({
   firstMs: 20_000, // first reading after the start
   fastMs: 10_000, // reading pace while the job holds the gpu slot, has shown 1 GB on the card, or is paused
+  confirmMs: 6000, // next reading while one outside reading is counted and the job is not paused (at least minGapMs)
   slowMs: 60_000, // reading pace otherwise, from the shared sample
   writeEveryMs: 60_000, // the side file is written on a change, and otherwise at most this often
   retryPauseMs: 60_000, // after a partly failed pause: the next try is this far away at the earliest
@@ -122,7 +123,7 @@ export function createGpuRun(opts = {}) {
     try {
       fs.mkdirSync(o.dir, { recursive: true });
       fs.writeFileSync(tmp, JSON.stringify(body));
-      fs.renameSync(tmp, file);
+      renameRetry(tmp, file, { rename: (a, b) => fs.renameSync(a, b) });
       lastWrite = { at: t, sig };
       return true;
     } catch (err) {
@@ -301,7 +302,7 @@ export function createGpuRun(opts = {}) {
     if (stopped) return;
     const t = now();
     let sample = null;
-    if (typeof o.readCard === 'function') sample = await bounded('the graphics card could not be read', () => o.readCard({ maxAgeMs: fastPace() ? c.maxAgeMs : c.slowMs }), c.callMs);
+    if (typeof o.readCard === 'function') sample = await bounded('the graphics card could not be read', () => o.readCard({ maxAgeMs: fastPace() || awaitingConfirm(ys) ? c.maxAgeMs : c.slowMs }), c.callMs);
     if (stopped) return; // stop() was called while the card was read: the step makes no further contact
     if (!sample?.cur) sample = null;
     const listed = await listJob();
@@ -364,7 +365,9 @@ export function createGpuRun(opts = {}) {
   function run() {
     chain = chain.then(async () => {
       try { await tick(); } catch (err) { sayOnce(failText('a step failed', err)); }
-      schedule(fastPace() ? c.fastMs : c.slowMs);
+      // One outside reading counted: the second one decides, so it comes soon (never closer than the minimum gap).
+      const confirming = awaitingConfirm(ys) && !paused.length && now() >= retryAt;
+      schedule(confirming ? Math.max(c.confirmMs, c.minGapMs) : fastPace() ? c.fastMs : c.slowMs);
     });
     return chain;
   }

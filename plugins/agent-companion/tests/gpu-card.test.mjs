@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  DESKTOP_PROGRAMS, GPU_DEFAULTS, GPU_SAMPLE_FILE, averageUse, fits, gpuConfig, hasPair, outsideReason, outsideUser,
+  DESKTOP_PROGRAMS, FUTURE_SKEW_MS, GPU_DEFAULTS, GPU_SAMPLE_FILE, averageUse, fits, gpuConfig, hasPair, outsideReason, outsideUser,
   parseReading, readSample, takeSample, writeSample,
 } from '../scripts/lib/gpu-card.mjs';
 
@@ -57,16 +57,22 @@ test('a pair too close (under 5 s) or too far apart (over 120 s) gives no averag
   assert.equal(outsideUser({ cur: reading({ at: NOW }), prev: null }, { now: NOW }), 'unknown', 'one reading is not a pair');
 });
 
-test('a process replaced under the same pid is not averaged; without a start time only a counter that never went down says same', () => {
-  const s = one();
-  s.cur.procs[0].start = s.prev.procs[0].start + 5000; // same pid, different start time
-  assert.equal(averageUse(s).size, 0);
-  assert.equal(outsideUser(s, { now: NOW }), null);
+test('a process replaced under the same pid is treated as new, not averaged against the old one', () => {
+  const s = one({ pct: 10 }); // the old process: 10% busy
+  s.cur.procs[0].start = s.prev.procs[0].start + 5000; // same pid, different start time: the old counters mean nothing
+  s.cur.procs[0].eng['3D'] = 9_000_000; // new process: 900 ms of engine time since it started
+  const u = averageUse(s).get(4242);
+  assert.ok(Math.abs(u.usePct - 9) < 0.01, `all of its time counts, over the whole gap: ${u.usePct}`);
+});
+
+test('without a start time: a counter that only went up is the same process, one that went down is new (whole gap)', () => {
   const noStart = one();
   noStart.prev.procs[0].start = null; noStart.cur.procs[0].start = null;
-  assert.equal(averageUse(noStart).size, 1, 'no start time and counters that only went up: same process');
-  noStart.prev.procs[0].eng['3D'] = noStart.cur.procs[0].eng['3D'] + 5000; // counter went down
-  assert.equal(averageUse(noStart).size, 0, 'a counter that went down: a different process');
+  assert.ok(Math.abs(averageUse(noStart).get(4242).usePct - 87) < 0.01, 'same process: the difference');
+  const was = noStart.cur.procs[0].eng['3D'];
+  noStart.prev.procs[0].eng['3D'] = was + 5000; // counter went down: a different process
+  const u = averageUse(noStart).get(4242);
+  assert.ok(Math.abs(u.usePct - 88) < 0.01, `new: its whole running total over the gap: ${u.usePct}`);
 });
 
 test('a program with a bogus memory figure (null) counts on its use alone, and its reason leaves the memory out', () => {
@@ -177,9 +183,9 @@ test('a newest reading older than 120 s decides nothing: unknown for the outside
   const f = fits(old, 1000, undefined, later);
   assert.equal(f.fits, null);
   assert.match(f.reason, /could not be read/);
-  // a reading dated in the future is not trusted either
-  assert.equal(outsideUser(old, { now: NOW - 1000 }), 'unknown');
-  assert.equal(fits(old, 1000, undefined, NOW - 1000).fits, null);
+  // a reading dated well in the future is not trusted either (a few seconds ahead is clock skew: see the skew tests)
+  assert.equal(outsideUser(old, { now: NOW - FUTURE_SKEW_MS - 1 }), 'unknown');
+  assert.equal(fits(old, 1000, undefined, NOW - FUTURE_SKEW_MS - 1).fits, null);
 });
 
 test('config: bad values keep the default, desktop replaces and desktopAdd extends the list', () => {
@@ -258,7 +264,7 @@ test('an old shared reading is never returned when a new reading fails; one with
   const fresh = await takeSample({ dir, now: NOW + 1000, read: failing });
   assert.equal(fresh.cur.at, NOW, 'a fresh shared reading needs no new one');
   // a clock that went backwards: the shared reading is in the future, so it is not trusted when the new one fails
-  assert.equal(await takeSample({ dir, now: NOW - 5000, read: failing }), null);
+  assert.equal(await takeSample({ dir, now: NOW - FUTURE_SKEW_MS - 1, read: failing }), null);
 });
 
 test('writeSample is atomic text: the file holds version 1, the newest and the older reading, and a bad folder is false', () => {

@@ -14,6 +14,32 @@ import { join } from 'node:path';
 
 export const GPU_SAMPLE_FILE = 'gpu-sample.json';
 
+// A reading stamped up to this far ahead of the clock that judges it (two clock calls a few ms apart) counts as taken now.
+export const FUTURE_SKEW_MS = 5000;
+
+/** now - at in ms, with a reading up to FUTURE_SKEW_MS in the future counted as age 0. Further ahead stays negative (unusable). */
+export function ageOf(at, now) {
+  const age = now - at;
+  return age < 0 && age >= -FUTURE_SKEW_MS ? 0 : age;
+}
+
+const RENAME_WAIT_MS = [5, 10, 20, 40]; // about 75 ms in all
+const sleepSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* ignore */ } };
+
+/**
+ * Rename that retries a few times (about 75 ms in all) when Windows says the target is busy (EPERM, EBUSY, EACCES: a reader has
+ * it open at that moment). Any other error, or the last try failing, throws. Seams: opts.rename, opts.sleep, opts.platform.
+ */
+export function renameRetry(from, to, { rename = renameSync, sleep = sleepSync, platform = process.platform } = {}) {
+  for (let i = 0; ; i += 1) {
+    try { rename(from, to); return; } catch (err) {
+      const busy = ['EPERM', 'EBUSY', ...(platform === 'win32' ? ['EACCES'] : [])].includes(err?.code);
+      if (!busy || i >= RENAME_WAIT_MS.length) throw err;
+      sleep(RENAME_WAIT_MS[i]);
+    }
+  }
+}
+
 // Programs that belong to the desktop: they never count as an outside user of the card (a video can read 20 to 30%).
 export const DESKTOP_PROGRAMS = [
   'chrome.exe', 'msedge.exe', 'firefox.exe', 'opera.exe', 'brave.exe', 'vivaldi.exe', 'iexplore.exe', 'msedgewebview2.exe',
@@ -101,14 +127,14 @@ export function writeSample(dir, sample) {
   try {
     mkdirSync(dir, { recursive: true });
     writeFileSync(tmp, JSON.stringify({ v: 1, cur: sample.cur, prev: sample.prev ?? null }));
-    renameSync(tmp, file);
+    renameRetry(tmp, file);
     return true;
   } catch { try { unlinkSync(tmp); } catch { /* none */ } return false; }
 }
 
-/** True when the reading was taken no further back than cfg.maxSpanMs (and not in the future). */
+/** True when the reading was taken no further back than cfg.maxSpanMs (and not further in the future than FUTURE_SKEW_MS). */
 function isFresh(reading, now, c) {
-  const age = now - reading.at;
+  const age = ageOf(reading.at, now);
   return age >= 0 && age <= c.maxSpanMs;
 }
 
@@ -121,12 +147,13 @@ function isFresh(reading, now, c) {
 export async function takeSample({ dir, read, now = Date.now(), cfg } = {}) {
   const c = gpuConfig(cfg);
   const shared = dir ? readSample(dir) : null;
-  if (shared && now - shared.cur.at <= c.maxAgeMs && now - shared.cur.at >= 0) return shared;
+  const sharedAge = shared ? ageOf(shared.cur.at, now) : null;
+  if (shared && sharedAge >= 0 && sharedAge <= c.maxAgeMs) return shared;
   let cur = null;
   try { cur = typeof read === 'function' ? parseReading(await read(), now) : null; } catch { cur = null; }
   if (!cur) return shared && isFresh(shared.cur, now, c) ? shared : null;
   let prev = null;
-  if (shared) prev = now - shared.cur.at >= c.minGapMs ? shared.cur : shared.prev;
+  if (shared) prev = sharedAge >= c.minGapMs ? shared.cur : shared.prev;
   const next = { cur, prev };
   if (dir) writeSample(dir, next);
   return next;
@@ -151,22 +178,30 @@ export function hasPair(sample, cfg) {
 
 /**
  * Average use per process between the two readings: Map pid -> {pid, name, start, memB, usePct}. usePct is the busiest single
- * engine, averaged over the gap. A pid whose process cannot be shown to be the same (start time differs, or no start time and a
- * counter went down) is left out. null when there is no usable pair.
+ * engine, averaged over the gap. The engine figures are running totals per process, so a process that is not in the older
+ * reading, or is a different process under the same pid (start time differs, or no start time and a counter went down), is new:
+ * all its work was done since the older reading. Its use is averaged from the later of (older reading, its start time) to the
+ * newer reading, never over less than cfg.minGapMs (a half-second-old process does not read as 100%). With no start time the
+ * whole gap is used. null when there is no usable pair.
  */
 export function averageUse(sample, cfg) {
   if (!hasPair(sample, cfg)) return null;
+  const c = gpuConfig(cfg);
   const { prev, cur } = sample;
-  const dt100 = (cur.t - prev.t) * 10_000;
+  const gap = cur.t - prev.t;
   const before = new Map(prev.procs.map((p) => [p.pid, p]));
   const out = new Map();
   for (const p of cur.procs) {
     const q = before.get(p.pid);
-    if (!q || !sameProcess(q, p)) continue;
+    const same = !!q && sameProcess(q, p);
+    const base = same ? q.eng : {};
+    let span = gap;
+    if (!same && p.start !== null) span = Math.min(gap, Math.max(cur.t - Math.max(prev.t, p.start), c.minGapMs));
+    const dt100 = span * 10_000;
     let best = 0;
     for (const [k, v] of Object.entries(p.eng)) {
-      if (!(k in q.eng) && p.start === null) continue;
-      const d = v - (q.eng[k] ?? 0);
+      if (same && !(k in base) && p.start === null) continue;
+      const d = v - (base[k] ?? 0);
       if (d > 0) best = Math.max(best, Math.min(100, (d / dt100) * 100));
     }
     out.set(p.pid, { pid: p.pid, name: p.name, start: p.start, memB: p.memB, usePct: best });
@@ -188,7 +223,7 @@ export const programName = (name) => String(name || 'a program').replace(/\.exe$
  * Rule 2: the program outside the queue that counts, or null (none, or no card), or "unknown" (no usable pair of readings yet,
  * or the newest reading is older than cfg.maxSpanMs at `now`).
  * It counts when it is not one of ownPids, not on the desktop list, holds at least cfg.minMemMb of card memory and averages at
- * least cfg.minUsePct. A program whose memory figure is unreadable (null: a bogus counter value) counts on its use alone.
+ * least cfg.minUsePct (see averageUse: a program that started since the older reading counts too). A program whose memory figure is unreadable (null: a bogus counter value) counts on its use alone.
  * The busiest such program is returned as {pid, name, memMb (null when unreadable), usePct, reason}.
  */
 export function outsideUser(sample, { ownPids = [], cfg, now = Date.now() } = {}) {
