@@ -964,6 +964,22 @@ test('a waiting job that started meanwhile: the running row says it is running n
   assert.ok(r.querySelector('.ctl-btns button[data-act="cancel-run"]'));
 });
 
+test('a waiting job that started meanwhile under its own lease id: found by the ticket id it carries', async () => {
+  const t = boot(cancelReading(2000), { cancel: { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const row = t.wait.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  const started = cancelReading(4000);
+  started.waiting = started.waiting.slice(1);
+  started.running = [...started.running, job('lease-of-w1', { tid: 'w1', control: runCtl() })];
+  t.state.view = started;
+  await t.poll();
+  const r = Array.from(t.doc.getElementById('running').children).find((li) => li.dataset.key === 'lease-of-w1');
+  assert.ok(r, 'the job is in the running list');
+  assert.match(r.querySelector('.ctl-msg').textContent, /running now.*cancelled here/);
+});
+
 test('a job with only named slots shows the names and no "no slots"; "no slots" stays where there is neither', async () => {
   const r = reading(2000);
   r.running = [job('r1', { resources: { gpu: 1 } }), job('r2', { resources: { box: 2, gpu: 1 } }), job('r3', { resources: {} })];

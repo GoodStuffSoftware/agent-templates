@@ -186,12 +186,12 @@ test('startHelper.jobCreate sends the request only for a plain, Local\\-prefixed
 
 // ---------------------------------------------------------------- the wrapper
 
-const wrapperRun = async ({ rules, helper, probe, ledger, rulesCpu, order, spawn }) => {
+const wrapperRun = async ({ rules, helper, probe, ledger, rulesCpu, order, spawn, spared = 0 }) => {
   let ctx = null; let child = null; let ticks = 0;
   const lease = {
     id: 'lease1', dir: '', trackable: true, bound: false, off: false, cleared: false, released: false,
     track() { ticks += 1; lease.ticks = ticks; (lease.notes ??= []).push(ctx.sampleNote()); (lease.jobs ??= []).push(ctx.jobCpu()); if (ticks >= 3) setImmediate(() => child.emit('exit', 0, null)); },
-    release() { this.released = true; }, checkCleared: () => false,
+    release() { this.released = true; order?.push('release'); }, sparedAtRelease: spared, checkCleared: () => false,
     recordActivity(_at, _act, ev) { (lease.evs ??= []).push(ev); },
   };
   const io = {
@@ -222,7 +222,7 @@ test('wrapper: the job is created before the command starts, the probe gets the 
     probe: (_pid, o) => { jobOpts.push(o.job ?? null); return { at: Date.now(), active: false, ev: { n: 1 } }; },
   });
   assert.equal(code, 0);
-  assert.deepEqual(order, ['jobCreate Local\\ac-lease-lease1', 'spawn'], 'one job, named after the lease, created before the command starts');
+  assert.deepEqual(order.filter((x) => x !== 'release'), ['jobCreate Local\\ac-lease-lease1', 'spawn'], 'one job, named after the lease, created before the command starts');
   assert.ok(jobOpts.some((j) => j && j.pids.includes(77)), 'the probe received the job pids');
 });
 
@@ -253,7 +253,7 @@ test('wrapper: cpu.jobTree false never asks for a job and says so', async () => 
   assert.equal(ctx.jobReap, false);
 });
 
-test('wrapper: at the orderly end keepMembers is asked once, before the helper closes; with cpu.jobTree false it is never asked', async () => {
+test('wrapper: at the orderly end keepMembers is asked once, after the lease release and before the helper closes, only when the release spared something; with cpu.jobTree false it is never asked', async () => {
   const order = [];
   const mk = () => baseHelper({
     jobCreate: async () => ({ ok: true, q: { cpuMs: 0, total: 1, active: 1, pids: [process.pid] } }),
@@ -261,23 +261,27 @@ test('wrapper: at the orderly end keepMembers is asked once, before the helper c
     keepMembers: async () => { order.push('keep'); return { ok: true, cleared: 1 }; },
     close() { order.push('close'); },
   });
-  const a = await wrapperRun({ helper: mk(), probe: () => null });
+  const a = await wrapperRun({ helper: mk(), probe: () => null, order, spared: 1 });
   assert.equal(a.code, 0);
-  assert.deepEqual(order, ['keep', 'close']);
+  assert.deepEqual(order.filter((x) => x !== 'spawn'), ['release', 'keep', 'close']);
   order.length = 0;
-  const b = await wrapperRun({ helper: mk(), rulesCpu: { jobTree: false }, probe: () => null });
+  const n = await wrapperRun({ helper: mk(), probe: () => null, order, spared: 0 });
+  assert.equal(n.code, 0);
+  assert.deepEqual(order.filter((x) => x !== 'spawn'), ['release', 'close'], 'nothing spared: kill-on-close stays, no request');
+  order.length = 0;
+  const b = await wrapperRun({ helper: mk(), rulesCpu: { jobTree: false }, probe: () => null, order, spared: 1 });
   assert.equal(b.code, 0);
-  assert.deepEqual(order, ['close'], 'no job: no request');
+  assert.deepEqual(order.filter((x) => x !== 'spawn'), ['release', 'close'], 'no job: no request');
 });
 
 test('wrapper: a keepMembers that rejects, throws, answers null or is missing leaves the exit code as it is; one that never answers is waited for about 2 s', async () => {
   const job = { jobCreate: async () => ({ ok: true, q: { cpuMs: 0, total: 1, active: 1, pids: [process.pid] } }), jobQuery: async () => ({ ok: true, cpuMs: 0, total: 1, active: 1, pids: [process.pid] }) };
   for (const [what, keepMembers] of [['rejects', async () => { throw new Error('boom'); }], ['throws', () => { throw new Error('boom'); }], ['returns null', async () => null], ['is missing', undefined]]) {
-    const { code } = await wrapperRun({ helper: baseHelper({ ...job, ...(keepMembers ? { keepMembers } : {}) }), probe: () => null });
+    const { code } = await wrapperRun({ helper: baseHelper({ ...job, ...(keepMembers ? { keepMembers } : {}) }), probe: () => null, spared: 1 });
     assert.equal(code, 0, `keepMembers ${what}`);
   }
   const t0 = Date.now();
-  const { code } = await wrapperRun({ helper: baseHelper({ ...job, keepMembers: () => new Promise(() => {}) }), probe: () => null });
+  const { code } = await wrapperRun({ helper: baseHelper({ ...job, keepMembers: () => new Promise(() => {}) }), probe: () => null, spared: 1 });
   assert.equal(code, 0, 'a keepMembers that never answers');
   assert.ok(Date.now() - t0 < 9000, 'the wait for it is capped');
 });
