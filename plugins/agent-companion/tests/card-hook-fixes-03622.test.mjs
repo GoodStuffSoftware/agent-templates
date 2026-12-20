@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { gpuCommand, LIMITS, offDisk, savedDriveKinds, queueStateDir, DRIVE_KINDS_FILE } from '../scripts/lib/gpu-command.mjs';
 import { askGpu, saveDriveKinds } from '../scripts/lib/gpu-ask.mjs';
-import { classifyCommand, gateDecision, backgrounded, scanCommand } from '../hooks/lib/resource-gate.mjs';
+import { classifyCommand, rewriteCommand, gateDecision, backgrounded, scanCommand } from '../hooks/lib/resource-gate.mjs';
 import { queueFreeEnv } from './helpers.mjs';
 
 const norm = (p) => String(p).replace(/\\/g, '/').replace(/^[A-Za-z]:/, '');
@@ -149,7 +149,7 @@ test('drives: the hook reads a listed fixed drive, skips a drive that is not lis
   const known = savedDriveKinds('/state', { read: file({ at, fixed: ['C', 'd'] }), now: () => at + 60_000 });
   assert.equal(known('d'), 'fixed');
   assert.equal(known('D'), 'fixed');
-  assert.equal(known('e'), undefined);
+  assert.equal(known('e'), 'other', 'a fresh list that does not name it: known not fixed (offDisk answers as for unknown)');
   assert.equal(savedDriveKinds('/state', { read: file({ at, fixed: ['d'] }), now: () => at + 13 * 3600_000 })('d'), undefined, 'older than the trust window');
   assert.equal(savedDriveKinds('/state', { read: file('{not json'), now: () => at })('d'), undefined);
   assert.equal(savedDriveKinds('/state', { read: () => { throw new Error('ENOENT'); }, now: () => at })('d'), undefined);
@@ -232,3 +232,38 @@ test('background: the queue run (askGpu) does not ask for the card for a backgro
   assert.equal(ask('python train.py & wait').ask, true);
   assert.equal(ask('python train.py 2>&1 | tee log').ask, true);
 });
+
+// ------------------------------------------------------------------ 2b. a cd folder on D: is looked at unless a fresh saved list shows it is not a fixed disk
+
+function listDir(fixed, at = Date.now()) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'card-hook-list-'));
+  if (fixed) fs.writeFileSync(path.join(dir, DRIVE_KINDS_FILE), JSON.stringify({ fixed, at }));
+  return dir;
+}
+
+function cdCalls(line, cwd, env, via) {
+  const calls = [];
+  const exists = (p) => { calls.push(String(p)); return true; };
+  const deps = { cwd, exists, read: () => { throw new Error('read'); }, stat: () => { throw new Error('stat'); }, platform: 'win32', env };
+  const r = classifyCommand(line, deps);
+  if (via === 'rewrite') {
+    const f = scanCommand(line);
+    // rewriteCommand reads the saved list itself (its context carries no driveKind)
+    rewriteCommand(line, r.heavy, f.flags, '/x/rq.mjs', (cs) => cs[0], 'bash', () => 8, () => 4, { cwd, env, exists, platform: 'win32' });
+  }
+  return calls.filter((c) => /^[A-Z]:|host/i.test(c) && !/^C:/i.test(c));
+}
+
+for (const via of ['classify', 'rewrite']) {
+  test(`share: cd to D: (${via}) is looked at with no list, with a list naming D:, and not with a fresh list without it`, () => {
+    const dirs = [listDir(null), listDir(['c', 'd']), listDir(['c']), listDir(['c'], Date.now() - 24 * 3600 * 1000), listDir(['c', 'd'], Date.now() - 24 * 3600 * 1000)];
+    try {
+      const line = 'cd D:/repo && npx vitest run';
+      const seen = dirs.map((d) => cdCalls(line, 'C:/work', { CI_BUDGET_DIR: d }, via).length > 0);
+      assert.deepEqual(seen, [true, true, false, true, true], 'no list, listed, fresh without D, old list without D, old list with D');
+      for (const d of dirs) assert.deepEqual(cdCalls('cd //host/share/w && npx vitest run', 'C:/work', { CI_BUDGET_DIR: d }, via), [], 'a share is never touched');
+      assert.deepEqual(cdCalls('cd Z:/w && npx vitest run', 'C:/work', { CI_BUDGET_DIR: dirs[2] }, via), [], 'Z: is not in the fresh list');
+      assert.deepEqual(cdCalls('cd w && npx vitest run', 'Z:/work', { CI_BUDGET_DIR: dirs[2] }, via), [], 'a start folder on Z:');
+    } finally { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); }
+  });
+}

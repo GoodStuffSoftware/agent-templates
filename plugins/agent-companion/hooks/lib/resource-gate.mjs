@@ -40,7 +40,7 @@ import { isCloudSession } from './context.mjs';
 import { APPROVED_CLASS, approvedPushClass, entryName, fileKey, lightPushDir, repoKey, submoduleSign, vouch } from './push-approval.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
 import { vitestOwnLimit, commandLineLimit } from './vitest-config.mjs';
-import { gpuCommand, gpuOffInText, offDisk, queueStateDir, savedDriveKinds } from '../../scripts/lib/gpu-command.mjs';
+import { gpuCommand, gpuOffInText, knownOffDisk, queueStateDir, savedDriveKinds } from '../../scripts/lib/gpu-command.mjs';
 export const HEAVY_DENY_PREFIX = 'Heavy command ('; // the deny text starts with it; designed-denies.mjs lists it
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts');
@@ -1287,7 +1287,7 @@ function vitestWorkersFallback(rules) {
  * The folder the command segment starting at `start` runs in: `cwd` when no `cd` comes before it, the folder of a lone
  * leading `cd <dir> &&`; null when it is anything else (another cd, a variable, a missing folder): the caller adds nothing.
  */
-function segmentDir(command, start, cwd, shell, exists, { platform = process.platform, driveKind } = {}) {
+function segmentDir(command, start, cwd, shell, exists, { platform = process.platform, driveKind: kinds, env } = {}) {
   const pre = command.slice(0, start);
   if (!/(?:^|[\s;&|(])(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?=$|[\s;&|)])/i.test(pre)) return cwd;
   const lead = leadingCd(command, shell);
@@ -1297,13 +1297,14 @@ function segmentDir(command, start, cwd, shell, exists, { platform = process.pla
   if (/[$`~*?%]/.test(p) || p === '-') return null;
   // The platform the caller runs on (a test injects it; the process platform is the default). On Windows a share (`//host/share`, `\\host\share`)
   // or a drive that is not a fixed disk gets no file call, whichever spelling it has: a dead one stalls the hook. On Linux and macOS `//host` is a local path.
+  const driveKind = kinds ?? (platform === 'win32' ? savedDriveKinds(queueStateDir(env)) : null); // a caller with no list of its own (rewriteCommand) reads the saved one
   if (platform === 'win32') {
     if (/^\/[a-zA-Z](?:\/|$)/.test(p)) p = `${p[1]}:${p.slice(2) || '/'}`; // Git Bash /c/x is C:/x
     else if (p.startsWith('/')) return null; // a POSIX path whose Windows place is not known here
-    if (offDisk(p, { platform, driveKind }) || offDisk(cwd, { platform, driveKind })) return null;
+    if (knownOffDisk(p, { platform, driveKind }) || knownOffDisk(cwd, { platform, driveKind })) return null;
   }
   const full = resolve(cwd, p);
-  if (platform === 'win32' && offDisk(full, { platform, driveKind })) return null;
+  if (knownOffDisk(full, { platform, driveKind })) return null;
   return exists(full) ? full : null;
 }
 

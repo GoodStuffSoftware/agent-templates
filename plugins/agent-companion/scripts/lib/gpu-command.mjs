@@ -45,24 +45,39 @@ export function offDisk(p, { platform = process.platform, driveKind = null, syst
   return k === 'fixed' ? false : !(k === undefined && d === String(systemDrive).slice(0, 1).toLowerCase());
 }
 
+/**
+ * Windows only: true when the place is KNOWN not to be a local disk: a share in any spelling, or a drive letter that `driveKind` answers 'other' for
+ * (a fresh saved list that does not name it). A drive nothing is known about (no list, an old or broken one) is false: the caller may look at it.
+ * offDisk is the stricter question (unknown non-system drives count as off); this is the one for a place that was read before the saved list existed.
+ */
+export function knownOffDisk(p, { platform = process.platform, driveKind = null } = {}) {
+  if (platform !== 'win32') return false;
+  const s = String(p ?? '').replace(/\\/g, '/');
+  if (s.startsWith('//')) return true;
+  const d = (/^([A-Za-z]):/.exec(s)?.[1] ?? (s.startsWith('/') ? /^([A-Za-z]):/.exec(process.cwd())?.[1] ?? '' : ''))[0]?.toLowerCase();
+  return !!d && typeof driveKind === 'function' && driveKind(d) === 'other';
+}
+
 // The fixed drives of this machine, saved by the queue (`run`, lib/gpu-ask.mjs) in its state folder so the hook, which cannot ask Windows
 // itself without a slow call, may read a script on D:. A drive that is not listed (or a file that is old or unreadable) stays skipped.
 export const DRIVE_KINDS_FILE = 'drive-kinds.json';
 export const DRIVE_KINDS_TRUST_MS = 12 * 60 * 60 * 1000;
 /** The queue's state folder, the same as ci-budget.mjs budgetDir (that file is too big to load in a hook). */
 export const queueStateDir = (env = process.env) => env.CI_BUDGET_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion', 'ci-budget');
-/** `driveKind` for offDisk from the saved file: 'fixed' for a listed drive, else undefined. Reads the file once, on the first question. */
-export function savedDriveKinds(dir, { read = (f) => readFileSync(f, 'utf8'), now = Date.now } = {}) {
+/** `driveKind` from the saved file: 'fixed' for a listed drive; 'other' for any other drive (not the system drive) while the list is fresh; undefined when nothing is known (no list, old or unreadable) and for the system drive. Reads the file once, on the first question. offDisk treats 'other' and undefined alike for a non-system drive, so its answers do not change. */
+export function savedDriveKinds(dir, { read = (f) => readFileSync(f, 'utf8'), now = Date.now, systemDrive = process.env.SystemDrive || 'C:' } = {}) {
   let fixed = null;
+  let fresh = false;
   return (letter) => {
     if (fixed === null) {
       fixed = new Set();
       try {
         const j = JSON.parse(read(join(dir, DRIVE_KINDS_FILE)));
-        if (Array.isArray(j?.fixed) && Math.abs(now() - Number(j.at)) < DRIVE_KINDS_TRUST_MS) for (const l of j.fixed) fixed.add(String(l).toLowerCase());
+        if (Array.isArray(j?.fixed) && Math.abs(now() - Number(j.at)) < DRIVE_KINDS_TRUST_MS) { fresh = true; for (const l of j.fixed) fixed.add(String(l).toLowerCase()); }
       } catch { /* none saved: nothing is known */ }
     }
-    return fixed.has(String(letter).toLowerCase()) ? 'fixed' : undefined;
+    const l = String(letter).toLowerCase();
+    return fixed.has(l) ? 'fixed' : fresh && l !== String(systemDrive).slice(0, 1).toLowerCase() ? 'other' : undefined;
   };
 }
 
