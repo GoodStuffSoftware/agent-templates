@@ -34,7 +34,7 @@
 
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { basename, dirname, join, relative, resolve, isAbsolute } from 'node:path';
+import { basename, dirname, join, relative, resolve, isAbsolute, win32 } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isCloudSession } from './context.mjs';
 import { APPROVED_CLASS, approvedPushClass, entryName, fileKey, lightPushDir, repoKey, submoduleSign, vouch } from './push-approval.mjs';
@@ -1303,7 +1303,7 @@ function segmentDir(command, start, cwd, shell, exists, { platform = process.pla
     else if (p.startsWith('/')) return null; // a POSIX path whose Windows place is not known here
     if (knownOffDisk(p, { platform, driveKind }) || knownOffDisk(cwd, { platform, driveKind })) return null;
   }
-  const full = resolve(cwd, p);
+  const full = (platform === 'win32' ? win32.resolve : resolve)(cwd, p); // the caller's path rules, not only this process's
   if (knownOffDisk(full, { platform, driveKind })) return null;
   return exists(full) ? full : null;
 }
