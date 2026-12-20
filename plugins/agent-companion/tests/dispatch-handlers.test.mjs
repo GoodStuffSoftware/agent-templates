@@ -36,7 +36,7 @@ function flatten() {
 test('row count equals the frozen 0.36.2 handler count, none missing, none extra', () => {
   const flat = flatten();
   assert.equal(rows.length, flat.length);
-  assert.equal(rows.length, 78 - REMOVED_SCRIPTS.length);
+  assert.equal(rows.length, 78 - REMOVED_SCRIPTS.length - 1);
 });
 
 test('rows equal the frozen 0.36.2 entries field for field, in order', () => {

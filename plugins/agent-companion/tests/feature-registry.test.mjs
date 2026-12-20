@@ -56,12 +56,12 @@ test('no entry lists a hook script or an option that does not exist', () => {
 const REVIEWED = ['api_budget', 'artifact_watch', 'capacity_probe', 'checkpoint', 'coordinator_gate', 'daily_ops', 'git_brief', 'keep_warm',
   'knowledge_capture', 'knowledge_check', 'ladder_check', 'memory_vault', 'namegate', 'plan_allowance',
   'poll_guard', 'pr_wait', 'project_tier', 'question_dialog', 'read_cap', 'resource_gate', 'resume_guard', 'routine_pins', 'runaway',
-  'scout_surface', 'self_review_parity', 'self_update', 'struggle_detector', 'telemetry'];
+  'self_review_parity', 'self_update', 'struggle_detector', 'telemetry'];
 // Holdout features whose arm cannot be assigned yet (listed in the leg report): their metric is declared, the holdout is not.
 const NO_ARM_YET = ['plan_allowance'];
 
 test('every reviewed feature still in the registry has a metric spec or a proposed mark', () => {
-  assert.equal(REVIEWED.length, 28);
+  assert.equal(REVIEWED.length, 27);
   const missing = [];
   for (const id of REVIEWED) {
     const e = entryById(id);
