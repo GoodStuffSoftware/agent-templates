@@ -56,7 +56,7 @@ test('the retired memory line in a spawn brief is charged to memory_brief', () =
 
 test('the retired read-budget nudge and refusal text is charged to read_budget; the outline text stays read_dedupe', () => {
   assert.equal(attribute(null, '[agent-companion] read budget: you have read 300 distinct lines of a.mjs and this read passes 300.'), 'read_budget');
-  assert.equal(attribute('bash-read.mjs', 'Read budget: you have already read 400 distinct lines of a.mjs (budget 400).'), 'read_budget');
+  assert.equal(attribute(null, 'Read budget: you have already read 400 distinct lines of a.mjs (budget 400).'), 'read_budget');
   assert.equal(attribute('bash-read.mjs', '[agent-companion] outline of a.mjs (500 lines, name:line): f:1'), 'read_dedupe');
 });
 
