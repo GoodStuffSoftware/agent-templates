@@ -28,8 +28,8 @@
 // injected line. Both weeks need at least MIN_SUCCESSORS successors. A baseline under that records "no baseline yet", and `check` measures the
 // baseline week again until it qualifies; a check week under it gives no verdict (check again a week later, over the longer window); after 3
 // checks with no verdict the trial ends as "inconclusive". A run the time limit stopped still counts when it has at least MIN_SUCCESSORS successors (the verdict says it was partial).
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync, renameSync } from 'node:fs';
-import { createInterface } from 'node:readline';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync, renameSync } from 'node:fs';
+import { readLines } from './lib/read-lines.mjs';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,8 +65,8 @@ const tryJson = (l) => { try { return JSON.parse(l); } catch { return null; } };
 const textOf = (c) => typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => (typeof b === 'string' ? b : b && typeof b.text === 'string' ? b.text : '')).join('') : '';
 
 async function eachLine(file, fn) {
-  const rl = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-  try { for await (const line of rl) { if (line && fn(line) === false) break; } } finally { rl.close(); }
+  // The shared line reader: little memory, closes the file on every path, and an unreadable file throws to the caller.
+  for (const line of readLines(file)) { if (line && fn(line) === false) break; }
 }
 function readFirstLine(file) {
   let fd;
