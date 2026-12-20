@@ -136,8 +136,9 @@ function usageOf(line) {
 export const TEXT_FEATURE = [
   [/\[agent-companion: standing rules\]/, 'standing_rules'], [/\[agent-companion: reporting contract\]/, 'brevity'], [/\[agent-companion: memory/, 'memory_brief'], // memory_brief retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it
   [/self-review protocol/, 'self_review_parity'], [/^\s*Git: /, 'git_brief'], [/\[agent-companion\] capacity:/, 'resource_gate'], [/Context at \d+K/, 'subagent_handoff_limits'],
-  [/added since this session/, 'session_signals'], [/read budget|distinct lines/, 'read_budget'], [/environment variable VALUES/, 'env_dump_guard'],
-  [/^New flags: /, 'session_signals'], // 0.36.1: scout_surface merged into the catch-up note
+  [/added since this session/, 'session_signals'], // session_signals retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it
+  [/read budget|distinct lines/, 'read_budget'], [/environment variable VALUES/, 'env_dump_guard'],
+  [/^New flags: /, 'session_signals'], // old catch-up note (retired 0.36.22; scout_surface flags were merged into it in 0.36.1)
   [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'], // kept for transcripts written before 0.36.1 (also the triage line)
   [/\[agent-companion\] subagent context:|\] subagent .* handed off: "DONE: partial/, 'subagent_handoff_limits'],
   [/\[agent-companion\] \d+ of \d+ steps used:|\[agent-companion\] Step \d+: the checkpoint your brief set/, 'step_budget'],
@@ -1190,7 +1191,7 @@ export const TELEMETRY_FILES = [
   ['coordinatorMessages', 'coordinator-messages.jsonl'], ['prWait', 'pr-wait.jsonl'], ['spawns', 'spawns.jsonl'], ['apiReviews', 'api-reviews.jsonl'],
   ['readCap', 'read-cap.jsonl'], ['reviewVerdicts', 'review-verdicts.jsonl'], ['allowance', 'allowance.jsonl'], ['ladderCheck', 'ladder-check.jsonl'],
   ['selfUpdate', 'self-update.jsonl'], ['artifactWatch', 'artifact-watch.jsonl'], ['checkpoint', 'checkpoint.jsonl'], ['statusChecks', 'status-checks.jsonl'],
-  ['sessionSignals', 'session-signals.jsonl'], ['codeIndex', 'code-index.jsonl'], ['bashExit', 'bash-exit.jsonl'], ['ossWatch', 'oss-watch.jsonl'], ['noticeHold', 'notice-hold.jsonl'],
+  ['codeIndex', 'code-index.jsonl'], ['bashExit', 'bash-exit.jsonl'], ['ossWatch', 'oss-watch.jsonl'], ['noticeHold', 'notice-hold.jsonl'],
 ];
 
 // The resource queue's grants.jsonl (epoch-ms `ts`, `waitedMs`) read as telemetry rows: `at` ISO, `_t` ms, plus `event: 'queued'` and `wait_ms`

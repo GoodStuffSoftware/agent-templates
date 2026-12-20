@@ -2669,6 +2669,7 @@ export const RETIRED_OPTIONS = Object.freeze([
   'memory_brief_mode',
   'memory_brief_max_hits',
   'memory_brief_min_score',
+  'catchup_note',
 ]);
 export function isRetiredOption(key) { return RETIRED_OPTIONS.includes(key); }
 
@@ -3756,7 +3757,7 @@ export const REVIEWER_SESSION_ENV = 'AC_REVIEWER_SESSION';
 export const isReviewerSession = (env = process.env) => String((env && env[REVIEWER_SESSION_ENV]) || '') === '1';
 export const REVIEWER_OFF_HOOKS = Object.freeze([
   // lead and orchestration behaviour
-  'delegation-guard', 'standing-rules', 'advisory-b', 'session-delta', 'struggle-detector', 'settings-journal',
+  'delegation-guard', 'standing-rules', 'advisory-b', 'struggle-detector', 'settings-journal',
   'self-update', 'scout-surface', 'ladder-check', 'git-brief', 'telemetry-send',
   // spawn, worker and routine hooks (their tools are not in a reviewer's toolset)
   'spawn-guard', 'spawn-log', 'resume-guard', 'coordinator-gate', 'subagent-brevity', 'review-verdict', 'runaway-check', 'runaway-notice',

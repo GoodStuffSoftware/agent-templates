@@ -81,7 +81,7 @@ test('collectTelemetry: reads every new file, normalises grants, and a missing f
     assert.equal(t.prWait.length, 1);
     assert.equal(t.apiReviews.length, 1);
     assert.equal(t.ladderCheck.length, 1);
-    assert.deepEqual(t.spawns, []); assert.deepEqual(t.readCap, []); assert.deepEqual(t.allowance, []); assert.deepEqual(t.sessionSignals, []);
+    assert.deepEqual(t.spawns, []); assert.deepEqual(t.readCap, []); assert.deepEqual(t.allowance, []);
     assert.equal(t.resourceGrants.length, 1);
     assert.equal(t.resourceGrants[0].wait_ms, 5000);
     assert.equal(t.resourceGrants[0].event, 'queued');

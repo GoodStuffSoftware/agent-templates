@@ -88,7 +88,6 @@ Features that have no row above, or that moved class. Same metric names as the l
 |---|---|---|
 | Plan allowance: `plan_allowance` | token | No holdout. Benefit: workers whose `final_pct` stayed at or under 100 (overrun is `final_pct > 100`; rows in `allowance.jsonl`, see TELEMETRY.md). The meter itself is telemetry. |
 | Project tier: `project_tier` | token | Estimator: low-risk writer spawns that skipped a reviewer times a review's cost. Guardrail: high-risk landings without review must be 0. |
-| Session signals: `session_signals` (absorbs scout surface) | token | No holdout; the corrections counter is a report-only placeholder (`session-signals.jsonl`, see TELEMETRY.md). |
 | Artifact watch, self-update, routine pins, window check | safety | Benefit: incidents caught (`artifact-watch.jsonl`, `self-update.jsonl`, `routine-pin` denials, `status-checks.jsonl`). Never held out. |
 | Daily ops, memory vault | infrastructure | Inject no text; excluded from the deprecation rule. |
 

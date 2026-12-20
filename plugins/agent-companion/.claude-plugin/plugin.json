@@ -196,7 +196,7 @@
     "scout_surface": {
       "type": "boolean",
       "title": "Scout surface",
-      "description": "Deprecated in 0.36.1, no-op: merged into the catch-up note, which lists each new scout flag (and open release-watch flags) once, on a prompt of an attended main session. Turn that off with catchup_note. The setting is still accepted and ignored.",
+      "description": "Deprecated in 0.36.1, no-op. It once merged into the catch-up note, which was removed in 0.36.22, so the passive scout flag list is no longer shown. The setting is still accepted and ignored.",
       "default": true
     },
     "scout_suppress": {
@@ -1230,12 +1230,6 @@
       "title": "Release watch: hours between standing-health looks",
       "description": "Minimum hours between two standing-health looks. Default 24 (operator rule: daily).",
       "default": 24
-    },
-    "catchup_note": {
-      "type": "boolean",
-      "title": "Catch-up note",
-      "description": "Once per item per session, add a short note listing what arrived after the session started: new standing rules, new MEMORY.md index lines, new CLAUDE.md lines, and always/never instructions the operator typed in another session in the last 24 hours. Advisory only; silent when nothing is new.",
-      "default": true
     },
     "routine_placement_note": {
       "type": "boolean",

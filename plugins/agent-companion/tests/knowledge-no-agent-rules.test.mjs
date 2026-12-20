@@ -5,7 +5,7 @@
 // stays byte-identical. Fixture paths and made-up text only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, readFileSync, existsSync, utimesSync } from 'node:fs';
+import { writeFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { makeFixture, runHook, readJsonl, decisionOf } from './helpers.mjs';
 import { appendLog } from '../hooks/lib/context.mjs';
@@ -16,7 +16,6 @@ import { knowledgePath, KINDS, ENFORCE_LEVELS, STATUSES } from '../hooks/lib/kno
 const SPAWN = 'hooks/spawn-guard.mjs';
 const BEFORE = 'hooks/subagent-context.mjs';
 const ADVISORY = 'hooks/advisory-b.mjs';
-const DELTA = 'hooks/session-delta.mjs';
 const CAPTURE = 'hooks/knowledge-capture.mjs';
 const MODE_ENV = 'CLAUDE_PLUGIN_OPTION_KNOWLEDGE_ACTIONS';
 const BRIEF = 'TYPE: bounded-feature\nROLE: writer\nPlease frobnicate the widget in the build.';
@@ -78,18 +77,6 @@ function runChannels(fx, mode) {
   return outs;
 }
 
-function deltaOutput(fx, mode, records) {
-  const env = envOf(mode);
-  const claude = join(fx.dir, '.claude');
-  mkdirSync(claude, { recursive: true });
-  const payload = { session_id: sid(), cwd: fx.alpha, hook_event_name: 'UserPromptSubmit', prompt: 'hello' };
-  runHook(DELTA, { ...payload, source: 'startup' }, { args: ['--event', 'snapshot'], env });
-  writeFileSync(knowledgePath(), JSON.stringify({ version: 1, records }));
-  const t = new Date(Date.now() + 5000);
-  utimesSync(knowledgePath(), t, t);
-  return all(runHook(DELTA, payload, { args: ['--event', 'diff'], env }));
-}
-
 for (const mode of ['operator', 'active']) {
   test(`${mode} mode: no agent text on any channel, the operator text on the matching ones`, () => {
     const fx = setup([...agentRecords(), rec('op-same', OP, 'operator')]);
@@ -102,16 +89,6 @@ for (const mode of ['operator', 'active']) {
       assert.ok(rows.every((r) => r.id === 'op-same'), 'no agent record is logged as a would-be fire');
     } finally { fx.cleanup(); }
   });
-
-  test(`${mode} mode: the session delta lists a changed operator record, never an agent record`, () => {
-    const fx = setup([rec('op-same', 'OPERATORTEXT first wording', 'operator')]);
-    try {
-      const out = deltaOutput(fx, mode, [...agentRecords(), rec('op-same', 'OPERATORTEXT second wording', 'operator')]);
-      assert.ok(!out.includes('agent-g-') && !out.includes('agent-p-') && !out.includes(AGENT), out.slice(0, 300));
-      assert.ok(out.includes('changed: op-same'), out.slice(0, 300));
-    } finally { fx.cleanup(); }
-  });
-
 }
 
 test('shadow mode: the fire log never lists an agent record', () => {
