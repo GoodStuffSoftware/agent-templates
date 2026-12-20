@@ -15,6 +15,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { snapOnce, portsOnce, toProcessTable, nativeFallbackReason, noteNative } from './win-proc.mjs';
+import { runningMs } from './gpu-side.mjs';
 
 export const BOX = 'box';
 export const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
@@ -188,14 +189,15 @@ export function liveVerdict(rules, lease, now, env = {}, { alive = true } = {}) 
   const v = rawVerdict(rules, lease, now, env, { alive });
   if (!v?.keep || !alive) return v;
   const ceilingMs = liveCeilingMs(rules);
-  const heldMs = now - Number(lease.startedAt || now);
+  const heldMs = runningMs(lease, now); // held minus the time a graphics-card pause took
   if (!ceilingMs || heldMs <= ceilingMs) return v;
   return { rule: 'live-holder-ceiling', evidence: { heldMs, ceilingMs, flaggedBy: v.rule, ...v.evidence } };
 }
 
 function rawVerdict(rules, lease, now, env, { alive }) {
   const lim = limitsFor(rules, lease);
-  const held = now - Number(lease.startedAt || now);
+  const held = runningMs(lease, now); // held minus paused time (lib/gpu-side.mjs); the same as before for a job never paused
+  const paused = lease.pausedNow === true; // a paused job waits for the card: never idle
   const idle = ruleOf(rules, 'idle');
   const sampleMs = idle?.sampleMs ?? 30_000;
   const act = lease.act;
@@ -206,7 +208,7 @@ function rawVerdict(rules, lease, now, env, { alive }) {
   // The idle rule's reading, or null. Set beside a max-hold flag too, so a holder that is both
   // over time and quiet carries both flags (IDLE? and OVER TIME), not just the first one.
   const idleEvidence = () => {
-    if (!(idle && idle.enabled !== false && (idle.appliesTo ?? ['run']).includes(lease.kind) && lim.idleMs && act)) return null;
+    if (paused || !(idle && idle.enabled !== false && (idle.appliesTo ?? ['run']).includes(lease.kind) && lim.idleMs && act)) return null;
     const minHold = lim.minHoldMs ?? 0;
     if (fresh && held >= minHold && now - act.activeAt > lim.idleMs) {
       return { heldMs: held, idleMs: now - act.activeAt, idleLimitMs: lim.idleMs, lastActivityAt: act.activeAt, sampledAt: act.sampledAt, ...sample };
@@ -218,8 +220,8 @@ function rawVerdict(rules, lease, now, env, { alive }) {
   if (mh && mh.enabled !== false && (mh.appliesTo ?? ['run']).includes(lease.kind) && lim.maxHoldMs && held > lim.maxHoldMs) {
     const evidence = { heldMs: held, maxHoldMs: lim.maxHoldMs };
     const quietMs = lim.idleMs ?? 300_000;
-    const measuredIdle = fresh && now - act.activeAt > quietMs;
-    const activity = measuredIdle ? 'idle' : fresh ? 'active' : 'unknown';
+    const measuredIdle = !paused && fresh && now - act.activeAt > quietMs;
+    const activity = measuredIdle ? 'idle' : paused ? 'paused' : fresh ? 'active' : 'unknown';
     // An exclusive resource (any named one; capacity 1 by default) is cleared only from a
     // holder measured idle; a box-only lease has the plain clear. A live holder of either is
     // flagged "over time" and kept (keep: true), whatever the probe says.

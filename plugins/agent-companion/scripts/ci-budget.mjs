@@ -75,6 +75,8 @@ import {
 } from './lib/resource-rules.mjs';
 import { snapOnce, gpuOnce } from './lib/win-proc.mjs';
 import { makeCardGate, ownProcessesOf, cardMarked, cardShown, markRefreshMs } from './lib/gpu-wait.mjs';
+import { gpuOf, gpuFileMustStay, gpuSideFile, runningMs } from './lib/gpu-side.mjs';
+import { thawPass } from './lib/gpu-thaw.mjs';
 import {
   ALERT_DEFAULTS, runAlertCheck, recordAlertEvent, readAlertsState, openAlerts, lastGrantAt, minText,
 } from './lib/queue-alerts.mjs';
@@ -352,7 +354,7 @@ const CTX_KEYS = [
   'heartbeatMs', 'announceMs', 'sampleMs', 'off', 'legacyDir', 'foreignDirs', 'legacyUnits', 'heavyMaxWaitMs',
   'queueMaxWaitMs', 'ledgerRetryMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
   'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'procTable', 'readdir', 'readFile', 'writeFile', 'jobCpu', 'sampleNote', 'jobReap', 'helperPid', 'snapCostMs', 'jobRate', 'rateControl',
-  'busyHalfLifeS', 'busyStaleS', 'rawSample',
+  'busyHalfLifeS', 'busyStaleS', 'rawSample', 'thaw',
 ];
 
 // ---------------------------------------------------------------- live capacity (scripts/lib/live-capacity.mjs)
@@ -498,6 +500,17 @@ function reapLog(ctx, results) {
 
 /** The orphan pass: recorded trees whose lease is gone and whose wrapper is not running. `table` reuses a snapshot already taken. */
 function reapOrphanPass(ctx, why, table = null) {
+  const out = reapOrphansOnly(ctx, why, table);
+  thawLedger(ctx);
+  return out;
+}
+
+/** The thaw pass (lib/gpu-thaw.mjs): processes a dead graphics-card wrapper left frozen are resumed. No file with entries: no process call. ctx.thaw {resume, readdir} are test seams. */
+function thawLedger(ctx) {
+  try { return thawPass({ dir: ctx.dir, now: ctx.now, isAlive: ctx.isAlive, log: ctx.log, ...(ctx.thaw ?? {}) }); } catch { return null; /* best effort */ }
+}
+
+function reapOrphansOnly(ctx, why, table = null) {
   try {
     const cfg = reapCfg(ctx);
     if (cfg.policy === 'off') return [];
@@ -834,7 +847,7 @@ function noteClear(ctx, e, type, rule, evidence) {
   if (type === 'lease') { // the end row for this lease: ends.jsonl holds every lease end, whatever way it came
     try {
       const at = ctx.now();
-      appendEnd(ctx.dir, { ts: at, id: e.id, label: e.label || '', project: e.project || e.repo || '', durMs: num(e.startedAt) > 0 ? Math.max(0, at - num(e.startedAt)) : 0, how: rule });
+      appendEnd(ctx.dir, { ts: at, id: e.id, label: e.label || '', project: e.project || e.repo || '', durMs: num(e.startedAt) > 0 ? runningMs(e, at) : 0, how: rule });
     } catch { /* a log failure never blocks the queue */ }
   }
 }
@@ -1076,10 +1089,12 @@ function dropTicketFiles(dir, id) {
 // written by the queue app, .ctl by the job's wrapper; .tree is not here on purpose (the orphan pass needs it after the lease).
 const LEASE_SIDE_EXTS = ['hb', 'act', 'live', 'use', 'prog', 'tmpdir', 'tw', 'cancel', 'slow', 'ctl'];
 // The orphan sweep's names: every side file, the tombstone, and the temp names the writers of .cancel, .slow and .ctl use for a moment.
-const LEASE_ORPHAN_RE = new RegExp(`^lease-([0-9a-f]+)\\.(?:${[...LEASE_SIDE_EXTS, 'cleared', 'cancel.tmp', 'slow.tmp', 'ctl.tmp'].join('|')})$`);
+const LEASE_ORPHAN_RE = new RegExp(`^lease-([0-9a-f]+)\\.(?:${[...LEASE_SIDE_EXTS, 'cleared', 'cancel.tmp', 'slow.tmp', 'ctl.tmp', 'gpu\\.[0-9]+\\.[0-9a-z]+\\.tmp'].join('|')})$`);
 // Moves the lease file aside first and returns true only for the caller that removed it (see dropFile).
-function dropLeaseFiles(dir, id) {
-  return dropFile(join(dir, `lease-${id}.json`), ...LEASE_SIDE_EXTS.map((x) => join(dir, `lease-${id}.${x}`)));
+// .gpu (lib/gpu-side.mjs) is not in LEASE_SIDE_EXTS: like .tree it outlives the lease while it names processes that may still be frozen.
+function dropLeaseFiles(dir, id, now = Date.now()) {
+  const gpu = gpuSideFile(dir, id);
+  return dropFile(join(dir, `lease-${id}.json`), ...LEASE_SIDE_EXTS.map((x) => join(dir, `lease-${id}.${x}`)), ...(gpuFileMustStay(gpu, now) ? [] : [gpu]));
 }
 
 // lease-<id>.ctl, written by the job's wrapper only: {v:1, at, pid, state, req, can:{cancel, slow}, why:{cancel, slow}, slow, ended, left:[{pid,name}], spared:[{pid,name}]}.
@@ -1363,6 +1378,12 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       if (e.kind === 'full' && d.kind === 'run') e.kind = 'run';
       e.actFile = join(ctx.dir, `lease-${m[1]}.act`);
       e.act = readAct(e.actFile);
+      // A graphics-card job's side file: paused time is not running time (lib/gpu-side.mjs). Only read when the listing shows it.
+      e.gpu = null; e.pausedMs = 0; e.pausedNow = false;
+      if (listed.has(`lease-${m[1]}.gpu`)) {
+        const g = gpuOf(ctx.dir, m[1], ctx.now());
+        if (g) { e.gpu = g; e.pausedMs = g.pausedMs; e.pausedNow = g.phase === 'paused'; }
+      }
       // Only a young lease needs it: the count stops mattering once the lease is warm (live capacity's warm-up is 33 s).
       e.testWorkers = e.kind === 'run' && ctx.now() - num(e.startedAt) < 120_000 ? readTw(twFile(ctx.dir, m[1])) : null;
       e.useFile = useFile(ctx.dir, m[1]);
@@ -1401,7 +1422,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         staleEntries.push({ ...e, type: 'lease', stale: why });
         // A cheap sweep (status, heartbeat) never asks the process table: a stale heartbeat with a live pid is left for a full sweep.
         if (reclaim && !(cheap && why === 'heartbeat is stale')) {
-          const won = dropLeaseFiles(ctx.dir, e.id);
+          const won = dropLeaseFiles(ctx.dir, e.id, ctx.now());
           endedLeases.push(e);
           if (won) { // only the process that removed it reports and logs it
             reclaimed.push({ type: 'lease', pid: e.pid, worktree: e.worktree, why });
@@ -1417,7 +1438,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         // The hold limit is the class's, or more when this job's own history says it runs longer (only looked up once the class limit is passed).
         let ev = e; let hl = null;
         const classHold = limitsFor(ctx.rules, e).maxHoldMs;
-        if (classHold && e.kind === 'run' && e.ukey && liveOn(ctx) && ctx.now() - num(e.startedAt) > classHold) {
+        if (classHold && e.kind === 'run' && e.ukey && liveOn(ctx) && runningMs(e, ctx.now()) > classHold) {
           try { hl = holdLimitFor(ctx.dir, e.ukey, classHold, lc(ctx), liveCeilingMs(ctx.rules)); } catch { hl = null; }
           if (hl?.derived) ev = { ...e, limits: { ...(e.limits && typeof e.limits === 'object' ? e.limits : {}), maxHoldMs: hl.limitMs } };
         }
@@ -1427,13 +1448,13 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         // Progress (cpu, io, spawn, probe): stuck = quiet for the rule's window AND past the expected hold. Live holders only.
         const stuckRule = ruleOf(ctx.rules, 'stuck');
         if (e.prog && holderAlive && stuckRule?.enabled !== false) {
-          e.progress = stuckOf({ prog: e.prog, act: e.act, startedAt: e.startedAt, maxHoldMs: limitsFor(ctx.rules, ev).maxHoldMs, rule: stuckRule, now: ctx.now() });
+          e.progress = stuckOf({ prog: e.prog, act: e.act, startedAt: e.startedAt, maxHoldMs: limitsFor(ctx.rules, ev).maxHoldMs, rule: stuckRule, now: ctx.now(), pausedMs: e.pausedMs, pausedNow: e.pausedNow });
           if (e.progress?.stuck) e.stuck = e.progress;
         }
         // Held only by a stale heartbeat (no max-hold or idle verdict past the ceiling): the same ceiling.
         if (e.hbStale && !(v && !v.keep)) {
           const ceilingMs = liveCeilingMs(ctx.rules);
-          const heldMs = ctx.now() - (num(e.startedAt) || ctx.now());
+          const heldMs = runningMs(e, ctx.now());
           if (ceilingMs && heldMs > ceilingMs) {
             v = { rule: 'live-holder-ceiling', evidence: { heldMs, ceilingMs, flaggedBy: 'heartbeat-stale', ...e.hbStale } };
           }
@@ -1446,7 +1467,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
           // The tombstone first, so the owner's heartbeat does not put the lease back.
           // No tombstone, no drop: the heartbeat would put the lease back. It stays counted and the next sweep tries again.
           if (!writeTombstone(ctx, m[1], e.pid)) { leases.push(e); continue; }
-          const won = dropLeaseFiles(ctx.dir, e.id);
+          const won = dropLeaseFiles(ctx.dir, e.id, ctx.now());
           endedLeases.push(e);
           if (won) reclaimed.push({ type: 'lease', pid: e.pid, worktree: e.worktree, why: `rule ${v.rule}` });
           if (won) noteClear(ctx, e, 'lease', v.rule, v.evidence);
@@ -1569,6 +1590,13 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         try { if (Date.now() - statSync(join(ctx.dir, name)).mtimeMs > 60_000) tryUnlink(join(ctx.dir, name)); } catch { /* gone */ }
         continue;
       }
+      const gm = /^lease-([0-9a-f]+)\.gpu(?:\.claim-\d+)?$/.exec(name); // a side file that still names frozen processes stays for the thaw pass
+      if (gm) {
+        if (leaseIds.has(gm[1])) continue;
+        const gf = join(ctx.dir, name);
+        try { if (!gpuFileMustStay(gf, Date.now()) && Date.now() - statSync(gf).mtimeMs > 300_000) tryUnlink(gf); } catch { /* gone */ }
+        continue;
+      }
       const m = LEASE_ORPHAN_RE.exec(name);
       if (!m || leaseIds.has(m[1])) continue;
       if (name.endsWith('.cleared') && tombstoneHeld(ctx, join(ctx.dir, name))) continue;
@@ -1587,7 +1615,7 @@ function unreadableLease(ctx, id, file, hbFile, hbAt) {
   return {
     id, file, hbFile, hbSide: hbAt, pid: 0, kind: 'run', repo: '', worktree: '', label: '', project: '', session: '', group: '', boundPid: 0,
     resources: {}, ramMb: 0, units: ctx.legacyUnits, heavy: 0, heavyCost: ctx.heavyCost, startedAt: hbAt, createdAt: hbAt, heartbeatAt: hbAt,
-    unreadable: true, use: null, measure: null, act: null, testWorkers: null, ctlRun: null, prog: null, progress: null, stuck: null,
+    unreadable: true, gpu: null, pausedMs: 0, pausedNow: false, use: null, measure: null, act: null, testWorkers: null, ctlRun: null, prog: null, progress: null, stuck: null,
   };
 }
 
@@ -2038,6 +2066,7 @@ function createLease(ctx, {
       let st = null;
       try { st = readState(ctx, { reclaim: true, cheap: true }); } catch { /* best effort */ }
       if (st?.reclaimed.some((r) => r.type === 'lease')) reapOrphanPass(ctx, 'sweep'); // after the sweep, outside any lock
+      else thawLedger(ctx);
     }
     if (!existsSync(file) && !existsSync(clearedFile)) { // reclaimed while we were frozen (a laptop sleep): put it back
       try { writeFileSync(file, JSON.stringify({ ...rec, heartbeatAt: ctx.now() }), { flag: 'wx' }); } catch { /* raced */ }
@@ -2090,13 +2119,15 @@ function createLease(ctx, {
       // Nothing can put the lease back after this. The thread itself is ended
       // in the background; it has nothing left to do.
       heartbeat.stopSync();
-      dropLeaseFiles(ctx.dir, id);
+      let pausedMs = 0; // time the job spent paused for the graphics card: not part of its duration
+      try { pausedMs = gpuOf(ctx.dir, id, ctx.now())?.pausedMs ?? 0; } catch { pausedMs = 0; }
+      dropLeaseFiles(ctx.dir, id, ctx.now());
       tryUnlink(clearedFile);
       // One end row per lease, any length, box 0 included (the usage row below is skipped for short and slot-only runs).
-      try { appendEnd(ctx.dir, { ts: ctx.now(), id, label, project: ctx.project || ctx.repo || '', durMs: Math.max(0, ctx.now() - t0), how: 'release' }); } catch { /* best effort */ }
+      try { appendEnd(ctx.dir, { ts: ctx.now(), id, label, project: ctx.project || ctx.repo || '', durMs: Math.max(0, ctx.now() - t0 - pausedMs), how: 'release' }); } catch { /* best effort */ }
       if (ukey && liveOn(ctx)) { // one history row per measured run (null when the run was too short to trust)
         try {
-          const row = tracker.row({ key: ukey, id, key2, cls, repo: ctx.repo, label, project: ctx.project || '', declared: rec.units + rec.heavy * ctx.heavyCost, durMs: Math.max(0, ctx.now() - t0), ...(rateState.refused && !rateState.rate ? { rateErr: rateErrText() } : {}) }, ctx.now());
+          const row = tracker.row({ key: ukey, id, key2, cls, repo: ctx.repo, label, project: ctx.project || '', declared: rec.units + rec.heavy * ctx.heavyCost, durMs: Math.max(0, ctx.now() - t0 - pausedMs), ...(rateState.refused && !rateState.rate ? { rateErr: rateErrText() } : {}) }, ctx.now());
           if (row) appendUsage(ctx.dir, row);
         } catch { /* best effort */ }
       }
@@ -2150,7 +2181,7 @@ function createLease(ctx, {
           let note = null;
           try { note = typeof ctx.sampleNote === 'function' ? ctx.sampleNote() : null; } catch { note = null; }
           const u = tracker.add(measureTree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost,
-            { totalCpuMs: Number.isFinite(jc?.cpuMs) ? jc.cpuMs : null, note });
+            { totalCpuMs: Number.isFinite(jc?.cpuMs) ? jc.cpuMs : null, note, paused: gpuOf(ctx.dir, id, ctx.now())?.phase === 'paused' });
           if (u) {
             try { rateStep(u, rec.units + rec.heavy * ctx.heavyCost); } catch { /* the rate is best effort */ }
             writeUse(ctx.dir, id, u);
@@ -2655,6 +2686,12 @@ export function status(opts = {}) {
   };
 }
 
+/** "Paused: <program> is using the graphics card (12 min)": the length of this pause. */
+export function pausedText(g, now) {
+  const ms = Number.isFinite(g?.pausedSince) ? Math.max(0, (now ?? Date.now()) - g.pausedSince) : Math.max(0, Number(g?.pausedMs) || 0);
+  return `Paused: ${g?.program || 'a program'} is using the graphics card (${Math.max(1, Math.round(ms / 60_000))} min)`;
+}
+
 function dur(ms) {
   const s = Math.round(ms / 1000);
   if (s < 60) return `${s}s`;
@@ -2775,7 +2812,7 @@ export function headShadow(ctx, state, now, free, need, ramOf) {
     if (!(box > 0) && !(ram > 0)) continue;
     const mh = limitsFor(ctx.rules, l).maxHoldMs;
     const est = l.expDurMs > 0 ? l.expDurMs : (mh > 0 ? mh : PROG_DEFAULTS.defaultHoldMs);
-    let end = num(l.startedAt) + est;
+    let end = num(l.startedAt) + num(l.pausedMs) + est; // the estimate is running time: a pause pushes the end back
     if (!(end > now)) end = now + OVERDUE_END_MS;
     rel.push({ id: l.id, end, box, cpu, ram });
   }
@@ -3650,7 +3687,7 @@ function holderOut(ctx, l, units, stale, now) {
     expected: l.expCpu != null ? { cpu: l.expCpu, ramMb: l.expRamMb || 0 } : null,
     testWorkers: l.testWorkers ?? null,
     ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: Math.max(0, now - hb),
-    lastActivityAt: l.act ? l.act.activeAt : null, idleMs: l.act ? Math.max(0, now - l.act.activeAt) : null,
+    lastActivityAt: l.act ? l.act.activeAt : null, idleMs: l.act ? (l.pausedNow ? 0 : Math.max(0, now - l.act.activeAt)) : null,
     stale: stale || null, group: l.group || '', bound: l.boundPid > 0, boundPid: l.boundPid > 0 ? l.boundPid : null,
     overTime: l.overTime ? { heldMs: l.overTime.heldMs, maxHoldMs: l.overTime.maxHoldMs, activity: l.overTime.activity, ...(l.overTime.limitSource ? { limitSource: l.overTime.limitSource, limitRuns: l.overTime.limitRuns } : {}), ...(l.overTime.sample ? { sampleAgeMs: l.overTime.sampleAgeMs, sample: l.overTime.sample } : {}) } : null,
     idleFlag: l.idleFlag ? { idleMs: l.idleFlag.idleMs, idleLimitMs: l.idleFlag.idleLimitMs, sampleAgeMs: l.idleFlag.sampleAgeMs ?? null, sample: l.idleFlag.sample ?? null } : null,
@@ -3662,6 +3699,8 @@ function holderOut(ctx, l, units, stale, now) {
     ceilingMs: liveCeilingMs(ctx.rules) || null,
     tmp: readTmpNote(ctx.dir, l.id),
     // What the job's wrapper says it can do (absent: no .ctl, a version that cannot be stopped or slowed down here).
+    // The graphics-card pause (lib/gpu-side.mjs): {phase, program, pausedMs, pausedSince, memMb}, null when the job has no side file.
+    gpu: l.gpu ?? null,
     ...(l.ctlRun ? { control: { state: l.ctlRun.state, can: l.ctlRun.can, why: l.ctlRun.why, slow: l.ctlRun.slow, slowCores: l.ctlRun.slowCores, left: l.ctlRun.left, spared: l.ctlRun.spared, refusal: l.ctlRun.refusal ?? null } } : {}),
     foreign: !!l.foreign, releaseCommand: l.foreign ? null : `node "${RELEASE_SCRIPT}" release ${l.id}`,
   };
@@ -3705,7 +3744,7 @@ export function resourceStatus(opts = {}) {
       ...state.legacy.map((l) => ({
         id: `legacy-${l.pid}`, kind: 'legacy', pid: l.pid, alive: true, label: 'old run lock', project: '', repo: '', worktree: l.worktree,
         session: '', units: ctx.legacyUnits, ramMb: 0, startedAt: l.startedAt || null, heartbeatAt: null,
-        ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: null, lastActivityAt: null, idleMs: null, stale: null,
+        ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: null, lastActivityAt: null, idleMs: null, stale: null, gpu: null,
       })),
       ...staleLeases.filter((l) => l.units > 0).map((l) => holderOut(ctx, l, l.units, l.stale, now)),
     ];
@@ -3858,7 +3897,7 @@ export function formatResourceStatus(st) {
     lines.push(`${r.name}: ${r.held}/${r.capacity} held, ${r.free} free`);
     if (!r.holders.length) lines.push('  free');
     for (const h of r.holders) {
-      const flags = [h.bound ? 'BOUND to this pid' : '', h.group ? `group ${h.group}` : '', h.stale ? `STALE (${h.stale})` : '', h.kind !== 'legacy' && !h.alive ? 'PID DEAD' : '',
+      const flags = [h.gpu?.phase === 'paused' ? pausedText(h.gpu, st.generatedAt) : '', h.bound ? 'BOUND to this pid' : '', h.group ? `group ${h.group}` : '', h.stale ? `STALE (${h.stale})` : '', h.kind !== 'legacy' && !h.alive ? 'PID DEAD' : '',
         h.stuck ? `STUCK (no progress ${dur(h.stuck.quietMs)} on ${(h.stuck.signals || []).filter((x) => x !== 'spawn').join(', ')}: held ${dur(h.stuck.heldMs)} > expected ${dur(h.stuck.expectedHoldMs)}; policy ${h.stuck.policy}: ${h.stuck.policy === 'release' ? 'released at the next sweep' : 'kept'})` : '',
         h.overTime && !h.stuck ? `OVER TIME (${dur(h.overTime.heldMs)} > ${dur(h.overTime.maxHoldMs)} limit${h.overTime.limitSource ? ` from ${h.overTime.limitRuns} runs` : ''}, ${h.overTime.activity}: kept, not released)` : '',
         h.idleFlag && !h.stuck ? (h.progress && h.progress.quietMs < h.idleFlag.idleLimitMs
@@ -3973,7 +4012,7 @@ export function releaseLease(opts = {}) {
   const e = uniq[0];
   const wasAlive = ctx.isAlive(e.pid) || (e.boundPid > 0 && ctx.isAlive(e.boundPid));
   writeTombstone(ctx, e.id, e.pid);
-  const won = dropLeaseFiles(ctx.dir, e.id);
+  const won = dropLeaseFiles(ctx.dir, e.id, ctx.now());
   if (won) noteClear(ctx, e, 'lease', 'manual', {
     by: 'manual', session: ctx.session || null, byPid: num(ctx.env.CLAUDE_PID) || null, wasAlive,
     heldMs: Math.max(0, ctx.now() - num(e.startedAt)), pid: e.pid,

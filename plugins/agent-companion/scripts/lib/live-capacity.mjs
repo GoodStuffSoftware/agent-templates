@@ -176,6 +176,7 @@ export function makeUseTracker(cfg = LIVE_DEFAULTS) {
       const s = sampleUse(prev, tree, table, now, extra);
       if (!s) return null;
       prev = s;
+      if (extra.paused === true) return null; // frozen for a graphics-card pause: the baseline moves on, the sample is not a measure of the job
       ramPeak = Math.max(ramPeak, s.ramMb); wsPeak = Math.max(wsPeak, s.wsMb);
       if (!s.commit) commitAll = false;
       if (s.cores !== null) {
@@ -342,7 +343,7 @@ export function makeProgressTracker(cfg = PROG_DEFAULTS, { ioOf = null } = {}) {
  * {stuck, quietMs, quietLimitMs, heldMs, expectedHoldMs, signals[], by}. `by` names the signal that moved last.
  * Stuck needs quiet >= quietLimit AND held > expected hold AND a second witness besides tree cpu (io counters or output).
  */
-export function stuckOf({ prog, act = null, startedAt = 0, maxHoldMs = null, rule = null, now, cfg = PROG_DEFAULTS }) {
+export function stuckOf({ prog, act = null, startedAt = 0, maxHoldMs = null, rule = null, now, cfg = PROG_DEFAULTS, pausedMs = 0, pausedNow = false }) {
   if (!prog || prog.n < 2 || now - prog.at > cfg.staleMs) return null;
   const quietLimitMs = Number.isFinite(rule?.quietMs) && rule.quietMs > 0 ? rule.quietMs : cfg.quietMs;
   const expectedHoldMs = maxHoldMs > 0 ? maxHoldMs : (Number.isFinite(rule?.defaultHoldMs) && rule.defaultHoldMs > 0 ? rule.defaultHoldMs : cfg.defaultHoldMs);
@@ -350,11 +351,14 @@ export function stuckOf({ prog, act = null, startedAt = 0, maxHoldMs = null, rul
   const times = { ...prog.sig, probe: probeAt };
   let by = ''; let last = Math.max(prog.lastAt, num(startedAt));
   for (const [k, v] of Object.entries(times)) if (v > 0 && v >= last) { last = v; by = k; }
-  const quietMs = Math.max(0, now - last);
-  const heldMs = Math.max(0, now - (num(startedAt) || now));
+  // A graphics-card pause is neither quiet nor held time: never stuck while paused, and the paused time is taken off both figures.
+  const paused = pausedNow === true ? 1 : 0;
+  const off = Math.max(0, num(pausedMs));
+  const quietMs = paused ? 0 : Math.max(0, now - last - Math.min(off, Math.max(0, now - last)));
+  const heldMs = Math.max(0, now - (num(startedAt) || now) - off);
   const signals = [...(prog.cpuMs !== null ? ['cpu'] : []), ...(prog.ioBytes !== null ? ['io'] : []), 'spawn', ...(prog.outBytes > 0 ? ['output'] : []), ...(act ? ['probe'] : [])];
   const witness = prog.ioBytes !== null || prog.outBytes > 0;
-  return { stuck: witness && quietMs >= quietLimitMs && heldMs > expectedHoldMs, quietMs, quietLimitMs, heldMs, expectedHoldMs, signals, by };
+  return { stuck: !paused && witness && quietMs >= quietLimitMs && heldMs > expectedHoldMs, quietMs, quietLimitMs, heldMs, expectedHoldMs, signals, by };
 }
 
 // ---------------------------------------------------------------- history
