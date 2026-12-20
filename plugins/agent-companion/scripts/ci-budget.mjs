@@ -3758,7 +3758,7 @@ export function formatGrantsSummary(g) {
 
 /** The text form of resourceStatus() (what `status` prints without --json). */
 export function formatResourceStatus(st) {
-  if (!st.ok) return `resource queue: status unavailable (${st.error})`;
+  if (!st.ok) return `resource queue: status unavailable, the ledger cannot be read (${st.error}). Jobs still run: a ledger that stays unreadable sends them on without the queue.`;
   const lines = [];
   const m = st.machine;
   lines.push(`Resource queue (ledger ${st.dir})`);

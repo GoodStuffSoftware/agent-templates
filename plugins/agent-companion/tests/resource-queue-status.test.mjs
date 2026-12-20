@@ -18,7 +18,7 @@ const MACHINE = ['busyCores', 'chargedCores', 'cores', 'externalCores', 'freeRam
 const RESOURCE = ['capacity', 'free', 'held', 'holders', 'name'];
 const HOLDER = [
   'ageMs', 'alive', 'bound', 'boundPid', 'ceilingMs', 'charged', 'declared', 'expected', 'foreign', 'group', 'hbStale', 'heartbeatAgeMs', 'heartbeatAt', 'id', 'idleFlag', 'idleMs', 'kind', 'label', 'lastActivityAt', 'measured', 'overDeclared', 'overTime', 'overage', 'pid', 'progress', 'project', 'ramMb', 'rateAction',
-  'releaseCommand', 'repo', 'session', 'stale', 'startedAt', 'stuck', 'testWorkers', 'tmp', 'units', 'worktree',
+  'releaseCommand', 'repo', 'session', 'stale', 'startedAt', 'stuck', 'testWorkers', 'tid', 'tmp', 'units', 'worktree',
 ];
 const QUEUE = [
   'alive', 'blockedBy', 'blockedReason', 'createdAt', 'ctl', 'front', 'group', 'heartbeatAt', 'id', 'kind', 'label', 'passedOver', 'paused', 'pausedBy', 'pausedUntil', 'pid', 'position', 'project', 'ramMb', 'repo', 'session', 'sortAt',
@@ -157,10 +157,11 @@ test('status never throws: a failing clock, RAM probe, directory or garbage in t
       assert.deepEqual(st.queue, []);
       assert.ok(formatResourceStatus(st).includes('unavailable'));
     }
-    // a directory that is a file, one that does not exist, garbage files, hostile options
+    // a ledger folder that is a file is an unreadable ledger (ok: false), not an empty one; a folder that does not exist yet is an empty box
     const notDir = join(w.dir, 'plain-file');
     writeFileSync(notDir, 'x');
-    for (const dir of [notDir, join(w.dir, 'nope', 'deeper')]) {
+    assert.equal(resourceStatus({ ...w.opts, dir: notDir }).ok, false);
+    for (const dir of [join(w.dir, 'nope', 'deeper')]) {
       const st = resourceStatus({ ...w.opts, dir });
       assert.equal(st.ok, true);
       assert.equal(st.resources[0].name, 'box');

@@ -65,6 +65,11 @@ function mergeById(a = [], b = []) {
   return out;
 }
 
+/** The shipped rules alone (no user file): what a run falls back to when merging the user file throws. */
+export function shippedRules() {
+  return readJsonFile(SHIPPED) ?? { version: 1, resources: {}, classes: [], rules: [] };
+}
+
 /** Shipped defaults, overridden by the user file. A missing or broken user file is ignored. */
 export function loadRules(env = process.env) {
   const shipped = readJsonFile(SHIPPED) ?? { version: 1, resources: {}, classes: [], rules: [] };
