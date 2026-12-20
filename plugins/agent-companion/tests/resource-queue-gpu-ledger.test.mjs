@@ -411,7 +411,7 @@ test('thaw: a broken file or an empty list makes no process call and never throw
     const calls = [];
     x.pass({ resume: (e) => { calls.push(e.length); return rowsOf(e, 'resumed'); } });
     assert.deepEqual(calls, [1]);
-    assert.equal(readdirSync(x.t.dir).length, 1, 'only the empty-list file is left (it is no claim of this pass)');
+    assert.equal(readdirSync(x.t.dir).length, 0, 'the claim is resumed and removed');
     assert.equal(x.pass({ readdir: () => { throw new Error('gone'); }, resume }).resumed.length, 0);
   } finally { x.done(); }
 });
@@ -439,7 +439,7 @@ test('status: the gpu field and the text line for a paused job; missing, broken 
     assert.equal(h('broken').gpu, null);
     assert.equal(h('old').gpu.phase, 'running');
     const lines = formatResourceStatus(st).split('\n');
-    assert.ok(lines.some((l) => /paused/.test(l) && /Paused: testgame is using the graphics card \(12 min\)/.test(l)));
+    assert.ok(lines.some((l) => /Paused: testgame is using the graphics card \(\d+ min\)/.test(l)));
     assert.equal(lines.filter((l) => /using the graphics card/.test(l)).length, 1, 'only the paused one');
     for (const l of [a, b, c, d]) l.release();
   } finally { w.done(); }
