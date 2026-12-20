@@ -211,19 +211,18 @@ test('--no-gpu turns the guess from the command off (no line, no slot)', async (
   } finally { p.done(); }
 });
 
-test('the line for a job known from its record does not say --no-gpu turns it off; --no-gpu does not switch the record off', async () => {
+test('--no-gpu switches the record off too: no slot, no memory, and the run is not added to the history', async () => {
   const p = project();
   try {
     noteGpuRun(p.ledger, p.key([PY, 'train/plain.py']), { memMb: 9400 });
     const r = await run(p, ['--no-gpu', '--', PY, 'train/plain.py']);
-    assert.equal(r.acquire.resources.gpu, 1);
-    assert.equal(r.acquire.gpuMemMb, 9400);
-    assert.equal(askLines(r).length, 1);
-    assert.match(askLines(r)[0], /used 9\.2 GB of the graphics card last time/);
-    assert.doesNotMatch(askLines(r)[0], /--no-gpu/);
+    assert.equal(r.acquire.resources.gpu, undefined);
+    assert.equal(r.acquire.gpuMemMb, 0);
+    assert.equal(r.acquire.gpuKey ?? null, null);
+    assert.equal(askLines(r).length, 0);
     const plain = await run(p, ['--', PY, 'train/plain.py']);
-    assert.match(askLines(plain)[0], /last time/);
-    assert.doesNotMatch(askLines(plain)[0], /--no-gpu/);
+    assert.match(askLines(plain)[0], /used 9\.2 GB of the graphics card last time/);
+    assert.doesNotMatch(askLines(plain)[0], /--no-gpu/); // the line for a job known from its record does not offer --no-gpu as the way out of the guess
   } finally { p.done(); }
 });
 

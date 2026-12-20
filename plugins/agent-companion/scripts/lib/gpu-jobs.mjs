@@ -128,9 +128,28 @@ function relativeScript(script, cwd, root) {
   return norm;
 }
 
+// Programs that run whatever their first arguments name (a script, a target, a test path): two runs with different arguments are
+// two jobs, so the first two words that are not options are part of the key. Other programs are known by their name alone.
+const LAUNCHERS = new Set(['npm', 'pnpm', 'yarn', 'make', 'gmake', 'cargo', 'pytest', 'py.test', 'tox', 'nox', 'go', 'gradle', 'gradlew', 'mvn', 'mvnw',
+  'dotnet', 'ctest', 'ninja', 'just', 'task', 'rake', 'cmake', 'bazel', 'jest', 'vitest', 'mocha', 'unittest']);
+
+/** The first two words after `from` that are not options, up to a bare `--`; paths are named from the checkout's top folder. */
+function argsPart(list, from, cwd, root) {
+  const out = [];
+  for (let i = from; i < list.length && out.length < 2; i++) {
+    const w = list[i];
+    if (w === '--') break;
+    if (w.startsWith('-') && w.length > 1) continue;
+    out.push(/[\\/]/.test(w) ? relativeScript(w, cwd, root) : w.toLowerCase());
+  }
+  return out.join(' ');
+}
+
 /**
  * A key that is the same for the same job on the next run: repository,
- * program and first script or module. Arguments after it do not matter.
+ * program and first script or module. For a launcher (npm, make, pytest, ...) the first two
+ * arguments that are not options are added, so `npm test` and `npm run train` are two jobs.
+ * Other arguments do not matter.
  * root = the checkout's top folder (default: cwd); a relative script is taken from cwd.
  * Null when nothing sensible can be named.
  */
@@ -163,7 +182,12 @@ export function gpuJobKey({ repo, words, cwd, root } = {}) {
     }
   }
   const name = base(String(repo || '')).toLowerCase();
-  return [name, prog, target].join('|');
+  const parts = [name, prog, target];
+  if (LAUNCHERS.has(prog)) parts.push(argsPart(list, 1, cwd, root));
+  else if (prog === 'python' && target.startsWith('-m ') && LAUNCHERS.has(target.slice(3))) {
+    parts.push(argsPart(list, list.findIndex((w, i) => i > 0 && w.toLowerCase() === target.slice(3)) + 1, cwd, root));
+  }
+  return parts.join('|');
 }
 
 // ---- the file -----------------------------------------------------------
