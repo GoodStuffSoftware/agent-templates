@@ -24,7 +24,7 @@ import { openSync, readSync, closeSync, fstatSync, mkdirSync, writeFileSync, rea
 import { spawnSync } from 'node:child_process';
 import { dirname, join, isAbsolute, basename } from 'node:path';
 import { homedir } from 'node:os';
-import { stateDir } from './context.mjs';
+import { stateDir, opt } from './context.mjs';
 import { safe } from './runaway.mjs';
 import { redact } from './redact.mjs';
 
@@ -137,8 +137,285 @@ function resultText(c) {
   return '';
 }
 
+// --- Files viewed and changed (0.36.24 trial, option subagent_handoff_trial) -----------------------------------
+// One entry per file: lines viewed (Read ranges, Grep, shell reads) and lines changed (edit tools, shell edits). Collected in the same pass
+// as everything else. Shell parsing is best effort: what cannot be read adds nothing and never throws.
+const FILES_BUDGET = 2048;    // bytes for the files section lines
+const FILES_LINE_MAX = 300;   // one line, clipped
+const FILES_TRACKED = 5000;   // distinct files remembered
+const SHELL_MAX = 20000;      // chars of one command that are parsed
+const VIEW_WHOLE = 2000;      // what a whole read counts for when files are ranked by what was viewed
+const NUMBERED = new RegExp(`^\\s*(\\d+)[\\t${String.fromCharCode(0x2192)}]`, 'gm'); // "   12<tab>text" or "   12<arrow>text" in an edit result
+
+const normPath = (raw) => {
+  let s = String(raw).replace(/\\/g, '/');
+  if (process.platform === 'win32') { const m = /^\/([A-Za-z])\/(?=.)/.exec(s); if (m) s = `${m[1]}:/${s.slice(3)}`; }
+  return s.replace(/^[a-z]:/, (d) => d.toUpperCase());
+};
+const okPath = (p) => typeof p === 'string' && p.length > 0 && p.length <= 400 && !/^[-$&(%]/.test(p) && !/[*?|<>\r\n]/.test(p) && !/^(?:\/dev\/(?:null|stdout|stderr|tty)|nul|\$null)$/i.test(p);
+
+function fileEntry(files, raw) {
+  const path = normPath(raw);
+  let e = files.get(path);
+  if (!e) {
+    if (files.size >= FILES_TRACKED) return null;
+    e = { path, whole: false, ranges: [], labels: [], cRanges: [], edits: 0, unranged: 0 };
+    files.set(path, e);
+  }
+  return e;
+}
+
+function mergeRanges(list) {
+  const r = list.map(([a, b]) => [a, b]).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const out = [];
+  for (const [a, b] of r) {
+    const last = out[out.length - 1];
+    if (last && a <= last[1] + 1) { if (b > last[1]) last[1] = b; } else out.push([a, b]);
+  }
+  return out;
+}
+const fmtRange = ([a, b]) => (a === b ? `${a}` : `${a}-${b === Infinity ? 'end' : b}`);
+const fmtRanges = (list, cap = 8) => { const m = mergeRanges(list).map(fmtRange); return m.length > cap ? `${m.slice(0, cap).join(', ')}, +${m.length - cap} more` : m.join(', '); };
+
+function applyOps(files, ops) {
+  for (const o of ops) {
+    const e = fileEntry(files, o.path);
+    if (!e) continue;
+    if (o.k === 'view') {
+      if (o.whole) e.whole = true;
+      else if (o.label) { if (!e.labels.includes(o.label) && e.labels.length < 6) e.labels.push(o.label); }
+      else if (Number.isFinite(o.a) && o.a >= 1) { e.ranges.push([o.a, o.b >= o.a ? o.b : o.a]); if (e.ranges.length > 400) e.ranges = mergeRanges(e.ranges); }
+    } else if (o.k === 'change') {
+      e.edits++;
+      if (Number.isFinite(o.a) && o.a >= 1) { e.cRanges.push([o.a, o.b >= o.a ? o.b : o.a]); if (e.cRanges.length > 400) e.cRanges = mergeRanges(e.cRanges); } else e.unranged++;
+    }
+  }
+}
+
+// The line numbers an edit tool's result shows (a snippet of the file after the edit): first to last, or null.
+function editSpan(text) {
+  let lo = Infinity; let hi = 0; let m;
+  NUMBERED.lastIndex = 0;
+  while ((m = NUMBERED.exec(text)) !== null) { const n = Number(m[1]); if (n < lo) lo = n; if (n > hi) hi = n; }
+  return hi > 0 ? [lo, hi] : null;
+}
+
+// Split a shell command into segments of words (an object in a segment is a redirect: { op, ignore }). Quotes are honoured; a backslash is
+// a plain character (Windows paths); heredoc bodies are cut out first.
+function stripHeredocs(cmd) {
+  let s = cmd;
+  for (let guard = 0; guard < 8; guard++) {
+    const m = /<<-?\s*(['"]?)([A-Za-z0-9_]+)\1/.exec(s);
+    if (!m) break;
+    const eol = s.indexOf('\n', m.index);
+    if (eol < 0) { s = s.slice(0, m.index); break; }
+    const end = new RegExp(`\\n[ \\t]*${m[2]}[ \\t]*(?=\\r?\\n|$)`).exec(s.slice(eol));
+    s = `${s.slice(0, m.index)}${s.slice(m.index + m[0].length, eol)}${end ? s.slice(eol + end.index + end[0].length) : ''}`;
+  }
+  return s;
+}
+function shellSegments(cmd) {
+  const segs = [];
+  let cur = []; let w = ''; let has = false;
+  const flush = () => { if (has) cur.push(w); w = ''; has = false; };
+  const end = (piped) => { flush(); if (cur.length) segs.push({ words: cur, piped }); cur = []; };
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (ch === "'") { const j = cmd.indexOf("'", i + 1); has = true; if (j < 0) { w += cmd.slice(i + 1); break; } w += cmd.slice(i + 1, j); i = j; }
+    else if (ch === '"') {
+      let j = i + 1; has = true;
+      while (j < cmd.length && cmd[j] !== '"') { if (cmd[j] === '\\' && cmd[j + 1] === '"') { w += '"'; j += 2; } else w += cmd[j++]; }
+      i = j;
+    } else if (ch === ' ' || ch === '\t' || ch === '\r') flush();
+    else if (ch === '\n' || ch === ';') end(false);
+    else if (ch === '|') { if (cmd[i + 1] === '|') { i++; end(false); } else end(true); }
+    else if (ch === '&') { if (cmd[i + 1] === '&') i++; end(false); }
+    else if (ch === '>') {
+      let ignore = false;
+      if (has && /^\d$/.test(w)) { ignore = w !== '1'; w = ''; has = false; } else flush();
+      let op = '>';
+      if (cmd[i + 1] === '>') { op = '>>'; i++; }
+      if (cmd[i + 1] === '&') { ignore = true; i++; }
+      cur.push({ op, ignore });
+    } else if (ch === '<') { flush(); cur.push({ op: '<', ignore: true }); }
+    else if (ch === '#' && !has) { while (i < cmd.length && cmd[i] !== '\n') i++; i--; }
+    else { w += ch; has = true; }
+  }
+  end(false);
+  return segs;
+}
+
+const SHELL_WHOLE = new Set(['cat', 'type', 'bat', 'tac', 'less', 'more', 'get-content', 'gc']);
+const PS_WRITE = new Set(['set-content', 'sc', 'add-content', 'ac', 'out-file']);
+const PS_NAMED_PATH = /^-(?:path|literalpath|filepath|pspath)$/i;
+const PS_VALUE_OPT = /^-(?:encoding|value|width|stream|filter|include|exclude|delimiter|readcount|totalcount|tail|head|first|last|inputobject|depth|credential)$/i;
+
+const num = (s) => { const n = Number.parseInt(String(s), 10); return Number.isFinite(n) && n >= 0 ? n : null; };
+
+function shellOps(command) {
+  const ops = [];
+  try {
+    const text = String(command).slice(0, SHELL_MAX);
+    for (const seg of shellSegments(stripHeredocs(text))) {
+      try { segmentOps(seg, ops, text); } catch { /* one segment that cannot be read adds nothing */ }
+    }
+  } catch { /* best effort */ }
+  return ops;
+}
+
+function segmentOps(seg, ops, fullText) {
+  const words = [];
+  const s = seg.words;
+  for (let i = 0; i < s.length; i++) {
+    const t = s[i];
+    if (typeof t === 'object') {
+      const target = s[i + 1];
+      if (typeof target === 'string') i++;
+      if ((t.op === '>' || t.op === '>>') && !t.ignore && okPath(target)) ops.push({ k: 'change', path: target });
+      continue;
+    }
+    words.push(t);
+  }
+  while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
+  if (!words.length) return;
+  const name = words[0].replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
+  const args = words.slice(1);
+  const view = (path, extra) => { if (okPath(path)) ops.push({ k: 'view', path, ...extra }); };
+  const whole = (path) => view(path, seg.piped ? { label: 'partial' } : { whole: true });
+
+  if (SHELL_WHOLE.has(name)) {
+    let named = null; let count = null; let tail = null; const pos = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (PS_NAMED_PATH.test(a)) { named = args[++i]; continue; }
+      if (/^-(?:totalcount|head|first)$/i.test(a)) { count = num(args[++i]); continue; }
+      if (/^-(?:tail|last)$/i.test(a)) { tail = num(args[++i]); continue; }
+      if (PS_VALUE_OPT.test(a)) { i++; continue; }
+      if (a.startsWith('-')) continue;
+      pos.push(a);
+    }
+    const files = named !== null ? [named] : (name === 'get-content' || name === 'gc' ? pos.slice(0, 1) : pos);
+    for (const f of files) {
+      if (count !== null && count > 0) view(f, { a: 1, b: count });
+      else if (tail !== null) view(f, { label: `last ${tail}` });
+      else whole(f);
+    }
+    return;
+  }
+  if (name === 'head' || name === 'tail') {
+    let n = 10; let fromLine = null; let bytes = false; const pos = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]; let m;
+      if (a === '-n' || a === '--lines') { const v = args[++i] || ''; if (v.startsWith('+')) fromLine = num(v.slice(1)); else n = num(v) ?? n; }
+      else if ((m = /^-n(\+?\d+)$/.exec(a)) || (m = /^--lines=(\+?\d+)$/.exec(a))) { if (m[1].startsWith('+')) fromLine = num(m[1].slice(1)); else n = num(m[1]) ?? n; }
+      else if (/^-\d+$/.test(a)) n = num(a.slice(1)) ?? n;
+      else if (a === '-c' || a === '--bytes') { bytes = true; i++; }
+      else if (/^--bytes=|^-c\d/.test(a)) bytes = true;
+      else if (a.startsWith('-') && a.length > 1) continue;
+      else pos.push(a);
+    }
+    for (const f of pos) {
+      if (bytes) view(f, { label: 'partial' });
+      else if (name === 'head') view(f, n > 0 ? { a: 1, b: n } : { label: 'partial' });
+      else if (fromLine !== null && fromLine > 0) view(f, { a: fromLine, b: Infinity });
+      else view(f, { label: `last ${n}` });
+    }
+    return;
+  }
+  if (name === 'sed') {
+    let quiet = false; let inplace = false; const scripts = []; const pos = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]; let m;
+      if (a === '--quiet' || a === '--silent') quiet = true;
+      else if (a === '--in-place' || a.startsWith('--in-place=')) inplace = true;
+      else if (a === '--expression') scripts.push(args[++i] || '');
+      else if ((m = /^--expression=(.*)$/s.exec(a))) scripts.push(m[1]);
+      else if ((m = /^-([A-Za-z]+)(\.\S*)?$/.exec(a))) {
+        for (const c of m[1]) { if (c === 'n') quiet = true; else if (c === 'i') inplace = true; }
+        if (m[1].endsWith('e')) scripts.push(args[++i] || '');
+        else if (m[1].endsWith('f')) i++;
+      } else if (a.startsWith('-') && a.length > 1) continue;
+      else pos.push(a);
+    }
+    if (!scripts.length && pos.length) scripts.push(pos.shift());
+    if (inplace) { for (const f of pos) if (okPath(f)) ops.push({ k: 'change', path: f }); return; }
+    if (!quiet) return;
+    const spans = [];
+    for (const sc of scripts) {
+      for (const part of String(sc).split(/[;\n]/)) {
+        const m = /^\s*(\d+)(?:,(\d+|\$))?\s*p\s*$/.exec(part);
+        if (m) spans.push({ a: Number(m[1]), b: m[2] === undefined ? Number(m[1]) : (m[2] === '$' ? Infinity : Number(m[2])) });
+      }
+    }
+    for (const f of pos) for (const sp of spans) view(f, sp);
+    return;
+  }
+  if (name === 'tee') {
+    for (const a of args) if (!a.startsWith('-') && okPath(a)) ops.push({ k: 'change', path: a });
+    return;
+  }
+  if (PS_WRITE.has(name)) {
+    let named = null; let first = null;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (PS_NAMED_PATH.test(a)) { named = args[++i]; continue; }
+      if (PS_VALUE_OPT.test(a)) { i++; continue; }
+      if (a.startsWith('-')) continue;
+      if (first === null) first = a;
+    }
+    const f = named !== null ? named : first;
+    if (okPath(f)) ops.push({ k: 'change', path: f });
+    return;
+  }
+  if (name === 'git' && args.slice(0, 6).includes('apply')) {
+    // the files a patch changes, read from the patch text when the command carries it (a heredoc or an inline patch)
+    const seen = new Set();
+    for (const m of fullText.matchAll(/^\+\+\+ b\/(\S+)/gm)) { if (!seen.has(m[1]) && okPath(m[1])) { seen.add(m[1]); ops.push({ k: 'change', path: m[1] }); } }
+  }
+}
+
+// What the section says about one file, and how big the viewed part is (for the order).
+const viewSize = (e) => {
+  if (e.whole) return VIEW_WHOLE;
+  let n = e.labels.length * 10;
+  for (const [a, b] of mergeRanges(e.ranges)) n += Math.min(b - a + 1, VIEW_WHOLE - 1);
+  return n;
+};
+function fileLine(e) {
+  const bits = [];
+  if (e.whole) bits.push('viewed whole');
+  else if (e.ranges.length || e.labels.length) bits.push(`viewed ${[...(e.ranges.length ? [fmtRanges(e.ranges)] : []), ...e.labels].join(', ')}`);
+  if (e.edits > 0) {
+    const r = e.cRanges.length ? fmtRanges(e.cRanges) : '';
+    const n = e.cRanges.length ? e.unranged : e.edits;
+    bits.push(`changed ${[r, n > 0 ? `${r ? '+' : ''}${n} edit${n === 1 ? '' : 's'}` : ''].filter(Boolean).join(', ')}`);
+  }
+  return `- ${redact(e.path)} | ${bits.join(' | ')}`;
+}
+
+// The files section: changed files first (in the order they were first changed), then viewed-only files by size of what was viewed; about
+// FILES_BUDGET bytes, the rest counted in one line. Returns { count, text }.
+export function filesSection(files) {
+  const all = Array.isArray(files) ? files : [];
+  const changed = all.filter((e) => e.edits > 0);
+  const seen = all.filter((e) => e.edits === 0).sort((x, y) => viewSize(y) - viewSize(x));
+  const rows = [...changed, ...seen];
+  const lines = [];
+  let used = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const line = clip(fileLine(rows[i]), FILES_LINE_MAX);
+    const need = Buffer.byteLength(line) + 1;
+    const room = rows.length - i - 1 > 0 ? FILES_BUDGET - 32 : FILES_BUDGET;
+    if (lines.length && used + need > room) break;
+    lines.push(line); used += need;
+  }
+  if (lines.length < rows.length) lines.push(`- and ${rows.length - lines.length} more files`);
+  return { count: rows.length, text: lines.length ? lines.join('\n') : '(none)' };
+}
+
 // { brief, edited: [path], tests: [{command, status, tail}], messages: [text], size } from one pass; fields empty when unreadable.
-export function scanTranscript(path, deadline = Infinity) {
+// `trial` (0.36.24): also collect the files viewed and changed, into out.files; off, the result is what 0.36.23 returned.
+export function scanTranscript(path, deadline = Infinity, { trial = false } = {}) {
   const out = { brief: '', edited: [], tests: [], messages: [], readable: false, tailOnly: false };
   if (!path) return out;
   const info = {};
@@ -147,6 +424,8 @@ export function scanTranscript(path, deadline = Infinity) {
   const testUse = new Map();   // tool_use id -> command
   const editedSet = new Map(); // file -> number of successful edits (insertion order)
   const testRuns = new Map();  // command key -> latest { command, status, tail }
+  const files = new Map();     // trial: normalized path -> viewed and changed lines
+  const pend = new Map();      // trial: tool_use id -> the views and changes it makes once its result says it worked
   let msgs = [];
   for (const line of transcriptLines(path, info)) {
     out.readable = true;
@@ -174,13 +453,27 @@ export function scanTranscript(path, deadline = Infinity) {
         if (EDIT_TOOLS.has(b.name)) {
           const f = b.input.file_path || b.input.notebook_path;
           if (typeof f === 'string' && f && b.id) editUse.set(b.id, f);
+        } else if (trial && b.id && b.name === 'Read' && typeof b.input.file_path === 'string' && okPath(b.input.file_path)) {
+          const off = num(b.input.offset); const lim = num(b.input.limit);
+          const view = off === null && lim === null ? { whole: true } : { a: off || 1, b: lim ? (off || 1) + lim - 1 : Infinity };
+          pend.set(b.id, [{ k: 'view', path: b.input.file_path, ...view }]);
+        } else if (trial && b.id && b.name === 'Grep' && typeof b.input.path === 'string' && okPath(b.input.path) && /\.[A-Za-z0-9]{1,8}$/.test(b.input.path)) {
+          pend.set(b.id, [{ k: 'view', path: b.input.path, label: 'grep' }]);
         } else if ((b.name === 'Bash' || b.name === 'PowerShell') && typeof b.input.command === 'string' && TEST_CMD.test(b.input.command)) {
           if (b.id) testUse.set(b.id, b.input.command);
         }
+        if (trial && b.id && (b.name === 'Bash' || b.name === 'PowerShell') && typeof b.input.command === 'string') {
+          const ops = shellOps(b.input.command);
+          if (ops.length) pend.set(b.id, ops);
+        }
       } else if (b.type === 'tool_result' && b.tool_use_id) {
         const id = b.tool_use_id;
+        if (trial && pend.has(id)) { if (b.is_error !== true) applyOps(files, pend.get(id)); pend.delete(id); }
         if (editUse.has(id)) {
-          if (b.is_error !== true) { const f = editUse.get(id); editedSet.set(f, (editedSet.get(f) || 0) + 1); }
+          if (b.is_error !== true) {
+            const f = editUse.get(id); editedSet.set(f, (editedSet.get(f) || 0) + 1);
+            if (trial) { const span = editSpan(resultText(b).slice(0, 20000)); applyOps(files, [{ k: 'change', path: f, ...(span ? { a: span[0], b: span[1] } : {}) }]); }
+          }
           editUse.delete(id);
           continue;
         }
@@ -202,6 +495,7 @@ export function scanTranscript(path, deadline = Infinity) {
   out.edited = [...editedSet.entries()].filter(([, n]) => n > 0).map(([f]) => f);
   out.tests = [...testRuns.values()].slice(-TESTS_MAX);
   out.messages = msgs;
+  if (trial) out.files = [...files.values()];
   return out;
 }
 
@@ -259,9 +553,13 @@ function fit(text, bytes) {
   return `${Buffer.from(text).subarray(0, Math.max(0, bytes - 20)).toString('utf8').replace(/�$/, '')}\n[...clipped]\n`;
 }
 
-export function buildRecord(p, { transcript, sig, threshold, hard, kept = '', briefFallback = '' }) {
+// `trial` (0.36.24): true or false forces the files section; undefined reads the option subagent_handoff_trial (default on).
+export function buildRecord(p, { transcript, sig, threshold, hard, kept = '', briefFallback = '', trial }) {
   const started = Date.now();
-  const scan = scanTranscript(transcript, started + DEADLINE_MS);
+  let useTrial = trial;
+  if (useTrial === undefined) { try { useTrial = opt('subagent_handoff_trial', true) !== false; } catch { useTrial = true; } }
+  useTrial = useTrial === true;
+  const scan = scanTranscript(transcript, started + DEADLINE_MS, { trial: useTrial });
   // The brief from the transcript; when the scan started at the tail of a huge transcript (or found none), the brief the caller holds.
   const fromTranscript = String(scan.brief || '').trim();
   const briefSrc = fromTranscript || String(briefFallback || '').trim();
@@ -279,7 +577,10 @@ export function buildRecord(p, { transcript, sig, threshold, hard, kept = '', br
     + `${transcript && !/[\r\n`]/.test(transcript) ? `\ntranscript: ${transcript}\n` : ''}`);
   parts.push(`\n## Brief (verbatim)\n\n${brief.trim() ? clip(brief.trim(), BRIEF_MAX) : briefMissing}\n`);
   parts.push(`\n## Git state\n\n${redact(gitState(p.cwd || process.cwd(), started))}`);
-  parts.push(`\n## Files edited or written (${edited.length})\n\n${edited.length ? edited.slice(0, FILES_MAX).join('\n') + (edited.length > FILES_MAX ? `\n- ... ${edited.length - FILES_MAX} more` : '') : '(none)'}\n`);
+  if (useTrial) {
+    const fs2 = filesSection(scan.files);
+    parts.push(`\n## Files read and changed (${fs2.count})\n\n${fs2.text}\n`);
+  } else parts.push(`\n## Files edited or written (${edited.length})\n\n${edited.length ? edited.slice(0, FILES_MAX).join('\n') + (edited.length > FILES_MAX ? `\n- ... ${edited.length - FILES_MAX} more` : '') : '(none)'}\n`);
   const tests = scan.tests.map((t) => `- \`${clip(oneLine(redact(clip(t.command, 1000))), 200)}\`: ${t.status}${t.tail.length ? `\n${t.tail.map((l) => `    ${redact(l)}`).join('\n')}` : ''}`);
   parts.push(`\n## Test and CI commands (last result of each)\n\n${tests.length ? tests.join('\n') : '(none run)'}\n`);
   const msgs = scan.messages.map((m) => `- ${clip(oneLine(redact(m)), MSG_MAX)}`);
