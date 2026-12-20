@@ -18,5 +18,4 @@ A worker's completion report is a checkpoint. Follow-ups (review findings, a sco
 - Otherwise go fresh, with a short handoff file naming what was found and ruled out.
 - A reviewer is never the writer it reviews.
 
-
 Evidence limit: no matched tasks. Related: [[team-vs-subagent-gate]].
