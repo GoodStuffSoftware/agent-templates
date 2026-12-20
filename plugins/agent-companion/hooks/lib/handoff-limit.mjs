@@ -24,7 +24,8 @@ import { openSync, fstatSync, readSync, closeSync, existsSync } from 'node:fs';
 import { isAbsolute, resolve, join } from 'node:path';
 import { opt, telemetryDir } from './context.mjs';
 import { isHandoffPath as isHandoffPathShared, bashHandoffNames, createEvidence, plannedHandoff, HANDOFF_PATH_MAX as HANDOFF_PATH_MAX_SHARED } from './handoff-final.mjs';
-import { readStamp, writeStamp, HANDOFF_RETURN, HANDOFF_FIELDS, kTokens } from './subagent-context.mjs';
+import { readStamp, writeStamp, HANDOFF_RETURN, HANDOFF_FIELDS, kTokens, nameablePath, EDIT_RECORD, EDIT_RECORD_REFRESHED, deliverableNote } from './subagent-context.mjs';
+import { shellHandoffCheck, samePath } from './handoff-append.mjs';
 
 export const HANDOFF_LOG = 'handoff-limit.jsonl';
 export const HANDOFF_SOFT_DEFAULT = 110000;
@@ -67,7 +68,22 @@ export function warnThreshold(agentType) {
 }
 
 // The warn text: advice, once.
-export function warnText(ctx, handoff, hard, variant = 'writer') {
+// With a hard limit set (0.36.23) it says what to do about the stop: how much room is left, write the deliverable now, and either finish in a few calls or
+// note what is left. `deliverable` is the one path the brief names (briefDeliverable) or null. It never asks for an early handoff: measured, that costs more
+// than it saves. With no hard limit the old text stands.
+export const WARN_CALLS_MAX = 8; // our own runs, 49 of 64 finishers past 140K needed 8 calls or fewer (2026-12); 8 is the cap, one call per 5K left below 40K
+export const warnCalls = (leftTokens) => (leftTokens >= 40000 ? WARN_CALLS_MAX : Math.max(2, Math.floor(leftTokens / 5000)));
+export function warnText(ctx, handoff, hard, variant = 'writer', deliverable = null) {
+  if (hard > 0) {
+    const left = Math.max(0, hard - ctx);
+    const file = typeof deliverable === 'string' && deliverable && !/[\s`]/.test(deliverable) ? deliverable : null;
+    const readonly = variant === 'readonly';
+    const write = file ? `write ${file} now with what you have and add to it from there`
+      : readonly ? 'write your findings file now with what you have and add to it from there'
+        : 'write any file your brief names with what you have and add to it';
+    const first = readonly ? write.charAt(0).toUpperCase() + write.slice(1) : `Commit and push now; ${write}`;
+    return `[agent-companion] Context at ${kTokens(ctx)}: about ${kTokens(left)} left, then calls are refused. ${first}. If about ${warnCalls(left)} more calls finish the work, finish; if not, note what is left in <task>-handoff.md now and go on. One call at a time, no whole-file prints.`;
+  }
   const lines = `handoff notice at ${kTokens(handoff)}${hard ? `, hard stop at ${kTokens(hard)}` : ''}`;
   if (variant === 'readonly') return `[agent-companion] Context at ${kTokens(ctx)} (${lines}): keep your findings so far in your detail file, so a handoff at any moment loses nothing.`;
   // 0.31.67: the plugin writes the handoff record itself at the notice (lib/auto-handoff.mjs; option subagent_auto_handoff); commit and push as you go.
@@ -124,24 +140,48 @@ export function repeatDue(agentId, ctx, soft, repeat) {
 export const DENY_STREAK_TEXT = 5; // denied calls in a row from which the reason says so
 export const streakPrefix = (n) => (n >= DENY_STREAK_TEXT ? `${n} calls refused: write the handoff now or give your final reply. ` : '');
 
-// `why`: for a refused Bash/PowerShell command, the specific reason (gitCheck); null for every other tool.
-export function denyText(ctx, hard, variant = 'writer', why = null, held = false, auto = null) {
-  const head = held
-    ? '[agent-companion] A post-release hold is on: work is paused and this call is blocked, and so is every call except the handoff. '
-      + holdWaitText('subagent')
-      + (why ? `Bash and PowerShell allow only plain git add/commit/push/status/diff/log; this command was refused: ${why}. ` : '')
-    : `[agent-companion] Context at ${kTokens(ctx)} is past the hard limit of ${kTokens(hard)}: this call is blocked, and so is every call except the handoff. `
-    + (why ? `Bash and PowerShell allow only plain git add/commit/push/status/diff/log (no pipe, redirect, backtick, $(...) or other command, and only the listed options); this command was refused: ${why}. ` : '');
-  // 0.31.67: the plugin already wrote the record: append next steps to it (Edit of a .md with "handoff" in its name is allowed) and return.
+// The post-release hold keeps the text it had before 0.36.23, character for character (the hold shares this code but not the new rules).
+function heldDenyText(why, variant, auto) {
+  const head = '[agent-companion] A post-release hold is on: work is paused and this call is blocked, and so is every call except the handoff. '
+    + holdWaitText('subagent')
+    + (why ? `Bash and PowerShell allow only plain git add/commit/push/status/diff/log; this command was refused: ${why}. ` : '');
   const rec = typeof auto === 'string' && auto && !/[\r\n`]/.test(auto) ? auto : '';
   if (rec) {
     return `${head}The record is at ${rec}: append at most 10 lines of next steps under its heading${variant === 'readonly' ? '' : ' and push anything safe (git add, commit, push, status, diff and log are allowed)'}, then end with "${HANDOFF_RETURN.replace('<path>', rec)}". Everything else, including starting agents, stays blocked.`;
   }
   if (variant === 'readonly') {
     return `${head}Write what you have to a file with "handoff" in its name next to your detail file (<task>-handoff.md), or put it in your final reply, then end with "${HANDOFF_RETURN}". Allowed: Write, Edit or Read of a .md file whose name contains "handoff". Everything else, including starting agents, stays blocked.`
-    + (held ? ' If a push is refused because a pre-push gate runs through the shared queue (it is held too), commit, write the handoff file and say the push is pending.' : '');
+    + ' If a push is refused because a pre-push gate runs through the shared queue (it is held too), commit, write the handoff file and say the push is pending.';
   }
   return `${head}Finish: commit and push any work in progress to your branch (git add, commit, push, status, diff and log are allowed), write a handoff file <task>-handoff.md next to your detail file (${HANDOFF_FIELDS}; Write, Edit and Read of a .md file whose name contains "handoff" are allowed), then end with "${HANDOFF_RETURN}". Everything else, including starting agents, stays blocked.`;
+}
+
+// `why`: for a refused Bash/PowerShell command, the specific reason (gitCheck, or the append parser's when the command was aimed at the record or
+// the deliverable); null for every other tool. `more`: { deliverable, tool, refreshed } from the hook (0.36.23; refreshed: the plugin refreshed the record on this very refusal); the post-release hold ignores it.
+export function denyText(ctx, hard, variant = 'writer', why = null, held = false, auto = null, more = null) {
+  if (held) return heldDenyText(why, variant, auto);
+  const rec = nameablePath(auto);
+  const del = more ? nameablePath(more.deliverable) : '';
+  const ret = HANDOFF_RETURN;
+  // What the shell allows must be said as it is: plain git everywhere; in Bash, with a record, also a plain append to it (PowerShell stays git-only).
+  const own = rec && del ? 'the record or the deliverable' : (rec ? 'the record' : (del ? 'the deliverable' : ''));
+  const rules = own && more && more.tool === 'Bash'
+    ? `Bash allows plain git add/commit/push/status/diff/log or plain appends to or reads of ${own} by full path (no sed -i, other file or other pipe)`
+    :'Bash and PowerShell allow only plain git add/commit/push/status/diff/log (no pipe, redirect, backtick, $(...) or other command, and only the listed options)';
+  const head = `[agent-companion] Context at ${kTokens(ctx)} is past the hard limit of ${kTokens(hard)}: this call is blocked, and so is every call except the handoff. `
+    + (why ? `${rules}; this command was refused: ${why}. ` : '');
+  // 0.31.67: the plugin already wrote the record: add next steps to it and return. 0.36.23: the tool is named (Edit on that file, after a Read).
+  if (rec) {
+    const readonly = variant === 'readonly';
+    const push = readonly ? '' : ' Push anything safe (plain git add, commit, push, status, diff and log).';
+    const what = del ? (readonly ? 'what is left' : 'next steps') : (readonly ? 'findings and what is left' : 'next steps and findings');
+    return `${head}The record is at ${rec}: ${more && more.refreshed ? EDIT_RECORD_REFRESHED : EDIT_RECORD} at most 10 lines of ${what} under its heading.${del ? ` ${deliverableNote(del)}` : ''}${push} End with "${ret.replace('<path>', rec)}". Everything else, including starting agents, stays blocked.`;
+  }
+  const dnote = del ? ` Your deliverable is ${del}: Write or Edit works on it.` : '';
+  if (variant === 'readonly') {
+    return `${head}Write what you have to a file with "handoff" in its name next to your detail file (<task>-handoff.md), or put it in your final reply, then end with "${ret}". Allowed: Write, Edit or Read of a .md file whose name contains "handoff". Everything else, including starting agents, stays blocked.${dnote}`;
+  }
+  return `${head}Finish: commit and push any work in progress to your branch (git add, commit, push, status, diff and log are allowed), write a handoff file <task>-handoff.md next to your detail file (${HANDOFF_FIELDS}; Write, Edit and Read of a .md file whose name contains "handoff" are allowed), then end with "${ret}". Everything else, including starting agents, stays blocked.${dnote}`;
 }
 
 // Consecutive denied calls of one agent (reset by any call the hard limit lets through), so a worker that keeps retrying is told to stop.
@@ -426,13 +466,19 @@ export function readHandoffEvidence(path, brief) {
 }
 export const handoffFileWritten = (path) => readHandoffEvidence(path).written.size > 0;
 
-export function endGuardText(variant = 'writer', auto = null) {
-  const rec = typeof auto === 'string' && auto && !/[\r\n`]/.test(auto) ? auto : '';
-  if (rec) return `[agent-companion] Your context is past the handoff line and you have not handed off. Before you end: the record is at ${rec}; append at most 10 lines of next steps under its heading${variant === 'readonly' ? '' : ', push anything safe'}, then end with "${HANDOFF_RETURN.replace('<path>', rec)}".`;
-  if (variant === 'readonly') {
-    return `[agent-companion] Your context is past the handoff line and you have not handed off. Before you end: write what you have (findings so far, what is left, the exact next step) to a file with "handoff" in its name next to your detail file (<task>-handoff.md), then end with "${HANDOFF_RETURN}".`;
+export function endGuardText(variant = 'writer', auto = null, deliverable = null) {
+  const rec = nameablePath(auto);
+  const del = nameablePath(deliverable);
+  const dnote = del ? ` Your deliverable is ${del}: Write or Edit works on it.` : '';
+  const head = '[agent-companion] Your context is past the handoff line and you have not handed off. Before you end: ';
+  if (rec) {
+    const readonly = variant === 'readonly';
+    return `${head}the record is at ${rec}; Read it, then Edit it to add at most 10 lines of ${del ? (readonly ? 'what is left' : 'next steps') : (readonly ? 'findings and what is left' : 'next steps and findings')} under its heading${readonly ? '' : (del ? ' and push anything safe' : ', push anything safe')}${del ? `. ${deliverableNote(del)} End` : ', then end'} with "${HANDOFF_RETURN.replace('<path>', rec)}".`;
   }
-  return `[agent-companion] Your context is past the handoff line and you have not handed off. Before you end: commit and push any work in progress to your branch, write a handoff file <task>-handoff.md next to your detail file (${HANDOFF_FIELDS}), then end with "${HANDOFF_RETURN}".`;
+  if (variant === 'readonly') {
+    return `${head}write what you have (findings so far, what is left, the exact next step) to a file with "handoff" in its name next to your detail file (<task>-handoff.md), then end with "${HANDOFF_RETURN}".${dnote}`;
+  }
+  return `${head}commit and push any work in progress to your branch, write a handoff file <task>-handoff.md next to your detail file (${HANDOFF_FIELDS}), then end with "${HANDOFF_RETURN}".${dnote}`;
 }
 
 // --- The hard check and the log row ----------------------------------------------------------------------
@@ -444,9 +490,52 @@ export function handoffRow(p, sig, limit, action, limitTokens) {
   };
 }
 
+// 0.36.23: what else a worker past the hard limit may do for its handoff, and only past it (never for the post-release hold). Called only for a call that
+// `refusal` has already refused, and `find` works out the worker's own record and the brief's deliverable lazily, so every other call costs nothing.
+//   - a Bash command that the parser (handoff-append.mjs shellHandoffCheck) accepts: plain appends to and reads of the record or the deliverable (PowerShell stays git-only);
+//   - Grep with `path` exactly the worker's own record;
+//   - Write, Edit, MultiEdit or Read of exactly the brief's one deliverable.
+// Returns true (let it through), a string (the reason to show instead of the git one: the command was aimed at the record or the deliverable), or null
+// (the refusal stands as it was). Never throws: an error is the old answer.
+const basenameLow = (s, win) => { const t = String(s).replace(/\\/g, '/'); const b = t.slice(t.lastIndexOf('/') + 1); return win ? b.toLowerCase() : b; };
+function aimedAt(command, paths, platform) {
+  const win = platform === 'win32';
+  const c = String(command).replace(/\\/g, '/');
+  const hay = win ? c.toLowerCase() : c;
+  return paths.some((p) => { const b = p ? basenameLow(p, win) : ''; return b.length > 0 && hay.includes(b); });
+}
+export function handoffExtra(p, find) {
+  try {
+    if (!find || typeof find.record !== 'function' || typeof find.deliverable !== 'function') return null;
+    const platform = find.platform || process.platform;
+    const name = String((p && p.tool_name) || '');
+    const input = (p && p.tool_input && typeof p.tool_input === 'object') ? p.tool_input : {};
+    if (name === 'Bash') {
+      if (typeof input.command !== 'string') return null;
+      const record = find.record() || null;
+      const deliverable = find.deliverable() || null;
+      if (!record && !deliverable) return null;
+      const r = shellHandoffCheck(input.command, { record, deliverable }, platform);
+      if (r === null) return true;
+      return typeof r === 'string' && r && aimedAt(input.command, [record, deliverable], platform) ? r : null;
+    }
+    if (name === 'Grep') {
+      if (typeof input.path !== 'string' || !input.path) return null;
+      const record = find.record();
+      return record && samePath(input.path, record, platform) ? true : null;
+    }
+    if (name === 'Write' || name === 'Edit' || name === 'MultiEdit' || name === 'Read') {
+      if (typeof input.file_path !== 'string' || !/\.md$/i.test(input.file_path)) return null;
+      const deliverable = find.deliverable();
+      return deliverable && samePath(input.file_path, deliverable, platform) ? true : null;
+    }
+    return null;
+  } catch { return null; }
+}
+
 // null: nothing to do. { row, why } : deny this call (`why`: the Bash reason, else null). Cheap exits first. A compaction with no request after it
-// yet leaves ctx at its pre-compaction size, so it never denies.
-export function hardCheck(p, sig, cfg) {
+// yet leaves ctx at its pre-compaction size, so it never denies. `find` (0.36.23, optional): { record(), deliverable(), platform }, see handoffExtra.
+export function hardCheck(p, sig, cfg, find = null) {
   if (!cfg.on) return null;
   const held = !!cfg.held;
   if (!held && (!(cfg.hard > 0) || !sig || typeof sig.ctx !== 'number' || sig.ctx < cfg.hard)) return null;
@@ -454,6 +543,12 @@ export function hardCheck(p, sig, cfg) {
   if (!held && isExempt(p.agent_type, cfg.exempt)) return null;
   const why = refusal(p);
   if (why === null) return null;
+  let shown = why;
+  if (!held && find) {
+    const more = handoffExtra(p, find);
+    if (more === true) return null;
+    if (typeof more === 'string') shown = more;
+  }
   const bash = p.tool_name === 'Bash' || p.tool_name === 'PowerShell';
-  return { row: handoffRow(p, sig || {}, held ? 'hold' : 'hard' /* N6: row limit 'hold' stands for the spec's reason release-hold; the hold is not tied to a version, only the operator's clear lifts it */, 'deny', held ? 0 : cfg.hard), why: bash ? why : null, held };
+  return { row: handoffRow(p, sig || {}, held ? 'hold' : 'hard' /* N6: row limit 'hold' stands for the spec's reason release-hold; the hold is not tied to a version, only the operator's clear lifts it */, 'deny', held ? 0 : cfg.hard), why: bash ? shown : null, held };
 }

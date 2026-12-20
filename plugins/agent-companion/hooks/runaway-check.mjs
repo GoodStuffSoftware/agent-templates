@@ -34,6 +34,7 @@ import { handoffFileRow, HANDOFF_FILE_LOG } from './lib/handoff-file.mjs';
 import { noticeVariant } from './lib/subagent-context.mjs';
 import { readBrief } from './lib/step-budget.mjs';
 import { existingAutoHandoff } from './lib/auto-handoff.mjs';
+import { payloadDeliverable } from './lib/handoff-append.mjs';
 import {
   measureTranscript, runawayReasons, claimAgentOnce, queueNotice, resolveAgentTranscript, pruneRunawayState,
   RUNAWAY_DEFAULT_TURNS, RUNAWAY_DEFAULT_USD,
@@ -166,7 +167,8 @@ function handoffStopGuard(p, path) {
   if (ev.written.size > 0 || !claimOnce(`handoff-end-block-${p.agent_id}`)) return null;
   appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'end-block', soft));
   const brief = readBrief(path);
-  return { decision: 'block', reason: endGuardText(noticeVariant(brief, p.agent_type), opt('subagent_auto_handoff', true) !== false ? existingAutoHandoff(p, brief) : null) };
+  const deliverable = payloadDeliverable(p, brief);
+  return { decision: 'block', reason: endGuardText(noticeVariant(brief, p.agent_type), opt('subagent_auto_handoff', true) !== false ? existingAutoHandoff(p, brief) : null, deliverable) };
 }
 
 // 0.36.21: a report that gives a handoff file is checked once, here, while the run has just ended: was the file changed during the run? The result is stored (handoff-file.jsonl)
@@ -192,6 +194,16 @@ try {
   try {
     const blockOut = handoffStopGuard(p, path);
     if (blockOut) { process.stdout.write(JSON.stringify(blockOut)); process.exit(0); }
+  } catch { /* fail open */ }
+  try { // 0.36.23: a worker that was stopped at the hard limit leaves one end row (deliverable present / missing / unknown), once; none for a worker never stopped
+    if (p.agent_id) {
+      const { hadHardDeny, hardEndRow } = await import('./lib/hard-end.mjs');
+      if (hadHardDeny(p.agent_id) && claimOnce(`hard-end-${p.agent_id}`)) { // the claim is taken only for a stopped worker
+        const hc = handoffConfig(handoffThreshold(p.agent_type));
+        const row = hardEndRow(p, readContextSignal(path), readBrief(path), hc.hard, { stopped: true });
+        if (row) appendLog(HANDOFF_LOG, row);
+      }
+    }
   } catch { /* fail open */ }
 } catch { /* fail open */ }
 passthrough();

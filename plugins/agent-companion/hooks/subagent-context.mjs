@@ -103,6 +103,7 @@ if (IS_MAIN) try {
   const { HANDOFF_LOG, handoffThreshold, warnThreshold, warnText, handoffConfig, handoffActive, noteFirst, repeatDue, hardCheck, handoffRow, denyText, noteDeny, clearDeny, streakPrefix } = await import('./lib/handoff-limit.mjs');
   const { STEP_LOG, stepBudgetCheck, readBrief } = await import('./lib/step-budget.mjs');
   const { writeAutoHandoff, existingAutoHandoff } = await import('./lib/auto-handoff.mjs');
+  const { payloadDeliverable } = await import('./lib/handoff-append.mjs');
   const { longRunCheck, logLongRun } = await import('./lib/long-run.mjs');
   const { allowanceNote, allowanceWatch } = await import('./lib/plan-allowance.mjs');
   const threshold = handoffThreshold(p.agent_type); // 110000 for the lower rungs, 130000 for sonnet high/xhigh, 120000 for the opus rungs (options)
@@ -155,18 +156,27 @@ if (IS_MAIN) try {
     }
   } catch { /* advisory */ }
 
-  // The hard limit: past it, only the handoff itself goes through (lib/handoff-limit.mjs allowedAtHard).
-  const hard = hardCheck(p, sig, { ...hcfg, on: handoffOn });
+  // The worker's own record and the brief's one deliverable (0.36.23): worked out lazily and once, and only for a call the hard limit would refuse (hardCheck
+  // asks), so a worker below the limit pays nothing. An error is no answer.
+  const autoOn = opt('subagent_auto_handoff', true) !== false;
+  const memo = {};
+  const once = (key, fn) => () => { if (!(key in memo)) { try { memo[key] = fn() || null; } catch { memo[key] = null; } } return memo[key]; };
+  const ownRecord = once('record', () => (handoffOn && autoOn ? existingAutoHandoff(p, getBrief()) : null));
+  const deliverable = once('deliverable', () => payloadDeliverable(p, getBrief()));
+
+  // The hard limit: past it, only the handoff itself goes through (lib/handoff-limit.mjs allowedAtHard), and what handoffExtra adds.
+  const hard = hardCheck(p, sig, { ...hcfg, on: handoffOn }, { record: ownRecord, deliverable, platform: process.platform });
   if (hard) {
     let autoAtHard = null;
+    let refreshed = false; // true only on the refusal where the plugin refreshed the record
     try { // once per agent: refresh the record (the worker's next-steps lines are kept), then name it in the reason
-      if (handoffOn && !hard.held && opt('subagent_auto_handoff', true) !== false && claimOnce(`auto-handoff-hard-${p.agent_id}`)) autoAtHard = writeAutoHandoff(p, { transcript: path, sig, threshold, hard: hcfg.hard, brief: getBrief(), refresh: true });
+      if (handoffOn && !hard.held && opt('subagent_auto_handoff', true) !== false && claimOnce(`auto-handoff-hard-${p.agent_id}`)) { autoAtHard = writeAutoHandoff(p, { transcript: path, sig, threshold, hard: hcfg.hard, brief: getBrief(), refresh: true }); refreshed = !!autoAtHard; }
       if (!autoAtHard && handoffOn && !hard.held && opt('subagent_auto_handoff', true) !== false) autoAtHard = existingAutoHandoff(p, getBrief());
     } catch { /* advisory */ }
     appendLog(HANDOFF_LOG, hard.row);
     if (hard.held) { try { (await import('./lib/release-watch-state.mjs')).noteHeld(p); } catch { /* advisory */ } }
     recordDenial('handoff-hard-limit', p, hard.held ? `${p.tool_name} while the release hold is on` : `${p.tool_name} at ${sig.ctx} tokens, limit ${hcfg.hard}`);
-    deny(streakPrefix(noteDeny(p.agent_id)) + denyText(sig ? sig.ctx : 0, hcfg.hard, noticeVariant(getBrief(), p.agent_type), hard.why, hard.held, autoAtHard));
+    deny(streakPrefix(noteDeny(p.agent_id)) + denyText(sig ? sig.ctx : 0, hcfg.hard, noticeVariant(getBrief(), p.agent_type), hard.why, hard.held, autoAtHard, { deliverable: hard.held ? null : deliverable(), tool: p.tool_name, refreshed }));
   }
   if (handoffOn && sig && hcfg.hard > 0 && sig.ctx >= hcfg.hard) clearDeny(p.agent_id); // a call the limit let through ends the streak
   if (kd.deny) deny(kd.deny); // a knowledge guard or deny_first record (after the handoff limit, which never blocks the handoff itself)
@@ -196,8 +206,8 @@ if (IS_MAIN) try {
   const nearLimit = planOn && noticePct > 0 ? allowanceWatch(p, { noticePct }) : null;
 
   const variant = (kinds.includes('size') || repeatNote) ? noticeVariant(getBrief(), p.agent_type) : 'writer';
-  const info = { ctx: sig ? sig.ctx : undefined, hard: handoffOn ? hcfg.hard : 0, transcript: path, auto: autoPath };
-  const warnLine = warn ? warnText(sig.ctx, threshold, handoffOn ? hcfg.hard : 0, noticeVariant(readBrief(path), p.agent_type)) : '';
+  const info = { ctx: sig ? sig.ctx : undefined, hard: handoffOn ? hcfg.hard : 0, transcript: path, auto: autoPath, deliverable: (kinds.includes('size') || repeatNote) ? deliverable() : null };
+  const warnLine = warn ? warnText(sig.ctx, threshold, handoffOn ? hcfg.hard : 0, noticeVariant(getBrief(), p.agent_type), handoffOn && hcfg.hard > 0 ? deliverable() : null) : ''; // the warning names the file to write now
   const text = [warnLine, kinds.length ? subagentNoticeText(kinds, threshold, variant, info) : '', repeatNote ? subagentNoticeText(['size'], threshold, variant, info) : '', nudge ? nudge.text : '', step ? step.warn : '', longRun ? longRun.text : '', allowance || '', nearLimit || '', kd.context, cg]
     .filter(Boolean).join('\n');
   if (!text) passthrough();
