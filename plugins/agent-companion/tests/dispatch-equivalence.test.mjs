@@ -36,8 +36,8 @@ const fixtures = fixtureFiles.map((f) => ({ file: f, ...JSON.parse(readFileSync(
 const show = (diffs) => diffs.map((d) => `${d.scenario} step ${d.step} ${d.event} [${d.mode}] handler=${d.handler} field=${d.field}\n    old: ${JSON.stringify(d.old)}\n    new: ${JSON.stringify(d.new)}`).join('\n');
 
 // ---- the frozen registrations are the registry's rows ----------------------------------------------------------------------------
-test('the frozen 0.36.2 hooks.json and hooks/handlers.json have the same 74 handlers (78 less the four removed in 0.36.18), in the same order', () => {
-  assert.equal(regs.length, 78 - REMOVED_SCRIPTS.length);
+test('the frozen 0.36.2 hooks.json and hooks/handlers.json have the same 72 handlers (78 less the four scripts removed in 0.36.18 and the two session-delta rows removed in 0.36.22), in the same order', () => {
+  assert.equal(regs.length, 78 - REMOVED_SCRIPTS.length - 1); // session-delta.mjs had two rows
   assert.equal(rows.length, regs.length);
   regs.forEach((r, i) => {
     const w = rows[i];
