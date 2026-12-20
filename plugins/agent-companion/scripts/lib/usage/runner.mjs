@@ -50,7 +50,7 @@ import { readTelemetry, telemetryRecords, versionFirstSeen, readRows, telemetryD
 import { makeRoutineSource } from './routines.mjs';
 import { sessionRecordRoot } from '../routine-model-drift.mjs';
 import { homeRoot, claudeDir } from '../../../hooks/lib/context.mjs';
-import { weeklyLimitUnits, weeklyLimitAt } from '../../../hooks/lib/plan-allowance.mjs';
+import { weeklyLimitAt } from '../../../hooks/lib/plan-allowance.mjs';
 import { accountHistory } from '../../../hooks/lib/account.mjs';
 import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
@@ -882,7 +882,7 @@ function buildLatest(res, reportPath) {
  * Run the analysis stage. Never throws: a failure comes back as { error }.
  *   root         state root (required)
  *   nowT         the clock (ms)
- *   limitUnits   weekly limit in plan units (default: weeklyLimitUnits(), 100 x units per 1% in plan-weights.json)
+ *   limitUnits   weekly limit in plan units (default: weeklyLimitAt().limit: typed, then measured, then 100 x the shipped units per 1%)
  *   days | from,to   explicit selection (YYYY-MM-DD);
  *   scenarios    restrict to these scenario ids; a restricted run is never persisted
  *   maxSeconds   wall-clock budget; the first day always runs
@@ -907,7 +907,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
   const root = opts.root;
   if (!root) throw new Error('runAnalysis: root is required');
   const nowT = Number.isFinite(opts.nowT) ? opts.nowT : Date.now();
-  const limit = opts.limitUnits > 0 ? opts.limitUnits : weeklyLimitUnits();
+  const limit = opts.limitUnits > 0 ? opts.limitUnits : weeklyLimitAt().limit;
   const restricted = Array.isArray(opts.scenarios) && opts.scenarios.length > 0;
   const persist = !opts.dryRun && !restricted;
   const paths = usagePaths(root, opts.reportDir || null);
