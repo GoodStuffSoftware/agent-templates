@@ -343,7 +343,7 @@ Example: `lease_tmp_dir` = `D:\ac-tmp` (Windows) or `/var/tmp/ac` (elsewhere).
 
 ```text
 node <plugin>/scripts/resource-queue.mjs run --resource box:N [--resource name[:N]] [--class <id>] [--ram 4G]
-     [--label <text>] [--max-wait <s>] [--group <name>] [--bind-pid <pid>] -- <cmd...>
+     [--gpu-mem 9G] [--no-gpu] [--label <text>] [--max-wait <s>] [--group <name>] [--bind-pid <pid>] -- <cmd...>
 node <plugin>/scripts/resource-queue.mjs reserve <resource> --for <group> --until <time> [--reason <text>] [--owner-pid <pid>]
 node <plugin>/scripts/resource-queue.mjs unreserve <resource> [--for <group>]
 node <plugin>/scripts/resource-queue.mjs hold [--until <time>]
@@ -358,6 +358,7 @@ node <plugin>/scripts/resource-queue.mjs install-launcher
 ```
 
 - `run` with a rules file that cannot be merged (a `rules` or `classes` entry that is not a list) runs the command with the built-in rules and prints one line saying so; a wrong option still exits 2.
+- `run --gpu-mem <size>` (same forms as `--ram`) asks for the `gpu` slot and waits until that much card memory is free. `run` also checks the command itself, and the job's past runs, for use of the card, and adds `gpu` to the request when either says yes, with one line on stderr saying why; a class, box units and RAM you named stay as they are. `--no-gpu` turns off only the guess from the command (and a guessed class `gpu`), not what the past runs say; a server is never given the slot. A job that starts a GPU step inside should itself be started with `gpu`: a nested run that has to wait for the card keeps the outer job's units meanwhile.
 - `run` queues, takes every resource in one lease, runs the command below normal priority with `windowsHide`, keeps the lease alive, and releases it when the command ends or on a signal. Its exit code is the command's: a signal is `128 + n`, a program that is not found is 127. `--class` fills in units, resources and RAM from the rules; explicit `--resource` and `--ram` flags win.
 - **How the command runs.** Several arguments after `--` are the exact argv, run with no shell and with quoting kept. One argument holding shell syntax is run through Git Bash (`CLAUDE_CODE_GIT_BASH_PATH`) or `sh`. A lone argument that is an existing file is a program (so `C:\Program Files\nodejs\node.exe` is not mangled by a shell). Windows `.cmd` and `.bat` files run through `cmd.exe`.
 - **Re-entry.** The child's environment carries `AC_RESOURCE_LEASE=<id>`. A nested `run` subtracts what that live lease already holds, and the gate does not wrap a command that carries it. The in-process budget lease of `ci-budget.mjs` `acquire` (the one `ci-local` takes) does the same since 0.36.7: when `AC_RESOURCE_LEASE` names a live lease in this ledger, it takes no second lease, logs one line, and caps its workers at that lease's box (a lease with no box units, such as a named-only request, is not reused: the run leases its own). Before, a suite run as `resource-queue run --resource box:6 -- <ci-local>` held 14 of 16 units: the 6 plus a second lease of about 8. With no variable (the push gate's own lease, a plain run) nothing changes.

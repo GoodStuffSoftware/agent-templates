@@ -31,13 +31,14 @@ import { constants as osConstants, cpus } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, holdLeases, REENTRY_ENV, BOX_ENV, reapSettings, makeTickSchedule, reapPlan, defaultReapTable,
-  appendCancelRecord, capNames,
+  appendCancelRecord, capNames, budgetDir,
   reserveResource, unreserveResource, holdMine, resumeMine, releaseLease, setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop,
 } from './ci-budget.mjs';
 import {
   BOX, NAME_RE, loadRules, shippedRules, classOf, ruleOf, limitsFor, parseRam, slowCapOf, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
 } from './lib/resource-rules.mjs';
 import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason, endProcessesOnce } from './lib/win-proc.mjs';
+import { askGpu } from './lib/gpu-ask.mjs';
 import { createRunControl, cancelMessage, ctlFile, CONTROL_SIDE_EXTS, CANCEL_WAIT_MAX_MS, isNameableSpared } from './lib/run-control.mjs';
 import { collectJobsReport, formatJobs, JOB_ROWS_DEFAULT } from './lib/lease-jobs.mjs';
 import { readTree } from './lib/reaper.mjs';
@@ -65,7 +66,7 @@ export { resourceStatus, formatResourceStatus, acquireResources, reserveResource
 
 const SELF = fileURLToPath(import.meta.url);
 const USAGE = [
-  'usage: resource-queue.mjs run [--resource box:N (default box:1)] [--resource <name>[:N]] [--class <id>] [--ram 4G] [--label <text>] [--max-wait <s> (0: no wait, start at once, over capacity if blocked)] [--group <name>] [--bind-pid <pid>] [--shell bash|powershell] [--check-push] -- <cmd...>',
+  'usage: resource-queue.mjs run [--resource box:N (default box:1)] [--resource <name>[:N]] [--class <id>] [--ram 4G] [--gpu-mem 9G] [--no-gpu] [--label <text>] [--max-wait <s> (0: no wait, start at once, over capacity if blocked)] [--group <name>] [--bind-pid <pid>] [--shell bash|powershell] [--check-push] -- <cmd...>',
   '       resource-queue.mjs run --resource <name> --bind-pid <pid>          (hold for a running daemon, no command)',
   '       resource-queue.mjs reserve <resource> --for <group> --until <30m|2h|14:30|ISO> [--reason <text>]    (at most 4 h)',
   '       resource-queue.mjs unreserve <resource> [--for <group>]',
@@ -372,9 +373,9 @@ export function makeRateGate(getJob, { slowCap = 100 } = {}) {
 }
 
 export async function runUnderQueue({
-  request: requestIn, label, cmd, maxWaitSeconds = null, group = '', bindPid = 0, shell = '', checkPush = false, pushGateRequest = null,
+  request: requestIn, label, cmd, maxWaitSeconds = null, group = '', bindPid = 0, shell = '', checkPush = false, pushGateRequest = null, gpuKey = requestIn?.gpuKey ?? null, gpuMemMb = requestIn?.gpuMemMb ?? 0,
 }, io = {}) {
-  let request = requestIn;
+  let request = requestIn; // gpuKey: the job's key in the ledger of card use, kept for whoever notes the measured memory when the job ends
   const env = io.env ?? process.env;
   const err = io.err ?? ((l) => process.stderr.write(`${l}\n`));
   const spawnFn = io.spawn ?? spawn;
@@ -461,7 +462,7 @@ export async function runUnderQueue({
       for (const [s, h] of early) process.on(s, h);
       try {
         lease = await (io.acquire ?? acquireResources)({
-        env, cls: request.class ?? '', box: req.box, resources: req.resources, ramMb: req.ramMb, label, limits: req.limits, monitored: req.monitored,
+        env, cls: request.class ?? '', box: req.box, resources: req.resources, ramMb: req.ramMb, ...(req.resources?.gpu ? { gpuMemMb: Math.max(0, Math.trunc(Number(gpuMemMb ?? request.gpuMemMb) || 0)) } : {}), label, limits: req.limits, monitored: req.monitored,
         maxWaitMs: maxWaitSeconds === null ? undefined : maxWaitSeconds * 1000, log: err, group, bindPid, ...(io.rules ? { rules: io.rules } : {}), ...ledger,
         });
       } catch (e) {
@@ -866,10 +867,10 @@ function find() {
     }
   }
   found.sort((a, b) => cmp(b.v, a.v));
-  const files = found.map((c) => c.f);
+  const files = found.map((c) => ({ f: c.f, v: c.v }));
   for (const mk of ls(join(home, 'plugins', 'marketplaces'))) {
     const f = join(home, 'plugins', 'marketplaces', mk, 'plugins', 'agent-companion', 'scripts', 'resource-queue.mjs');
-    if (existsSync(f)) files.push(f);
+    if (existsSync(f)) files.push({ f, v: 'the marketplace copy' });
   }
   return files;
 }
@@ -877,12 +878,16 @@ const argv = process.argv.slice(2);
 // Newest first. A copy that cannot be loaded (an update is writing it) is skipped for the next one.
 const files = find();
 let cli = null;
-for (const f of files) {
+const skipped = [];
+let usedVer = '';
+for (const c of files) {
   try {
-    const m = await import(pathToFileURL(f).href);
-    if (typeof m.cli === 'function') { cli = m.cli; break; }
-  } catch { /* half written: try the next copy */ }
+    const m = await import(pathToFileURL(c.f).href);
+    if (typeof m.cli === 'function') { cli = m.cli; usedVer = c.v; break; }
+    skipped.push(c.v);
+  } catch { skipped.push(c.v); /* half written: try the next copy */ }
 }
+if (cli && skipped.length) console.error('resource-queue: agent-companion ' + skipped[0] + ' could not be loaded; using ' + usedVer + ' instead.');
 if (cli) {
   process.exitCode = await cli(argv);
 } else {
@@ -932,13 +937,13 @@ const wordQuote = (t) => (/^[\w@%+=:,./-]+$/.test(t) ? t : `'${String(t).replace
  * A hand-wrapped `node --test <whole suite>` then gets the suite's box, RAM and hold limit instead of one unit.
  * Fails open: any error, an unknown class or no heavy class keeps the one-unit default.
  */
-export function classFromCommand(command, shell, rules, { classify = classifyCommand, err = () => {}, cwd = process.cwd() } = {}) {
+export function classFromCommand(command, shell, rules, { classify = classifyCommand, err = () => {}, cwd = process.cwd(), dropGpu = false } = {}) {
   try {
     const text = shell || command.length === 1 ? String(command[0]) : command.map((t) => wordQuote(String(t).replace(/\\/g, '/'))).join(' ');
     const found = classify(text, { cwd, shell: shell || 'bash' });
     const id = found?.heavy?.[0]?.class;
     const klass = id ? classOf(rules, id) : null;
-    if (!klass) return null;
+    if (!klass || (dropGpu && id === 'gpu')) return null; // --no-gpu: a guessed gpu class is dropped
     err(`resource-queue: no --resource given; sized as class ${id} (box ${Math.max(0, Math.trunc(klass.box ?? 0))})`);
     return id;
   } catch { return null; }
@@ -955,7 +960,7 @@ export async function cli(argv, io = {}) {
       const sep = rest.indexOf('--');
       if (sep >= 0 && sep === rest.length - 1) throw new Error('run needs a command after "--"');
       const flags = sep < 0 ? rest : rest.slice(0, sep); let command = sep < 0 ? [] : rest.slice(sep + 1);
-      const resources = []; let ram = null; let cls = null; let label = ''; let maxWait = null; let group = ''; let bindPid = 0; let shell = ''; let checkPush = false;
+      const resources = []; let ram = null; let cls = null; let label = ''; let maxWait = null; let group = ''; let bindPid = 0; let shell = ''; let checkPush = false; let gpuMem = null; let noGpu = false;
       for (let i = 0; i < flags.length; i += 1) {
         const f = flags[i];
         if (f === '--check-push') checkPush = true;
@@ -976,7 +981,12 @@ export async function cli(argv, io = {}) {
           ram = parseRam(flagValue(flags, i, f));
           if (ram === null) throw new Error(`bad --ram "${flags[i + 1]}" (want 512M, 4G or megabytes)`);
           i += 1;
-        } else if (f === '--class') { cls = flagValue(flags, i, f); i += 1; }
+        } else if (f === '--gpu-mem') {
+          gpuMem = parseRam(flagValue(flags, i, f));
+          if (gpuMem === null) throw new Error(`bad --gpu-mem "${flags[i + 1]}" (want 512M, 9G or megabytes)`);
+          i += 1;
+        } else if (f === '--no-gpu') noGpu = true;
+        else if (f === '--class') { cls = flagValue(flags, i, f); i += 1; }
         else if (f === '--label') { label = flagValue(flags, i, f); i += 1; }
         else if (f === '--max-wait') {
           maxWait = Number(flagValue(flags, i, f));
@@ -997,9 +1007,33 @@ export async function cli(argv, io = {}) {
         }
       }
       if (!resources.length && !cls && !bindPid && command.length) {
-        cls = classFromCommand(command, shell, rules, { classify: io.classify, err });
+        cls = classFromCommand(command, shell, rules, { classify: io.classify, err, dropGpu: noGpu });
       }
-      const request = buildRequest({ resources, ram, cls }, rules);
+      // The graphics card: --gpu-mem, the command itself and the job's past runs decide whether `gpu` is asked for too (lib/gpu-ask.mjs).
+      // Any fault in this check costs one line and the job runs as it would have.
+      let gpuKey = null; let gpuMemMb = 0;
+      const declaredGpu = resources.some((r) => r.name === 'gpu') || gpuMem !== null || Boolean(cls && classOf(rules, cls)?.resources?.gpu);
+      if (command.length && !bindPid) {
+        try {
+          const a = (io.askGpu ?? askGpu)({ command, shell, cwd: io.cwd ?? process.cwd(), env, dir: io.ledger?.dir ?? budgetDir(env), noGpu, declared: declaredGpu });
+          gpuKey = a.key ?? null;
+          gpuMemMb = gpuMem ?? a.needMb ?? 0;
+          if (a.ask && !declaredGpu) {
+            if (!resources.length && !cls) resources.push({ name: BOX, units: 1 }); // the default box unit stays when gpu is the only name given
+            resources.push({ name: 'gpu', units: 1 });
+            err(`resource-queue: ${a.why}${noGpu || a.source !== 'command' ? '' : ' (--no-gpu turns the guess off)'}.`);
+          }
+        } catch (e) {
+          err(`resource-queue: could not check whether the command uses the graphics card (${e?.message ?? e}); running it as asked.`);
+          if (gpuMem !== null) gpuMemMb = gpuMem;
+        }
+      }
+      if (gpuMem !== null && !resources.some((r) => r.name === 'gpu') && !(cls && classOf(rules, cls)?.resources?.gpu)) {
+        if (!resources.length && !cls) resources.push({ name: BOX, units: 1 });
+        resources.push({ name: 'gpu', units: 1 });
+        gpuMemMb = gpuMem;
+      }
+      const request = { ...buildRequest({ resources, ram, cls }, rules), gpuKey, gpuMemMb };
       let pushGateRequest = null;
       if (checkPush) {
         if (shell !== 'bash' || command.length !== 1) throw new Error('--check-push takes one bash command line (--shell bash), the push');
