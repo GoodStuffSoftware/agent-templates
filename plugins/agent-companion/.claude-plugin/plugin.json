@@ -142,7 +142,7 @@
     "memory_vault": {
       "type": "boolean",
       "title": "Memory vault backup",
-      "description": "Keep a local git history of the memory corpus (~/.claude/projects/*/memory/) in a separate repository under ~/.claude/agent-companion/memory-vault/, so a rewrite or truncation is no longer unrecoverable. Strictly read-only against the live corpus — it is a mirrored copy, never a git working tree of the corpus itself (see docs/adr/0001-memory-corpus-backup-vault.md). DEFAULT OFF, like memory_search/memory_brief, because this plugin is distributed publicly and turning this on writes a second, permanent, versioned copy of someone's personal memory to disk. `sync()` checks this option as its first line, so a hand run of `node scripts/memory-vault.mjs sync` with the option off is a no-op — set this option, or CLAUDE_PLUGIN_OPTION_MEMORY_VAULT, to actually sync. Stricter than memory-doctor.mjs and memory-search.mjs, which do not gate their CLI path on a master option at all.",
+      "description": "Keep a local git history of the memory corpus (~/.claude/projects/*/memory/) in a separate repository under ~/.claude/agent-companion/memory-vault/, so a rewrite or truncation is no longer unrecoverable. Strictly read-only against the live corpus — it is a mirrored copy, never a git working tree of the corpus itself (see docs/adr/0001-memory-corpus-backup-vault.md). DEFAULT OFF, like memory_search, because this plugin is distributed publicly and turning this on writes a second, permanent, versioned copy of someone's personal memory to disk. `sync()` checks this option as its first line, so a hand run of `node scripts/memory-vault.mjs sync` with the option off is a no-op — set this option, or CLAUDE_PLUGIN_OPTION_MEMORY_VAULT, to actually sync. Stricter than memory-doctor.mjs and memory-search.mjs, which do not gate their CLI path on a master option at all.",
       "default": false
     },
     "self_review_parity": {
@@ -196,7 +196,7 @@
     "scout_surface": {
       "type": "boolean",
       "title": "Scout surface",
-      "description": "Deprecated in 0.36.1, no-op: merged into the catch-up note, which lists each new scout flag (and open release-watch flags) once, on a prompt of an attended main session. Turn that off with catchup_note. The setting is still accepted and ignored.",
+      "description": "Deprecated in 0.36.1, no-op. It once merged into the catch-up note, which was removed in 0.36.22, so the passive scout flag list is no longer shown. The setting is still accepted and ignored.",
       "default": true
     },
     "scout_suppress": {
@@ -1069,18 +1069,6 @@
       "description": "The cap of the subagent Read cap, in lines: a Read with no limit on a longer text file is limited to this many lines (a Read from an offset is capped only when more than this many lines remain).",
       "default": 300
     },
-    "read_budget": {
-      "type": "boolean",
-      "title": "Read budget per file",
-      "description": "A subagent that has read this many distinct lines of one file (Read and shell reads together: sed -n, cat, head, tail, Get-Content, awk) gets a nudge at 75% of the budget (grep -n for the symbol you need) and, at the budget, a denial of further NEW lines of that file; the identical call, repeated, runs. The same hook also denies a shell read the Read rules would deny (lines already in context and unchanged; more than read_cap_lines at once) and, on a subagent first read of a file over 400 lines, attaches a compact outline (functions, classes, exports, headings, with line numbers; about 1,500 characters). Main thread, logs and test output, binary files, files outside the repository and the agent's own brief or handoff files are untouched. Default on, with the value measured 2026-11-23 on 38 writers over 90K (a 400-line budget helped 42% of them, median 6.6K tokens). Off = no budget, no outline. Also CLAUDE_PLUGIN_OPTION_READ_BUDGET=0.",
-      "default": true
-    },
-    "read_budget_lines": {
-      "type": "number",
-      "title": "Read budget: lines",
-      "description": "The per-file budget of read_budget, in distinct lines (default 400: measured 2026-11-23 on 38 writers over 90K, where 300 helped more writers but would deny a legitimate read of one 300-line module and 600 helped half as many). The nudge comes at 75% of it.",
-      "default": 400
-    },
     "interrupted_worker_notice": {
       "type": "boolean",
       "title": "Interrupted-worker notice",
@@ -1230,12 +1218,6 @@
       "title": "Release watch: hours between standing-health looks",
       "description": "Minimum hours between two standing-health looks. Default 24 (operator rule: daily).",
       "default": 24
-    },
-    "catchup_note": {
-      "type": "boolean",
-      "title": "Catch-up note",
-      "description": "Once per item per session, add a short note listing what arrived after the session started: new standing rules, new MEMORY.md index lines, new CLAUDE.md lines, and always/never instructions the operator typed in another session in the last 24 hours. Advisory only; silent when nothing is new.",
-      "default": true
     },
     "routine_placement_note": {
       "type": "boolean",

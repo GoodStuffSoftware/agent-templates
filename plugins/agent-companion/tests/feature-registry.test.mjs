@@ -56,12 +56,12 @@ test('no entry lists a hook script or an option that does not exist', () => {
 const REVIEWED = ['api_budget', 'artifact_watch', 'capacity_probe', 'checkpoint', 'coordinator_gate', 'daily_ops', 'git_brief', 'keep_warm',
   'knowledge_capture', 'knowledge_check', 'ladder_check', 'memory_vault', 'namegate', 'plan_allowance',
   'poll_guard', 'pr_wait', 'project_tier', 'question_dialog', 'read_cap', 'resource_gate', 'resume_guard', 'routine_pins', 'runaway',
-  'scout_surface', 'self_review_parity', 'self_update', 'session_signals', 'struggle_detector', 'telemetry'];
+  'self_review_parity', 'self_update', 'struggle_detector', 'telemetry'];
 // Holdout features whose arm cannot be assigned yet (listed in the leg report): their metric is declared, the holdout is not.
-const NO_ARM_YET = ['plan_allowance', 'session_signals'];
+const NO_ARM_YET = ['plan_allowance'];
 
 test('every reviewed feature still in the registry has a metric spec or a proposed mark', () => {
-  assert.equal(REVIEWED.length, 29);
+  assert.equal(REVIEWED.length, 27);
   const missing = [];
   for (const id of REVIEWED) {
     const e = entryById(id);
@@ -97,8 +97,7 @@ test('estimator ids are the feature ids; proposed marks are as decided', () => {
     assert.equal(entryById(id).saving.estimator, id);
   }
   const marks = Object.fromEntries(REGISTRY.filter((e) => e.proposed).map((e) => [e.id, e.proposed]));
-  assert.deepEqual(marks, { runaway: 'merge:plan_allowance', resume_guard: 'deprecate', capacity_probe: 'merge:resource_gate',
-    scout_surface: 'merge:session_signals' });
+  assert.deepEqual(marks, { runaway: 'merge:plan_allowance', resume_guard: 'deprecate', capacity_probe: 'merge:resource_gate' });
 });
 
 test('every holdout differs from its option default; the holdout set is as declared', () => {
@@ -235,7 +234,7 @@ test('shippedOff exempts only the equals-default check', () => {
 // ---- 0.36.18: the four removed features --------------------------------------------------------------------------
 
 test('removed features: gone from the registry, kept as retired ids, and nothing else claims their hooks', () => {
-  assert.deepEqual(RETIRED_FEATURES.map((e) => e.id).sort(), ['code_graph', 'compact_floor', 'mcp_failure', 'memory_brief', 'memory_budget', 'redo_alert', 'status_checks', 'writer_split']);
+  assert.deepEqual(RETIRED_FEATURES.map((e) => e.id).sort(), ['code_graph', 'compact_floor', 'mcp_failure', 'memory_brief', 'memory_budget', 'read_budget', 'redo_alert', 'session_signals', 'status_checks', 'writer_split']);
   for (const e of RETIRED_FEATURES) {
     assert.equal(entryById(e.id), null, `${e.id} is not a current feature`);
     assert.ok(isRetiredFeature(e.id), e.id);
@@ -250,6 +249,9 @@ test('removed features: gone from the registry, kept as retired ids, and nothing
 test('options that outlive the removed features belong to the feature whose code reads them', () => {
   assert.deepEqual(entriesForOption('memory_budget_tokens').map((e) => e.id), ['memory_vault']); // scripts/checks.mjs
   assert.deepEqual(entriesForOption('compact_window_drift_pct').map((e) => e.id), ['scout_surface']); // scripts/detect.mjs
+  assert.deepEqual(entriesForOption('coverage_partial_ratio').map((e) => e.id), ['telemetry']); // scripts/checks.mjs, scripts/detect.mjs
+  for (const o of ['live_sessions', 'related_repos', 'overdue_worker_minutes']) assert.deepEqual(entriesForOption(o).map((e) => e.id), ['resource_gate'], o); // hooks/advisory-b.mjs
+  assert.deepEqual(entriesForOption('catchup_note'), [], 'catchup_note belongs to no feature');
   for (const o of ['memory_budget', 'main_compact_floor_tokens', 'mcp_failure_hint', 'chip_check', 'publish_check']) assert.deepEqual(entriesForOption(o), [], `${o} belongs to no feature`);
   assert.deepEqual(entriesForOption('window_check').map((e) => e.id), ['window_check']);
 });

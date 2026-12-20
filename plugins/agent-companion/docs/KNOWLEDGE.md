@@ -69,7 +69,7 @@ export const command = {
 
 ## Problem (measured)
 
-- Rules are delivered per channel (session start, prompt, spawn brief, event turn) under char caps. Measured on a real install: lead session start 2957/3400, child lead 3311/3400, one spawn brief 4131/4200; a brief that matches every keyword wants 12,438 chars and drops 4+ whole rules. `lib/session-delta.mjs` slices rule text at 400 chars, so rules arrive cut mid-sentence.
+- Rules are delivered per channel (session start, prompt, spawn brief, event turn) under char caps. Measured on a real install: lead session start 2957/3400, child lead 3311/3400, one spawn brief 4131/4200; a brief that matches every keyword wants 12,438 chars and drops 4+ whole rules.
 - A rule read hours before the action it governs gets ignored (IFScale; Lost in the Middle; context-curation work showing irrelevant rules lower compliance).
 - Learning has no scope. A global operator preference lands in whichever project's memory the session ran in. The same rule lives in up to four stores and drifts. Nothing in the plugin promotes a project lesson to global or proposes generic lessons to the public library.
 
@@ -138,7 +138,6 @@ Commands added by later legs: `promote`, `demote`, `lint`, `ignored`, `digest`, 
 - Spawn: the brief suffix carries only records with a `spawn` trigger whose roles/match fit the brief (role from its `ROLE:` header). Records with tool triggers are not copied into briefs; they fire inside the subagent.
 - Session start: only `session-start` records whose scope matches, target <= 800 chars, plus one pointer line saying rules fire when you take the action they govern and naming `/ac knowledge`.
 - Scope filter on every channel: project level matches the project name or cwd glob; role level matches lead vs worker and the brief role.
-- Delta note (`lib/session-delta.mjs`): stop re-sending rule text; list changed record ids with "/ac knowledge show <id>". The 400-char slice is gone; in active mode the delta also drops legacy rules that an active record replaces.
 - Budgets: rule text is never cut mid-sentence. When a whole record is dropped for budget, write a telemetry row naming the record ids and channel.
 - Modes: setting `knowledge_actions`: `operator` | `shadow` | `active` | `off`, plugin default `operator`. `operator` delivers the records with `source.by` set to `operator`, as text only: a `guard` or `deny_first` record puts its text beside the call and refuses nothing; built-in and imported records only write rows. The rollout change id `knowledge-actions-active` (rollout.json) switches `shadow` to `active` at its timestamp; a missing id means not reached. In shadow every would-be deny or injection writes a row to `telemetry/knowledge-fires.jsonl` (ts, session, agent, record ids, trigger, action, would_deny) and nothing is denied or injected; legacy channel delivery continues unchanged. When active, legacy rules superseded by active records stop their old-channel delivery.
 

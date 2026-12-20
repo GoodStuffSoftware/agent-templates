@@ -770,10 +770,9 @@ contend for a lock.
 | `duration_ms` | number | wall time of the hook, process start to the row |
 | `transcript_bytes` | number \| absent | the size of the agent's transcript file at that moment: how deep into the session the read fell |
 | `source` | `shell` \| absent | `shell`: the row came from `hooks/bash-read.mjs` (a `sed -n`, `cat`, `head`, `tail`, `Get-Content` or `awk` read) rather than from a Read; it shares the Read's per-agent ledger |
-| `reason` | `covered` \| `cap` \| `budget` \| absent | `deny` rows of the shell hook and budget denials: which rule refused (`covered`: already in context; `cap`: over `read_cap_lines`; `budget`: new lines past `read_budget_lines`) |
-| `lines_read` | number \| absent | `nudge` and budget `deny` rows: distinct lines of the file this agent had already read |
+| `reason` | `covered` \| `cap` \| absent | `deny` rows of the shell hook: which rule refused (`covered`: already in context; `cap`: over `read_cap_lines`). Rows written before 0.36.22 may also say `budget` (a retired per-file budget); they count for nothing |
 
-The 0.31.65 budget adds outcomes `nudge` (the read crossed 75% of `read_budget_lines`; context was added, nothing denied) and `outline` (the first read of a file over 400 lines carried its outline). `est_chars_avoided` is 0 on a budget denial: the avoided size is unknown. The toggle is `read_budget`.
+The `outline` outcome marks a first read of a file over 400 lines that carried its outline. Rows written before 0.36.22 may also hold a `nudge` outcome or a `lines_read` field from the retired budget; nothing reads them.
 
 The effect for a review: `sum(est_chars_avoided) - sum(deny_chars)` is what stayed
 out of context, a ceiling, because a `retry-ran` row means the agent did not have
@@ -1185,17 +1184,6 @@ Written by `hooks/window-check.mjs`, a PreToolUse check on Write and Edit. A row
 | `resolved` | boolean | set when a later Write or Edit of the same file leaves the whole file with a `child_process` call and no unhidden spawn (an Edit also needs an unhidden spawn before it) |
 
 `resolved` can under-count: an Edit whose `old_string` is not found, or a Write that removes `child_process`, does not resolve. A Write or Edit of a file that was never flagged reads no state.
-
-#### `session-signals.jsonl`: the catch-up line
-
-Written by `hooks/session-delta.mjs` on UserPromptSubmit. `session_signals` has no holdout.
-
-| field | type | meaning |
-|---|---|---|
-| `session_id` | string | the session |
-| `kind` | string | the kind of signal surfaced |
-| `items` | number | signals in the line |
-| `chars` | number | characters injected (the cost side) |
 
 #### Changes to existing files
 

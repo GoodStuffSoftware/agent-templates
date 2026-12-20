@@ -6,7 +6,6 @@
 // a Read (hooks/lib/read-dedupe.mjs: decideShell), so a shell read and a Read of the same lines count once:
 //   - the lines are already in this agent's context and the file is unchanged   -> deny (read_dedupe)
 //   - the call reads more than read_cap_lines lines at once                     -> deny (read_cap)
-//   - the file already cost this agent read_budget_lines distinct lines         -> deny new lines (read_budget); a nudge at 75%
 //   - the first read of a file over 400 lines                                   -> allow, with a compact outline as additionalContext
 // A denial names the equivalent Read call (file_path, offset, limit); the identical command, repeated, runs (dedupe's escape hatch).
 //
@@ -94,7 +93,6 @@ try {
   if (!range) pass();
   const [a, b] = range;
 
-  const budget = ctx.opt('read_budget', true) ? rd.budgetOf(Number(ctx.opt('read_budget_lines', rd.READ_BUDGET_LINES_DEFAULT))) : null;
   let cap = 0;
   if (ctx.opt('read_cap', true)) {
     cap = Number(ctx.opt('read_cap_lines', 300));
@@ -105,7 +103,7 @@ try {
   const pk = rd.pathKeyOf(file, cwd);
   const stat = { mtimeMs: st.mtimeMs, size: st.size, ctimeMs: st.ctimeMs };
   const bigLines = outlineKind(file) ? total : 0;
-  const res = rd.withState(sid, agent, (state) => rd.decideShell(state, { agent, pk, a, b, total, stat, budget, cap, bigLines }));
+  const res = rd.withState(sid, agent, (state) => rd.decideShell(state, { agent, pk, a, b, total, stat, cap, bigLines }));
   const v = res.value;
   if (!res.locked || !v) pass();
 
@@ -127,16 +125,10 @@ try {
       msg = `Unchanged since your earlier read (lines ${a}-${b}). If that content is no longer in your context, repeat this command and it will run. Equivalent: ${readCall(a, b - a + 1)}.`;
     } else if (v.reason === 'cap') {
       msg = `That reads ${b - a + 1} lines in one call, over the ${v.cap}-line cap. Read ${v.cap} at a time: ${readCall(a, v.cap)}, or grep -n for the symbol you need first and Read offset/limit 80. ${REPEAT}`;
-    } else {
-      msg = `Read budget: you have already read ${v.have} distinct lines of ${r.file} (budget ${v.max}). grep -n for the symbol you need, then ${readCall(a, Math.min(80, b - a + 1))}. ${REPEAT}`;
     }
     ctx.deny(msg);
   }
   const notes = [];
-  if (v.nudge) {
-    row('nudge', { have: v.have });
-    notes.push(`[agent-companion] read budget: you have read ${v.have} distinct lines of ${r.file} and this read passes ${budget.nudge}. Stop walking it in chunks: grep -n for the symbol you need, then Read offset/limit 80. New lines past ${budget.max} are denied.`);
-  }
   if (v.outline) {
     const o = outlineOf(text, file, OUTLINE_MAX_CHARS);
     if (o) {

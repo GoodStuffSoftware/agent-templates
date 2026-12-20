@@ -1,11 +1,11 @@
 // Diff cap (0.31.66): one `git diff`, `git show` or `git log -p` call puts no more than DIFF_CAP_LINES lines of diff into context.
 // Four of six workers that hit the 150K context cap had 23-47K Bash results, mostly diff output. Same budget as the shell-read hook
-// (hooks/bash-read.mjs: nudge at 300 lines, deny at 400), but fixed silently: the command is rewritten (hooks/bash-tail.mjs, step 1b) so
+// (hooks/bash-read.mjs: a read over read_cap_lines is denied), but fixed silently: the command is rewritten (hooks/bash-tail.mjs, step 1b) so
 // its full output goes to a file; up to DIFF_CAP_LINES lines print as they are, more prints the stat, the first DIFF_SHOW_LINES lines and
 // the file's path, to read the rest by range (Read offset/limit). The command's exit status is kept.
 //
 // Left alone: a diff that is not a patch (--stat, --name-only, --name-status, --quiet, --exit-code, --shortstat, --numstat, --check,
-// --no-patch, -s), output that is redirected, piped, backgrounded or substituted, a `git show <rev>:<path>` file read (the read-budget
+// --no-patch, -s), output that is redirected, piped, backgrounded or substituted, a `git show <rev>:<path>` file read (the shell-read
 // hook's job), and everything that is not git diff/show/log (git apply, patch). An explicit -p/--patch/-u wins over a stat flag.
 // Pure: no I/O. The hook supplies the file path.
 import { lex, shq } from './bash-tail.mjs';
