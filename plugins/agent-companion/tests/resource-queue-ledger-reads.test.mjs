@@ -120,7 +120,9 @@ test('an unreadable ticket or reservation is left out after its window, sidecars
     const active = join(w.dir, `reservation-${rid}.active`);
     writeFileSync(active, '1');
     const ctx = ctxOf(w, { readFile: busyFor(/(ticket|reservation)-.*\.json$/) });
-    assert.throws(() => readState(ctx), { code: 'EIO' });
+    assert.throws(() => readState(ctx), { code: 'EIO' }); // the ticket first; each entry has its own window
+    w.t += 11_000;
+    assert.throws(() => readState(ctx), { code: 'EIO' }); // now the reservation
     w.t += 11_000;
     const st = readState(ctx);
     assert.equal(st.tickets.length, 0);
