@@ -276,7 +276,7 @@ One line per lesson: `id: title (scope: ...; status: ...)`.
 - `reload-connector-tools-by-toggling`: A running session keeps a connector's old tool list - toggle the connector off and on, do not ask for a refresh (scope: agent-process, vendor:anthropic; status: active)
 - `relocate-a-gate-that-cannot-run-here`: A gate that structurally cannot run on this host is not a gate: relocate it and name the enforcing one (scope: universal; status: active)
 - `resolve-the-reply-to-address`: Resolve a brief's reply-to address, and and for a sub-agent reporting to its spawner, remove it entirely (scope: agent-process; status: active)
-- `resume-the-same-worker-across-follow-up-rounds`: Resume the same worker across follow-up rounds, because a report is a checkpoint and not the end of the task, (scope: agent-process; status: active)
+- `resume-the-same-worker-across-follow-up-rounds`: Resume the same worker for short follow-ups while its cache is warm; a report is a checkpoint, not the end of the task (scope: agent-process; status: active)
 - `resumed-session-has-birth-capabilities`: A resumed session has the capabilities it was born with: a successful wake is not restored agency (scope: agent-process; status: active)
 - `retiring-a-platform-strands-unanchored-mitigations`: Retiring a platform silently strands mitigations that lived only in its config or its own-invoked modules (scope: universal; status: active)
 - `reuse-the-authors-helpers-in-someone-elses-codebase`: When contributing to a codebase you do not own, reuse the author's helpers, and prove "ours is better" before keeping your own (scope: agent-process; status: active)
