@@ -351,10 +351,10 @@ export function stuckOf({ prog, act = null, startedAt = 0, maxHoldMs = null, rul
   const times = { ...prog.sig, probe: probeAt };
   let by = ''; let last = Math.max(prog.lastAt, num(startedAt));
   for (const [k, v] of Object.entries(times)) if (v > 0 && v >= last) { last = v; by = k; }
-  // A graphics-card pause is neither quiet nor held time: never stuck while paused, and the paused time is taken off both figures.
+  // A graphics-card pause is not held time: paused time comes off heldMs only (the wrapper keeps recording activity while paused, so quiet time needs no cut); never stuck while paused, quiet 0.
   const paused = pausedNow === true ? 1 : 0;
   const off = Math.max(0, num(pausedMs));
-  const quietMs = paused ? 0 : Math.max(0, now - last - Math.min(off, Math.max(0, now - last)));
+  const quietMs = paused ? 0 : Math.max(0, now - last); // the wrapper records activity while paused, so the quiet time starts at the end of the pause by itself
   const heldMs = Math.max(0, now - (num(startedAt) || now) - off);
   const signals = [...(prog.cpuMs !== null ? ['cpu'] : []), ...(prog.ioBytes !== null ? ['io'] : []), 'spawn', ...(prog.outBytes > 0 ? ['output'] : []), ...(act ? ['probe'] : [])];
   const witness = prog.ioBytes !== null || prog.outBytes > 0;

@@ -507,6 +507,7 @@ function reapOrphanPass(ctx, why, table = null) {
 
 /** The thaw pass (lib/gpu-thaw.mjs): processes a dead graphics-card wrapper left frozen are resumed. No file with entries: no process call. ctx.thaw {resume, readdir} are test seams. */
 function thawLedger(ctx) {
+  if (heldAdmit) return null; // never under the admit lock: a resume call can take seconds
   try { return thawPass({ dir: ctx.dir, now: ctx.now, isAlive: ctx.isAlive, log: ctx.log, ...(ctx.thaw ?? {}) }); } catch { return null; /* best effort */ }
 }
 
@@ -3698,9 +3699,9 @@ function holderOut(ctx, l, units, stale, now) {
     stuck: l.stuck ? { quietMs: l.stuck.quietMs, quietLimitMs: l.stuck.quietLimitMs, heldMs: l.stuck.heldMs, expectedHoldMs: l.stuck.expectedHoldMs, signals: l.stuck.signals, by: l.stuck.by, policy: stuckPolicy(ctx) } : null,
     ceilingMs: liveCeilingMs(ctx.rules) || null,
     tmp: readTmpNote(ctx.dir, l.id),
-    // What the job's wrapper says it can do (absent: no .ctl, a version that cannot be stopped or slowed down here).
     // The graphics-card pause (lib/gpu-side.mjs): {phase, program, pausedMs, pausedSince, memMb}, null when the job has no side file.
     gpu: l.gpu ?? null,
+    // What the job's wrapper says it can do (absent: no .ctl, a version that cannot be stopped or slowed down here).
     ...(l.ctlRun ? { control: { state: l.ctlRun.state, can: l.ctlRun.can, why: l.ctlRun.why, slow: l.ctlRun.slow, slowCores: l.ctlRun.slowCores, left: l.ctlRun.left, spared: l.ctlRun.spared, refusal: l.ctlRun.refusal ?? null } } : {}),
     foreign: !!l.foreign, releaseCommand: l.foreign ? null : `node "${RELEASE_SCRIPT}" release ${l.id}`,
   };
@@ -3719,7 +3720,8 @@ export function resourceStatus(opts = {}) {
     const ctx = makeCtx({ sampleMs: STATUS_SAMPLE_MS, ...opts, log: () => {}, registerExit: false });
     const state = readState(ctx, { reclaim: opts.sweep !== false, cheap: true }); // sweeps expired, dead and over-ceiling entries; no process-table call, no admit lock
     // The orphan pass takes a process snapshot (slow), so only a caller that asks (the status CLI) pays for it; hooks never do.
-    if (opts.reap === true && opts.sweep !== false) reapOrphanPass(ctx, 'sweep');
+    if (opts.reap === true && opts.sweep !== false) reapOrphanPass(ctx, 'sweep'); // the pass ends with the thaw pass
+    else if (opts.sweep !== false) thawLedger(ctx); // a plain status thaws too: the only wrapper may be the one that died. No admit lock here; no side file with entries means no process call
     const now = ctx.now();
     const t = totals(ctx, state);
     const held = namedHeld(state);
