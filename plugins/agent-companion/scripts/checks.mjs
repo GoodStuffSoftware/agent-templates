@@ -1485,7 +1485,7 @@ const modelResolutionMismatch = {
     } catch (e) {
       return { status: 'skip', findings: [`mismatch scan failed: ${e.message}`] };
     }
-    if (!result.matched && !result.mismatches.length) {
+    if (!result.matched && !result.mismatches.length && !result.notRead) {
       return {
         status: 'skip',
         findings: ['no correlated spawn/transcript pairs in the scan window — nothing to compare'],
@@ -1503,7 +1503,8 @@ const modelResolutionMismatch = {
     if (result.scope?.sentence) findings.push(`scan ${result.scope.sentence}: some recent activity may be uncounted`);
     if (result.timeCut) findings.push('scan stopped at the time limit: some recent activity may be uncounted');
     if (result.notRead) findings.push(`spawn log: ${result.notRead}`);
-    return { status: result.mismatches.length ? 'warn' : 'ok', findings, data: result };
+    // 0.36.22: a spawn log that could not be read is a check that saw nothing: warn, never ok (or a quiet skip).
+    return { status: result.mismatches.length || result.notRead ? 'warn' : 'ok', findings, data: result };
   },
 };
 
