@@ -21,6 +21,9 @@
 //   onUndeclared({memMb}) called once when the job holds 1 GB or more on the card without the gpu slot
 //   excludePids           pids never suspended (the wrapper and the helper; this process is always among them)
 //   queuePids()           optional: pids of other queue jobs, which never count as an outside program
+// After stop() the step in progress makes no new contact except resuming (no pause, no top-up, no further reading), so stop()
+// takes at most: the contact in progress (callMs, or pauseCallMs for a suspend) + two resume rounds of pauseCallMs for each
+// resume function. With the default limits and two resume functions that is 20 s + 2 x 2 x 20 s = 100 s; usually far less.
 // Nothing is thrown to the caller; any error is logged once and the next reading tries again.
 
 import fs from 'node:fs';
@@ -124,7 +127,8 @@ export function createGpuRun(opts = {}) {
       const finish = (v) => { if (done) return false; done = true; try { if (h) clearTimer(h); } catch { /* gone */ } resolve(v); return true; };
       try {
         h = setTimer(() => { if (finish(null)) sayOnce(failText(`${what} (no answer within ${Math.round(ms / 1000)} s)`, null)); }, ms);
-        h?.unref?.();
+        // Not unref'd: when the job has ended and nothing else keeps Node alive, a contact that hangs must not let the
+        // wrapper's process exit in the middle of stop(), before the lease is released. It is cleared as soon as the contact answers.
       } catch { h = null; }
       let p;
       try { p = Promise.resolve(fn()); } catch (err) { if (finish(null)) sayOnce(failText(what, err)); return; }
@@ -183,7 +187,9 @@ export function createGpuRun(opts = {}) {
     let failed = false;
     let got = 0;
     for (let round = 0; round < c.rounds; round++) {
+      if (stopped) break; // stop() was called: no new suspend; stop() resumes what is listed
       const list = await listJob();
+      if (stopped) break;
       if (list === null) { failed = true; break; }
       const fresh = list.filter((e) => !seen.has(idOf(e)) && !leave.has(idOf(e)));
       if (!fresh.length) break;
@@ -192,6 +198,7 @@ export function createGpuRun(opts = {}) {
       got += r.got;
       if (r.failed) { failed = true; break; }
     }
+    if (stopped) return false; // stop() (or thaw) resumes whatever is listed; no second resume here
     if (!failed && got === 0 && !paused.length) { failed = true; sayOnce(failText('a pause suspended nothing', null)); }
     if (failed) {
       await resumeJob();
@@ -202,6 +209,7 @@ export function createGpuRun(opts = {}) {
 
   /** While paused: a process of the job that is new since the pause is suspended too. A failure leaves the job paused as it is. */
   async function topUp(list) {
+    if (stopped) return;
     const fresh = list.filter((e) => !paused.some((x) => idOf(x) === idOf(e)) && !leave.has(idOf(e)));
     if (!fresh.length) return;
     const r = await suspendBatch(fresh);
@@ -266,8 +274,10 @@ export function createGpuRun(opts = {}) {
     const t = now();
     let sample = null;
     if (typeof o.readCard === 'function') sample = await bounded('the graphics card could not be read', () => o.readCard({ maxAgeMs: fastPace() ? c.maxAgeMs : c.slowMs }), c.callMs);
+    if (stopped) return; // stop() was called while the card was read: the step makes no further contact
     if (!sample?.cur) sample = null;
     const listed = await listJob();
+    if (stopped) return;
     const entries = listed ?? [];
     let outside = 'unknown';
     let fit = null;
@@ -277,7 +287,7 @@ export function createGpuRun(opts = {}) {
       memMb = ownMemoryMb(sample, entries);
       peakMb = Math.max(peakMb, memMb);
       let queue = [];
-      if (typeof o.queuePids === 'function') { const q = await bounded('the queue jobs could not be listed', () => o.queuePids(), c.callMs); queue = Array.isArray(q) ? q : []; }
+      if (typeof o.queuePids === 'function') { const q = await bounded('the queue jobs could not be listed', () => o.queuePids(), c.callMs); queue = Array.isArray(q) ? q : []; if (stopped) return; }
       outside = outsideUser(sample, { ownPids: [...entries.map((e) => e.pid), ...queue], cfg: c, now: t });
       const need = Math.max(needMb, peakMb);
       const missing = need > 0 ? Math.max(1, need - memMb) : undefined; // memory the job still holds on the card is not missing
@@ -288,7 +298,7 @@ export function createGpuRun(opts = {}) {
       try { if (typeof o.onUndeclared === 'function') o.onUndeclared({ memMb: Math.round(memMb) }); } catch (err) { sayOnce(failText('the undeclared-use note failed', err)); }
     }
     let ramFreeMb;
-    if (typeof o.freeRamMb === 'function') { const v = await bounded('the free RAM could not be read', () => o.freeRamMb(), c.callMs); ramFreeMb = typeof v === 'number' ? v : undefined; }
+    if (typeof o.freeRamMb === 'function') { const v = await bounded('the free RAM could not be read', () => o.freeRamMb(), c.callMs); ramFreeMb = typeof v === 'number' ? v : undefined; if (stopped) return; }
 
     const res = yieldStep(ys, {
       now: t, outside, fits: fit, ramFreeMb, jobMemMb: ys.phase === 'paused' ? Math.max(peakMb, memMb) : memMb, jobEnded: false,

@@ -34,7 +34,6 @@ export const GPU_DEFAULTS = Object.freeze({
   holdMb: 1024, // a program that could go away counts as holding the card at this much memory (see fits, ownPids)
   needFraction: 0.5, // need when the caller has no figure: this part of the card
   quietMs: 120_000, // quiet time before a paused job continues
-  graceMs: 20_000, // time a job gets to stop when asked
   minGapMs: 5000, // two readings must be at least this far apart to give a use figure
   maxSpanMs: 120_000, // and not further apart than this (an old pair says nothing about now)
   maxAgeMs: 5000, // a shared reading older than this is read again

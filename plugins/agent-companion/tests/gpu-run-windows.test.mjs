@@ -4,17 +4,17 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createGpuRun } from '../scripts/lib/gpu-run.mjs';
 import { parseReading } from '../scripts/lib/gpu-card.mjs';
-import { startHelper, helperPath, snapOnce, gpuOnce, resumeProcessesOnce } from '../scripts/lib/win-proc.mjs';
+import { startHelper, ensureHelper, snapOnce, gpuOnce, resumeProcessesOnce } from '../scripts/lib/win-proc.mjs';
 
 const MB = 1024 * 1024;
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-const skip = process.platform !== 'win32' || !existsSync(helperPath()) ? 'needs Windows and the compiled helper' : false;
+const skip = process.platform !== 'win32' || !ensureHelper() ? 'needs Windows and the compiled helper' : false;
 
 const COUNTER = [
   "const fs = require('fs');",
@@ -23,6 +23,12 @@ const COUNTER = [
   "process.stdin.on('end', () => process.exit(0));",
   'process.stdin.resume();',
 ].join('\n');
+
+// Poll the state every 100 ms, up to about 20 s, instead of waiting a fixed time.
+async function waitPhase(run, phase, limitMs = 20_000) {
+  const end = Date.now() + limitMs;
+  while (Date.now() < end && run.state().phase !== phase) await delay(100);
+}
 
 const count = (file) => { try { return Number(readFileSync(file, 'utf8')) || 0; } catch { return 0; } };
 
@@ -73,7 +79,7 @@ test('real helper: a counter child stops while an outside program is on the card
     });
     run.start();
 
-    await delay(1500);
+    await waitPhase(run, 'paused');
     assert.equal(run.state().phase, 'paused', `state: ${JSON.stringify(run.state())}`);
     const a = count(file);
     await delay(500);
@@ -82,7 +88,7 @@ test('real helper: a counter child stops while an outside program is on the card
     assert.equal(b, a, 'the counter stands still while the child is suspended');
 
     outside = false;
-    await delay(2200);
+    await waitPhase(run, 'running');
     assert.equal(run.state().phase, 'running', `state: ${JSON.stringify(run.state())}`);
     const c = count(file);
     await delay(500);
