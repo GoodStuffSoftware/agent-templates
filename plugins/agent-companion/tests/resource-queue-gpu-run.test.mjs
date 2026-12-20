@@ -93,7 +93,7 @@ function rig(opts = {}) {
       w.ticks.set(o.pid, next);
       procs.push({ p: o.pid, n: o.name, s: o.start, m: o.memMb * MB, e: { '3d': next } });
     }
-    return { card: true, t, total: 16384 * MB, used: used * MB, procs };
+    return { card: true, t, total: (w.totalMb ?? 16384) * MB, used: used * MB, procs };
   };
   w.gpu = {
     now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer, freeRamMb: () => 40_000,
@@ -149,8 +149,8 @@ function rig(opts = {}) {
   return w;
 }
 
-const PAUSE_LINE = /resource-queue: gpu run: game\.exe is using the graphics card, so the job is paused/;
-const RESUME_LINE = /resource-queue: gpu run: game\.exe has stopped using the graphics card, so the job goes on/;
+const PAUSE_LINE = /resource-queue: gpu run: game is using the graphics card, so the job is paused/;
+const RESUME_LINE = /resource-queue: gpu run: game has stopped using the graphics card, so the job goes on/;
 // The game runs from the start: the job is paused at the third reading (20, 30 and 40 s after the start).
 const pauseIt = async (w) => { await w.clock.advance(40 * S); await until(() => w.suspended.size > 0, 'the job to be paused'); };
 
@@ -214,10 +214,10 @@ test('paused for an outside program, one line on stderr; resumed when it is gone
 
 test('the controller gets the free RAM from the machine by default: a pause that moves the job into RAM says the PC is short of memory', async () => {
   const note = /short of memory/;
-  const huge = { jobMb: { 100: 4_000_000, 101: 4_000_000, 102: 100 } }; // far more than any machine has free
+  const huge = { jobMb: { 100: 4_000_000, 101: 4_000_000, 102: 100 } }; // far more than any machine has free; the pretend card is made large enough to hold it
   const dflt = rig(); const given = rig();
   try {
-    Object.assign(dflt, { jobMb: huge.jobMb }); Object.assign(given, { jobMb: huge.jobMb });
+    Object.assign(dflt, { jobMb: huge.jobMb, totalMb: 20_000_000 }); Object.assign(given, { jobMb: huge.jobMb, totalMb: 20_000_000 });
     delete dflt.gpu.freeRamMb; // the default: the machine's free RAM
     given.gpu.freeRamMb = () => 1e12; // a figure that says there is plenty
     await dflt.go(); await given.go();
@@ -447,14 +447,14 @@ test('live: a counter script run by the queue stands still while an outside prog
       },
     });
     await until(() => count() > 2, 'the counter to run', 20_000);
-    await until(() => JSON.parse(readFileSync(sideFile(dir, ID), 'utf8')).phase === 'paused', 'the pause', 30_000);
+    await until(() => { try { return JSON.parse(readFileSync(sideFile(dir, ID), 'utf8')).phase === 'paused'; } catch { return false; } }, 'the pause', 30_000);
     const a = count();
     await new Promise((r) => { setTimeout(r, 500); }); // the counter would add about ten in this time
     assert.equal(count(), a, 'the counter stands still while the job is paused');
-    assert.ok(lines.some((l) => /outsider\.exe is using the graphics card, so the job is paused/.test(l)), lines.join(' | '));
+    assert.ok(lines.some((l) => /outsider is using the graphics card, so the job is paused/.test(l)), lines.join(' | '));
     outside = false;
     await until(() => count() > a, 'the counter to go on', 30_000);
-    assert.ok(lines.some((l) => /outsider\.exe has stopped using the graphics card, so the job goes on/.test(l)), lines.join(' | '));
+    assert.ok(lines.some((l) => /outsider has stopped using the graphics card, so the job goes on/.test(l)), lines.join(' | '));
     writeFileSync(stopFile, 'x');
     assert.equal(await run, 5, 'the script\'s own exit code');
     finished = true;

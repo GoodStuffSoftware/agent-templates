@@ -267,11 +267,20 @@ export function createGpuRun(opts = {}) {
     return rows;
   }
 
-  async function resumeJob() {
-    if (!paused.length) return true;
-    await resumeSome([...paused]);
-    if (paused.length) sayOnce(failText('the job could not be resumed yet', null));
-    return paused.length === 0;
+  // One resume at a time: a stop that comes while an earlier resume is still waiting for its answer joins it, so the helper is not
+  // asked to resume the same processes twice at once.
+  let resuming = null;
+  function resumeJob() {
+    if (!paused.length) return Promise.resolve(true);
+    if (resuming) return resuming;
+    resuming = (async () => {
+      try {
+        await resumeSome([...paused]);
+        if (paused.length) sayOnce(failText('the job could not be resumed yet', null));
+        return paused.length === 0;
+      } finally { resuming = null; }
+    })();
+    return resuming;
   }
 
 
