@@ -1936,6 +1936,7 @@ function createLease(ctx, {
   try { writeFileSync(hbFile, String(t0)); } catch { /* best effort: heartbeatAt in the lease still counts */ }
   if (monitored) { try { writeFileSync(actFile, `${t0} ${t0}`); } catch { /* best effort */ } }
   let released = false;
+  let sparedAtRelease = 0; // programs the release-time reap left alone (policy on, process table read); 0 otherwise
   let unmanaged = false;
   let lastSweepAt = 0;
 
@@ -2028,6 +2029,8 @@ function createLease(ctx, {
       reapAtRelease();
     },
     /** True when this lease records its process tree and reaps it (a run lease with a wrapper, policy not off). */
+    /** How many leftover programs the release-time reap spared (the wrapper keeps them alive past its own end); 0 when it did not run or read nothing. */
+    get sparedAtRelease() { return sparedAtRelease; },
     get trackable() { return !released && !disowned && bindPid === 0 && kind === 'run' && reapCfg(ctx).policy !== 'off'; },
     /** Reap tick (called by the wrapper's timer, never by the heartbeat thread): one snapshot, record the tree, then the orphan pass. */
     track() {
@@ -2242,6 +2245,7 @@ function createLease(ctx, {
         table, tree, selfPid: process.pid, policy: cfg.policy, never: cfg.never, kill: cfg.kill, why: 'release', lease: id, logDir: ctx.dir, now: ctx.now(),
       });
       reapLog(ctx, [{ result }]);
+      if (cfg.policy === 'on' && Array.isArray(result.spared)) sparedAtRelease = result.spared.length;
       if (cfg.policy === 'on' ? result.done : !result.targets.length) removeTree(ctx.dir, id);
       else if (cfg.policy === 'dry-run') writeTree(ctx.dir, id, { ...tree, dryLogged: true }); // logged once; the orphan pass stays quiet
       reapOrphanPass(ctx, 'orphan', table);
