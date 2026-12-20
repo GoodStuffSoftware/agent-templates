@@ -17,7 +17,7 @@ const TOP = ['alerts', 'cancels', 'dir', 'foreign', 'generatedAt', 'holds', 'leg
 const MACHINE = ['busyCores', 'chargedCores', 'cores', 'externalCores', 'freeRamMb', 'liveCapacity', 'loaded', 'oursCores', 'outsideCores', 'overageCores', 'ramReserveMb', 'totalRamMb'];
 const RESOURCE = ['capacity', 'free', 'held', 'holders', 'name'];
 const HOLDER = [
-  'ageMs', 'alive', 'bound', 'boundPid', 'ceilingMs', 'charged', 'declared', 'expected', 'foreign', 'group', 'hbStale', 'heartbeatAgeMs', 'heartbeatAt', 'id', 'idleFlag', 'idleMs', 'kind', 'label', 'lastActivityAt', 'measured', 'overDeclared', 'overTime', 'overage', 'pid', 'progress', 'project', 'ramMb', 'rateAction',
+  'ageMs', 'alive', 'bound', 'boundPid', 'ceilingMs', 'charged', 'declared', 'expected', 'foreign', 'gpu', 'group', 'hbStale', 'heartbeatAgeMs', 'heartbeatAt', 'id', 'idleFlag', 'idleMs', 'kind', 'label', 'lastActivityAt', 'measured', 'overDeclared', 'overTime', 'overage', 'pid', 'progress', 'project', 'ramMb', 'rateAction',
   'releaseCommand', 'repo', 'session', 'stale', 'startedAt', 'stuck', 'testWorkers', 'tid', 'tmp', 'units', 'worktree',
 ];
 const QUEUE = [
