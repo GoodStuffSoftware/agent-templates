@@ -12,7 +12,9 @@
 // else the bare agent type. The file name contains "handoff", so a hard-stopped worker may still Write or Edit it.
 //
 // Contents (all from data, never model text): the brief verbatim; git state of the worker's cwd (branch, HEAD, pushed or not, commits
-// ahead of origin/main, diff --stat, uncommitted files); files edited or written (Edit, Write, MultiEdit, NotebookEdit); test and CI
+// ahead of origin/main, diff --stat, uncommitted files); files edited or written (Edit, Write, MultiEdit, NotebookEdit) or, with the subagent_handoff_trial option (default on),
+// the "Files read and changed" section: per file the line ranges viewed (Read, sed, head, tail, cat) and changed (Edit results,
+// Write, patches), filled by the same single transcript pass; test and CI
 // commands with their last result and a 3-line tail; the last assistant text messages; an empty "Next steps (worker adds)" section.
 // Capped at AUTO_HANDOFF_MAX_BYTES. Secrets: every line passes redact() (token shapes, secret-named assignments, credentials in URLs).
 //
@@ -149,7 +151,7 @@ const NUMBERED = new RegExp(`^\\s*(\\d+)[\\t${String.fromCharCode(0x2192)}]`, 'g
 
 const normPath = (raw) => {
   let s = String(raw).replace(/\\/g, '/');
-  if (process.platform === 'win32') { const m = /^\/([A-Za-z])\/(?=.)/.exec(s); if (m) s = `${m[1]}:/${s.slice(3)}`; }
+  if (process.platform === 'win32') { const m = /^\/([A-Za-z])\/(?=.)/.exec(s); if (m && existsSync(`${m[1]}:/`)) s = `${m[1]}:/${s.slice(3)}`; }
   return s.replace(/^[a-z]:/, (d) => d.toUpperCase());
 };
 const okPath = (p) => typeof p === 'string' && p.length > 0 && p.length <= 400 && !/^[-$&(%]/.test(p) && !/[*?|<>\r\n]/.test(p) && !/^(?:\/dev\/(?:null|stdout|stderr|tty)|nul|\$null)$/i.test(p);
