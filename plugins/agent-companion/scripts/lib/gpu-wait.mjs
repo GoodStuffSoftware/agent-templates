@@ -72,7 +72,7 @@ function ownPidsIn(sample, own) {
   for (const p of sample?.cur?.procs ?? []) {
     const starts = byPid.get(p.pid);
     if (!starts) continue;
-    if (starts.some((s) => s === null || p.start === null || Math.abs(s - p.start) <= 1000)) pids.push(p.pid);
+    if (starts.some((s) => s === null || p.start === null || Math.abs(s - p.start) <= 2000)) pids.push(p.pid);
   }
   return pids;
 }
