@@ -1,42 +1,34 @@
-// What a worker stopped at the hard context limit may still do for its handoff, beyond Write/Edit/Read of a handoff .md and plain git
-// (hooks/lib/handoff-limit.mjs refusal()). Two things, both default-deny:
-//   appendCheck: a Bash command whose ONLY effect is to append literal text to the worker's own auto record (the file the plugin wrote for this
-//     very agent). The shell's real quoting rules, parsed here, decide what the text and the path are; anything not recognised is refused.
-//   briefDeliverable: the one absolute .md path (a detail, plan or review file) the brief tells this worker to write, so Write/Edit of it passes.
-// Code that depends on the platform takes a `platform` argument ('win32' or anything else = posix) and does its own path work with string
-// operations (no node:path), so the Windows rules run the same on a Linux machine. Nothing here throws or touches the disk.
+// What a worker stopped at the hard context limit may still do for its handoff in a Bash command, beyond Write/Edit/Read of a handoff .md and
+// plain git (hooks/lib/handoff-limit.mjs). Default-deny, strict: shellHandoffCheck says whether a command only writes or reads the worker's own
+// files (its auto record and the one deliverable its brief names). briefDeliverable finds that deliverable. The shell's real quoting rules are
+// parsed here; anything not recognised is refused with a reason. Platform-dependent code takes `platform` ('win32', else posix) and does its
+// own path work on strings (no node:path), so the Windows rules run the same on Linux. Nothing here touches the disk.
 
-// --- Paths -----------------------------------------------------------------------------------------------
-// A comparison key for an absolute path, or null when it is not an absolute path this code can name safely (relative, UNC, drive-relative,
-// a `..` or a trailing separator or dot segment, a stream or wildcard character on Windows). Two specs name the same file only if their keys
-// are equal. win32: the drive letter and every name are lower-cased (NTFS ignores case), / and \ are the same, and with `msys` (a path the
-// shell parses, never a path given to Write or Edit) `/c/x` is `C:\x`. posix: exact, case-sensitive.
+// --- Paths ---------------------------------------------------------------------------------------------------
+// A comparison key for an absolute path, or null when it is not one this code can name safely (relative, UNC, drive-relative, a `..`, a trailing
+// separator or dot segment, a stream or wildcard character on Windows). win32: the drive and names are lower-cased (ASCII only: NTFS folds more,
+// so a non-ASCII spelling that differs is refused), / and \ are the same, and with `msys` (a path a shell parses) `/c/x` is `C:\x`. posix: exact.
 export function pathKey(spec, platform, msys = false) {
   if (typeof spec !== 'string' || !spec || spec.length > 1000 || /[\u0000-\u001f]/.test(spec)) return null;
+  const low = (x) => x.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
   if (platform === 'win32') {
     let m = /^([A-Za-z]):[\\/]+([\s\S]*)$/.exec(spec);
     if (!m && msys) m = /^\/([A-Za-z])(?:\/+([\s\S]*))?$/.exec(spec);
     if (!m) return null;
     const segs = String(m[2] === undefined ? '' : m[2]).split(/[\\/]+/);
-    const last = segs[segs.length - 1];
-    if (last === '' || last === '.') return null;
+    if (['', '.'].includes(segs[segs.length - 1])) return null;
     const out = [];
     for (const s of segs) {
       if (s === '.') continue;
       if (s === '..' || /[:*?"<>|]/.test(s)) return null;
-      out.push(s.toLowerCase());
+      out.push(low(s));
     }
-    return out.length ? `${m[1].toLowerCase()}:\\${out.join('\\')}` : null;
+    return out.length ? `${low(m[1])}:\\${out.join('\\')}` : null;
   }
   if (spec[0] !== '/') return null;
   const segs = spec.split('/');
-  const last = segs[segs.length - 1];
-  if (last === '' || last === '.') return null;
-  const out = [];
-  for (const s of segs) {
-    if (s === '..') return null;
-    if (s !== '' && s !== '.') out.push(s);
-  }
+  if (['', '.'].includes(segs[segs.length - 1]) || segs.includes('..')) return null;
+  const out = segs.filter((s) => s !== '' && s !== '.');
   return out.length ? `/${out.join('/')}` : null;
 }
 
@@ -46,147 +38,247 @@ export function samePath(a, b, platform, { msysA = false, msysB = false } = {}) 
   return ka !== null && ka === pathKey(b, platform, msysB);
 }
 
-// --- The shell append --------------------------------------------------------------------------------------
-// A word outside quotes may hold only these (a default-deny list; anything else is refused by name below). Non-ASCII text is literal in a shell.
-const BARE = /^[A-Za-z0-9_.,:@%+=/-]$/;
-const isBare = (c) => BARE.test(c) || c.charCodeAt(0) >= 128;
-const WHY_CHAR = {
-  ';': 'a second command (;)', '&': 'a second command or background job (&)', '|': 'a pipe',
-  '`': 'a backtick', '$': '$ (expansion or substitution)', '(': '( ) (subshell or substitution)', ')': '( ) (subshell or substitution)',
-  '{': '{ } (brace expansion)', '}': '{ } (brace expansion)', '*': 'a wildcard', '?': 'a wildcard', '[': 'a wildcard', ']': 'a wildcard',
-  '~': '~ (home expansion)', '#': '# (a comment)', '!': '! outside quotes',
+// --- The tokenizer: a command becomes statements --------------------------------------------------------------
+// statement = { cmds: [command joined by |], sep: ';' | '&&' (what came before it), asg: true for NAME=value }
+// command = { words: [{ v, q (quoted), x (had a $F), u (leading unquoted literal chars), n }], redir: { op, file } | null, doc: heredoc opened }
+class Why extends Error {}
+const no = (why) => { throw new Why(why); };
+const BARE = /^[A-Za-z0-9_.,:@%+=/-]$/; // all a word outside quotes may hold; non-ASCII text is literal in a shell
+const WHY = {
+  '`': 'a backtick', '(': '( ) (subshell)', ')': '( ) (subshell)', '{': '{ } (brace expansion or group)', '}': '{ } (brace expansion or group)',
+  '*': 'a wildcard', '?': 'a wildcard', '[': 'a wildcard', ']': 'a wildcard', '~': '~ (home expansion)', '#': '# (a comment)', '!': '! outside quotes',
+  '\r': 'a carriage return (write the command with plain line ends)',
   '\\': 'a backslash outside quotes (the shell drops it, so a path written with them names another file: quote the path or use /)',
-  '\r': 'a carriage return', '<': '<',
 };
-const HEREDOC_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const NO_VAR = '$ here (only $F or ${F} of a one-letter variable assigned earlier in the command, not ${F:-x}, $Fx or an unassigned name)';
+const VAR = /^\$(?:([A-Za-z])(?![A-Za-z0-9_])|\{([A-Za-z])\})/;
+const HEREDOC = /<<[ \t]*(["'])([A-Za-z_][A-Za-z0-9_]*)\1(?=$|[ \t\n;&])/y;
+const VALUE = /^[^\s'"*?[\]{}~$`!()<>|&;#]+$/; // what a variable may hold: no blank, quote, glob or shell character
+const MAX_COMMAND = 60000;
 
-// Splits the first line of a command into words and the two redirects allowed. Returns { toks, rest } (rest: what follows the first unquoted
-// newline) or { why }. A word is { t: 'w', v, q } (q: some part was quoted); a redirect is { t: '>>' } or { t: '<<', delim }.
-function lex(s) {
-  const toks = [];
+function tokenize(s) {
+  const vars = {};
+  const stmts = [];
+  const blank = () => ({ words: [], redir: null, doc: false });
+  let cur = { cmds: [], sep: ';' };
+  let cmd = blank();
   let w = null;
-  const end = () => { if (w) { toks.push(w); w = null; } };
-  const open = () => { if (!w) w = { t: 'w', v: '', q: false }; return w; };
-  let i = 0;
-  for (; i < s.length; i += 1) {
+  let want = null; // the op of a redirect whose file word is still to come
+  let pend = null; // delimiter of a heredoc whose body starts after this line
+  let dangling = false;
+  const lit = (str, quoted) => {
+    w = w || { v: '', q: false, x: false, u: 0, n: false };
+    w.v += str;
+    w.n = true;
+    if (quoted) w.q = true;
+  };
+  const expand = (i) => {
+    const m = VAR.exec(s.slice(i, i + 5));
+    if (!m) no(NO_VAR);
+    const name = m[1] || m[2];
+    if (!(name in vars)) no(`$${name} was not assigned earlier in this command`);
+    lit(vars[name], false);
+    w.x = true;
+    return i + m[0].length - 1;
+  };
+  const endWord = () => {
+    if (!w) return;
+    if (want) { cmd.redir = { op: want, file: w }; want = null; } else cmd.words.push(w);
+    w = null;
+  };
+  const isAsg = () => cur.cmds.length === 1 && !cmd.redir && !cmd.doc && cmd.words.length === 1 && cmd.words[0].u >= 2 && /^[A-Za-z]=/.test(cmd.words[0].v);
+  const end = (kind) => { // kind: '|', ';', '&&', '\n' or 'eof'
+    endWord();
+    if (want) no('a redirect with no file after it');
+    if (!cmd.words.length && !cmd.redir) {
+      if (kind === '\n' || (kind === 'eof' && !dangling && !cur.cmds.length)) return;
+      no(kind === 'eof' ? 'the command ends after && or |' : `an empty command before ${kind}`);
+    }
+    cur.cmds.push(cmd);
+    if (kind !== '|') {
+      if (isAsg()) {
+        const [name, value] = [cmd.words[0].v[0], cmd.words[0].v.slice(2)];
+        if (cur.sep === '&&') no('an assignment after && (it might be skipped; put it first or after ;)');
+        if (!VALUE.test(value)) no('a variable value with a blank, quote, glob or shell character (a plain literal only)');
+        vars[name] = value;
+        cur.asg = true;
+      }
+      stmts.push(cur);
+      cur = { cmds: [], sep: kind === '&&' ? '&&' : ';' };
+    }
+    cmd = blank();
+    dangling = kind === '&&' || kind === '|';
+  };
+  for (let i = 0; i < s.length; i += 1) {
     const c = s[i];
     if (c === "'") {
       const j = s.indexOf("'", i + 1);
-      if (j < 0) return { why: 'an unterminated quote' };
-      const x = open(); x.v += s.slice(i + 1, j); x.q = true;
+      if (j < 0) no('an unterminated quote');
+      lit(s.slice(i + 1, j), true);
       i = j;
     } else if (c === '"') {
-      const x = open(); x.q = true;
+      lit('', true);
       let j = i + 1;
       for (; j < s.length && s[j] !== '"'; j += 1) {
         const d = s[j];
-        if (d === '$' || d === '`') return { why: `${d === '$' ? '$' : 'a backtick'} inside double quotes (use single quotes)` };
+        if (d === '`') no('a backtick inside double quotes (use single quotes)');
+        if (d === '$') { j = expand(j); continue; }
         if (d === '\\') { // inside "...": a backslash escapes only $ ` " \ and a newline; before anything else it stays
-          const n = s[j + 1];
-          if (n === '$' || n === '`' || n === '"' || n === '\\') { x.v += n; j += 1; continue; }
-          if (n === '\n') return { why: 'a backslash before a newline' };
+          if ('$`"\\'.includes(s[j + 1] || '\u0000')) { w.v += s[j + 1]; j += 1; continue; }
+          if (s[j + 1] === '\n') no('a backslash before a newline');
         }
-        x.v += d;
+        w.v += d;
       }
-      if (j >= s.length) return { why: 'an unterminated quote' };
+      if (j >= s.length) no('an unterminated quote');
       i = j;
-    } else if (c === ' ' || c === '\t') end();
-    else if (c === '\n') { end(); i += 1; return { toks, rest: s.slice(i) }; }
-    else if (c === '>') {
-      if (w) return { why: 'a redirect glued to the word before it (put a space before >>)' };
-      if (s[i + 1] !== '>') return { why: 'a single > would erase the record (only >> appends)' };
-      if (/[>&|]/.test(s[i + 2] || '')) return { why: 'a redirect form other than >>' };
-      toks.push({ t: '>>' });
+    } else if (c === ' ' || c === '\t') endWord();
+    else if (c === '\n') {
+      end('\n');
+      if (pend) { // the heredoc body: up to the first line that is exactly the delimiter; what follows is commands again
+        const lines = s.slice(i + 1).split('\n');
+        const k = lines.indexOf(pend);
+        if (k < 0) no(`the heredoc has no closing line holding only ${pend} (a line ending in a carriage return does not count)`);
+        i += lines.slice(0, k + 1).join('\n').length;
+        pend = null;
+      }
+    } else if (c === ';') end(';');
+    else if (c === '&') {
+      if (s[i + 1] !== '&') no('a lone & (background job or &> redirect)');
+      end('&&');
       i += 1;
+    } else if (c === '|') {
+      if ('|&'.includes(s[i + 1] || ' ')) no('|| or |&');
+      end('|');
+    } else if (c === '>') {
+      if (w) no('a redirect glued to the word before it (put a space before >)');
+      if (want || cmd.redir) no('a second redirect');
+      const op = s[i + 1] === '>' ? '>>' : '>';
+      i += op.length - 1;
+      if (/[&|<>(]/.test(s[i + 1] || '')) no('a redirect form other than > and >>');
+      want = op;
     } else if (c === '<') {
-      if (w) return { why: 'a heredoc glued to the word before it' };
-      if (s[i + 1] !== '<' || s[i + 2] === '<' || s[i + 2] === '-') return { why: 'a redirect or here-string other than <<\'EOF\'' };
-      let j = i + 2;
-      while (s[j] === ' ' || s[j] === '\t') j += 1;
-      const q = s[j];
-      if (q !== "'" && q !== '"') return { why: 'a heredoc whose delimiter is not quoted (the body would be expanded)' };
-      const k = s.indexOf(q, j + 1);
-      if (k < 0) return { why: 'an unterminated quote' };
-      const delim = s.slice(j + 1, k);
-      if (!HEREDOC_NAME.test(delim)) return { why: 'a heredoc delimiter that is not a plain word' };
-      if (!(k + 1 >= s.length || /[ \t\n]/.test(s[k + 1]))) return { why: 'text glued to the heredoc delimiter' };
-      toks.push({ t: '<<', delim });
-      i = k;
-    } else if (isBare(c)) open().v += c;
-    else return { why: WHY_CHAR[c] || `the character ${JSON.stringify(c)}` };
+      HEREDOC.lastIndex = i;
+      const m = !w && !pend ? HEREDOC.exec(s) : null;
+      if (!m) no("< is accepted only as one heredoc per line with a quoted delimiter: <<'EOF' (no <, <<<, <<-, unquoted delimiter or text glued to it)");
+      pend = m[2];
+      cmd.doc = true;
+      i += m[0].length - 1;
+    } else if (c === '$') i = expand(i);
+    else if (BARE.test(c) || c.charCodeAt(0) > 127) { const n = w ? w.n : false; lit(c, false); w.n = n; if (!n) w.u += 1; } else no(WHY[c] || `the character ${JSON.stringify(c)}`);
   }
-  end();
-  return { toks, rest: '' };
+  end('eof');
+  if (pend) no('the heredoc is never opened with a newline and a body');
+  return stmts;
 }
 
-const MAX_COMMAND = 20000;
-export const APPEND_SHAPES = "echo or printf with literal text, then >> <record>; or cat >> <record> <<'EOF' (or cat <<'EOF' >> <record>) with the closing EOF on the last line";
+// --- One table per command -----------------------------------------------------------------------------------
+// opt: a word that is an option; val: an option with a value word; pre: words before the file (sed script, grep pattern); file: one own file.
+const D = /^\d+$/;
+const CMDS = {
+  echo: { text: true, opt: /^-[neE]+$/ },
+  printf: { text: true },
+  cat: { file: true },
+  tail: { opt: /^-\d+$/, val: { '-n': /^\+?\d+$/, '-c': D }, file: true },
+  wc: { opt: /^-[lcw]+$/, file: true },
+  sed: { opt: /^-n$/, need: '-n', pre: [/^(?:\d+|\d+,(?:\d+|\$))p$/], file: true },
+  grep: { opt: /^-(?:[nicEFo]+|[ABC]\d+)$/, val: { '-A': D, '-B': D, '-C': D }, pre: [/^[^-]/], file: true },
+  ls: { opt: /^-(?:l|la)$/, file: true },
+};
+const FILTERS = { // after a reader and a pipe; none takes a file
+  cut: { opt: /^-c[0-9,-]+$/, val: { '-c': /^[0-9,-]+$/ } },
+  head: { opt: /^-\d+$/, val: { '-n': D } },
+  tail: { opt: /^-\d+$/, val: { '-n': D } },
+};
+export const WRITE_SHAPES = "echo or printf with literal text, then >> <file> (or > <deliverable>); or cat >> <file> <<'EOF' with the closing EOF on its own line";
 
-// null when `command` (a Bash command) only appends literal text to `record`, else the reason it is not accepted. `platform`: the rules the
-// record path and the path in the command follow ('win32' also reads /c/x as C:\x there). Default-deny: the whole command must be one of
-//   echo [-n|-e|-E] <words> >> <record>
-//   printf <format> [<words>] >> <record>
-//   cat >> <record> <<'EOF' ... EOF    |    cat <<'EOF' >> <record> ... EOF
-// with words that are plain or quoted literals; nothing before, after or beside it.
-export function appendCheck(command, record, platform = process.platform) {
-  if (typeof command !== 'string' || !command.trim()) return 'an empty command';
-  if (command.length > MAX_COMMAND) return 'the command is too long';
-  if (pathKey(record, platform) === null) return 'the record path is not usable';
-  const lx = lex(command);
-  if (lx.why) return lx.why;
-  const { toks, rest } = lx;
-  const head = toks[0];
-  if (!head || head.t !== 'w' || head.q || !['echo', 'printf', 'cat'].includes(head.v)) return 'not one of echo, printf or cat';
-  const target = (tk) => {
-    if (!tk || tk.t !== 'w') return 'no file after >>';
-    return samePath(tk.v, record, platform, { msysA: true }) ? null : 'the file after >> is not your record';
-  };
-  if (head.v === 'cat') {
-    let t = null;
-    let d = null;
-    if (toks.length === 4 && toks[1].t === '>>' && toks[3].t === '<<') { t = toks[2]; d = toks[3].delim; } else if (toks.length === 4 && toks[1].t === '<<' && toks[2].t === '>>') { t = toks[3]; d = toks[1].delim; } else return `cat is accepted only as ${APPEND_SHAPES}`;
-    const why = target(t);
-    if (why) return why;
-    const lines = rest.split('\n');
-    let last = lines.length - 1;
-    while (last >= 0 && /^[ \t\r]*$/.test(lines[last])) last -= 1;
-    if (last < 0 || lines[last] !== d) return 'the heredoc must end with its closing line, and nothing after it';
-    if (lines.slice(0, last + 1).filter((l) => l === d).length !== 1) return 'the heredoc delimiter line must appear exactly once, as the closing line';
-    return null;
+// Checks a command's words against its table entry; returns the file words.
+function args(name, spec, ws) {
+  let i = 0;
+  const opts = [];
+  if (spec.text) { // echo: leading -n -e -E; printf: a format first
+    while (spec.opt && i < ws.length && spec.opt.test(ws[i].v)) i += 1;
+    const f = i < ws.length ? ws[i].v : null;
+    if (name === 'printf' ? f === null || f.startsWith('-') : /^-[-A-Za-z]\S*$/.test(f || '')) no(`${name} with an option other than the allowed ones (echo -n -e -E; printf none, the format comes first)`);
+    return [];
   }
-  if (rest.trim()) return 'a second line is a second command';
-  const n = toks.length;
-  if (n < 3 || toks[n - 2].t !== '>>' || toks[n - 1].t !== 'w') return `${head.v} is accepted only as ${APPEND_SHAPES}`;
-  const args = toks.slice(1, n - 2);
-  if (args.some((a) => a.t !== 'w')) return 'a second redirect';
-  if (head.v === 'printf' && (!args.length || args[0].v.startsWith('-'))) return 'printf with an option or no format';
-  return target(toks[n - 1]);
+  for (; i < ws.length && ws[i].v.startsWith('-'); i += 1) {
+    const a = ws[i].v;
+    const re = spec.val && spec.val[a];
+    if (spec.opt && spec.opt.test(a)) opts.push(a);
+    else if (re && ws[i + 1] && re.test(ws[i + 1].v)) { opts.push(a); i += 1; } else no(`${name}: the option ${a} is not allowed (some options write files or run programs)`);
+  }
+  const rest = ws.slice(i).map((x) => x.v);
+  const pre = spec.pre || [];
+  if (spec.need && !opts.includes(spec.need)) no(`${name} needs ${spec.need}`);
+  if (rest.length !== pre.length + (spec.file ? 1 : 0) || pre.some((re, k) => !re.test(rest[k]))) no(`${name}: the words after its options are not the shape allowed (exactly ${pre.length ? 'one script or pattern and ' : ''}one file)`);
+  return rest.slice(pre.length);
 }
 
-// The one entry point hooks/lib/handoff-limit.mjs calls for a Bash command past the hard limit: null when the command only appends to or reads the
-// worker's own `record`, or only writes the one `deliverable` its brief names; else the reason. Either path may be null (then nothing on it passes).
+const nameOf = (c) => { const h = c.words[0]; return h && !h.q && !h.x ? h.v : null; };
+
+// Judges one statement alone; true when it writes or reads an own file.
+function judge(st, own, platform) {
+  if (st.asg) return false;
+  const [first, ...more] = st.cmds;
+  const name = nameOf(first);
+  const spec = Object.hasOwn(CMDS, name) ? CMDS[name] : null;
+  const h = first.words[0];
+  if (!spec) no(h && /^[A-Za-z_][A-Za-z0-9_]*=/.test(h.v) ? 'an assignment other than a lone one-letter F="literal", or one in front of a command' : `${h ? h.v : 'a redirect'} is not a command allowed here (echo, printf, cat, tail, wc, sed -n, grep, ls on your own files)`);
+  const which = (v) => (samePath(v, own.record, platform, { msysA: true }) ? 'record' : samePath(v, own.deliverable, platform, { msysA: true }) ? 'deliverable' : null);
+  if (first.redir || first.doc) {
+    if (more.length) no('a pipe after a write');
+    const shape = name === 'cat' ? first.doc && first.redir && first.words.length === 1 : spec.text && first.redir && !first.doc;
+    if (!shape) no(`${name} with a redirect or heredoc is not a write form. A write is ${WRITE_SHAPES}`);
+    if (spec.text) args(name, spec, first.words.slice(1));
+    const k = which(first.redir.file.v);
+    if (!k) no('the file written is neither your handoff record nor the deliverable your brief names');
+    if (k === 'record' && first.redir.op !== '>>') no('the record is only appended to (>>), never overwritten (>)');
+    return true;
+  }
+  const files = args(name, spec, first.words.slice(1));
+  if (spec.text) { if (more.length) no(`a pipe after ${name}`); return false; }
+  if (!which(files[0])) no('the file is neither your handoff record nor the deliverable your brief names');
+  for (const f of more) {
+    const fname = nameOf(f);
+    if (!Object.hasOwn(FILTERS, fname) || f.redir || f.doc) no('after a pipe only cut -c, head -N and tail -N, with no file, are allowed');
+    args(fname, FILTERS[fname], f.words.slice(1));
+  }
+  return true;
+}
+
+// The one entry point hooks/lib/handoff-limit.mjs calls for a Bash command past the hard limit: null when every statement of the command is
+// one of the accepted forms and at least one writes or reads the worker's own `record` or its `deliverable`; else the reason. Either may be null.
 export function shellHandoffCheck(command, { record = null, deliverable = null } = {}, platform = process.platform) {
-  void deliverable;
-  return record ? appendCheck(command, record, platform) : 'no handoff record of this worker is known';
+  try {
+    if (typeof command !== 'string' || !command.trim()) return 'an empty command';
+    if (command.length > MAX_COMMAND) return 'the command is too long';
+    if (!record && !deliverable) return 'no handoff record of this worker is known';
+    let touched = false;
+    for (const st of tokenize(command)) touched = judge(st, { record, deliverable }, platform) || touched;
+    return touched ? null : 'the command writes or reads none of your own files; name your handoff record or deliverable';
+  } catch (e) { return e instanceof Why ? e.message : 'the command could not be parsed'; }
 }
 
 // --- The deliverable a brief names -------------------------------------------------------------------------
 // The one file this worker is told to write: an absolute path to a detail, plan or review .md file that the brief names where it says
 // the worker writes it. Default-deny: a path counts only when
-//   - its file name ends in detail.md, plan.md or review.md,
+//   - its file name holds detail, plan or review as a whole word and ends in .md (rejoin-review.md, REVIEW-s45.md, x-plan-2026-12-16.md),
 //   - one sentence before it says, in one of the fixed ways below, that this worker writes or saves findings, notes, the plan, the detail
 //     or the review there (write/save/put <what> to|in|into|at <path>; <what> go(es) to <path>; a "Detail file:" or "Output:" label), and
 //   - no word of that sentence marks it as an input (read, evidence, earlier, based on, under review, ...), and no other mention of the same
 //     file does either.
 // Exactly one such file: it is the deliverable. Two or none: null. A placeholder such as <task>-detail.md is not an absolute path, so never one.
-const NAME = /(?:^|[-_.])(?:detail|plan|review)\.md$/i;
+const NAME = /(?:^|[^A-Za-z0-9])(?:detail|plan|review)(?:[^A-Za-z0-9].*)?\.md$/i;
 const PATH_G = /(?<![A-Za-z0-9_.~\\/-])(?:[A-Za-z]:[\\/]|\/)[^\s"'`<>|*?()[\]{},;]+/g;
 const INPUT_CUE = /\b(?:read|reads|reading|input|inputs|evidence|under review|to review|review of|build from|built from|based on|earlier|previous|prior|existing|reference|references|context|source|sources|see|per|from|given|attached|baseline|spec|follow|follows|following|according|implement|implements|implementing|using|use|uses|consult|check|compare|against|old|older|original|first)\b/i;
-const NOUN = '(?:detail|details|detailed notes|plan|review|findings?|notes?|results?|report|output|analysis|answer|deliverable|write-?up)';
+const NOT = /n't\b|\b(?:not|never)\b/i; // a negation in the sentence: it is no instruction to write
+const NOUN = '(?:it|detail|details|detailed notes|plan|review|findings?|notes?|results?|report|output|analysis|answer|deliverable|write-?up)';
 const WRITE_CUES = [
   new RegExp(`\\b(?:write|writes|save|saves|put|puts|append|store|place)\\s+(?:(?:your|the|all|a|an|my|its|this|that|full|final|longer|longer|detailed|short|full)\\s+)*${NOUN}(?:\\s+(?:file|document|doc))?(?:\\s+so far)?\\s+(?:to|in|into|at)\\s*:?\\s*$`, 'i'),
   new RegExp(`\\b${NOUN}\\s+(?:go|goes|belong|belongs)\\s+(?:to|in|into)\\s*:?\\s*$`, 'i'),
-  /^\s*(?:[-*>]\s*)*\**\s*(?:the\s+)?(?:detail|output|deliverable|report|findings?)(?:\s+(?:file|path))?\s*\**\s*[:=]\s*$/i,
+  /^\s*(?:[-*>]\s*)*\**\s*(?:the\s+)?(?:(?:detail|output|deliverable|report|findings?)(?:\s+(?:file|path))?|(?:plan|review)\s+(?:file|path))\s*\**\s*[:=]\s*$/i,
+  /\b(?:write|save|create)\s*$/i, // "Write <path>": the verb straight before the path
+  /\b(?:output|deliverable|report)\s+(?:is|will be|=)\s+(?:the\s+)?(?:(?:plan|detail|review)\s+)?(?:file)?$/i,
 ];
 const TRIM_TAIL = /[.:;!,)\]]+$/;
 
@@ -202,7 +294,7 @@ export function briefDeliverable(brief, platform = process.platform) {
       if (!key) continue;
       const line = text.slice(text.lastIndexOf('\n', m.index - 1) + 1, m.index);
       const before = line.split(/[.!?;]\s+/).pop().replace(/[\s"'`(<[]+$/, '');
-      if (INPUT_CUE.test(before)) { inputs.add(key); continue; }
+      if (INPUT_CUE.test(before) || NOT.test(before)) { inputs.add(key); continue; }
       if (WRITE_CUES.some((re) => re.test(before))) writes.add(key);
     }
     const ok = [...writes].filter((k) => !inputs.has(k));
