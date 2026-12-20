@@ -222,6 +222,10 @@ export function outsideReason(u) {
  * Rule 3 (memory part): free card memory (total minus used) must be at least need + margin. need = needMb, else half the card.
  * Returns {fits: true|false|null, freeMb, needMb, reason}; null = the card could not be read (or there is none, or the newest
  * reading is older than cfg.maxSpanMs at `now`).
+ * Last argument {ownPids} (optional; without it the rule above is all there is): a job must not wait for memory that no waiting
+ * can free. When the memory does not fit but no other program that could go away holds cfg.holdMb (1024) or more on the card (not
+ * on the desktop list, not in ownPids; other queue jobs are not in ownPids and so count), the result is {fits: true, tight: true}
+ * with a plain reason. A program with no readable memory figure is not counted as holding.
  */
 export function fits(sample, needMb, cfg, now = Date.now(), opts) {
   const c = gpuConfig(cfg);
