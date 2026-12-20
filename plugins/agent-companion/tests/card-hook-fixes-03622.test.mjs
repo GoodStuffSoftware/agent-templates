@@ -103,7 +103,7 @@ test('share: through the hook, the same lines cause no file call and are not que
   const lines = [
     ['python //host/share/train.py', 'C:/work'], ["python '\\\\host\\share\\train.py'", 'C:/work'], ['python Z:/train.py', 'C:/work'],
     ['python train.py', '//host/share/work'], ['python train.py', 'Z:/work'], ['python -m pkg.mod', '//host/share/work'],
-    ['cd //host/share/w && python train.py', 'C:/work'],
+    ['cd //host/share/w && python train.py', 'C:/work'], ['cd Z:/w && python train.py', 'C:/work'], ['cd w && python train.py', 'Z:/work'],
   ];
   for (const [line, cwd] of lines) {
     const d = deadFs();

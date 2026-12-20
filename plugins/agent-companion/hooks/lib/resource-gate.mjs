@@ -40,7 +40,7 @@ import { isCloudSession } from './context.mjs';
 import { APPROVED_CLASS, approvedPushClass, entryName, fileKey, lightPushDir, repoKey, submoduleSign, vouch } from './push-approval.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
 import { vitestOwnLimit, commandLineLimit } from './vitest-config.mjs';
-import { gpuCommand, gpuOffInText, queueStateDir, savedDriveKinds } from '../../scripts/lib/gpu-command.mjs';
+import { gpuCommand, gpuOffInText, offDisk, queueStateDir, savedDriveKinds } from '../../scripts/lib/gpu-command.mjs';
 export const HEAVY_DENY_PREFIX = 'Heavy command ('; // the deny text starts with it; designed-denies.mjs lists it
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts');
@@ -1063,7 +1063,7 @@ export function classifyText(command, ctx, depth = 0) {
   for (const [k, seg] of scanned.segments.entries()) {
     let r = null;
     // After a lone leading `cd <dir> &&` the segment runs in <dir>: judge it there (a start folder that is no repository must not hide it).
-    const dir = depth === 0 ? segmentDir(command, seg.start, ctx.cwd, 'bash', ctx.exists) : ctx.cwd;
+    const dir = depth === 0 ? segmentDir(command, seg.start, ctx.cwd, 'bash', ctx.exists, ctx) : ctx.cwd;
     const here = dir && dir !== ctx.cwd ? { ...ctx, cwd: dir } : ctx;
     try { r = classifyWords(wordsOf(seg.text), here, depth); } catch { r = null; }
     if (!r) continue;
@@ -1287,7 +1287,7 @@ function vitestWorkersFallback(rules) {
  * The folder the command segment starting at `start` runs in: `cwd` when no `cd` comes before it, the folder of a lone
  * leading `cd <dir> &&`; null when it is anything else (another cd, a variable, a missing folder): the caller adds nothing.
  */
-function segmentDir(command, start, cwd, shell, exists) {
+function segmentDir(command, start, cwd, shell, exists, { platform = process.platform, driveKind } = {}) {
   const pre = command.slice(0, start);
   if (!/(?:^|[\s;&|(])(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?=$|[\s;&|)])/i.test(pre)) return cwd;
   const lead = leadingCd(command, shell);
@@ -1295,11 +1295,15 @@ function segmentDir(command, start, cwd, shell, exists) {
   if (/(?:^|[\s;&|(])(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?=$|[\s;&|)])/i.test(pre.slice(lead.cdEnd))) return null;
   let p = lead.dir;
   if (/[$`~*?%]/.test(p) || p === '-') return null;
-  if (process.platform === 'win32') {
+  // The platform the caller runs on (a test injects it; the process platform is the default). On Windows a share (`//host/share`, `\\host\share`)
+  // or a drive that is not a fixed disk gets no file call, whichever spelling it has: a dead one stalls the hook. On Linux and macOS `//host` is a local path.
+  if (platform === 'win32') {
     if (/^\/[a-zA-Z](?:\/|$)/.test(p)) p = `${p[1]}:${p.slice(2) || '/'}`; // Git Bash /c/x is C:/x
     else if (p.startsWith('/')) return null; // a POSIX path whose Windows place is not known here
+    if (offDisk(p, { platform, driveKind }) || offDisk(cwd, { platform, driveKind })) return null;
   }
   const full = resolve(cwd, p);
+  if (platform === 'win32' && offDisk(full, { platform, driveKind })) return null;
   return exists(full) ? full : null;
 }
 
@@ -1353,7 +1357,7 @@ export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs
       if (!n) continue;
       let ctx = null;
       if (vitestCtx) {
-        const dir = segmentDir(orig, h.start, vitestCtx.cwd, shell, vitestCtx.exists ?? existsSync);
+        const dir = segmentDir(orig, h.start, vitestCtx.cwd, shell, vitestCtx.exists ?? existsSync, vitestCtx);
         if (!dir) continue;
         ctx = { ...vitestCtx, cwd: dir };
       }
