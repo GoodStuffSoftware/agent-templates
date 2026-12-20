@@ -2102,9 +2102,9 @@ function createLease(ctx, {
       heartbeat.stop();
       reapAtRelease();
     },
-    /** True when this lease records its process tree and reaps it (a run lease with a wrapper, policy not off). */
-    /** How many leftover programs the release-time reap spared (the wrapper keeps them alive past its own end); 0 when it did not run or read nothing. */
+    /** Programs the release-time reap spared (kept alive past the wrapper); 0 when it did not run. */
     get sparedAtRelease() { return sparedAtRelease; },
+    /** True when this lease records its process tree and reaps it (a run lease with a wrapper, policy not off). */
     get trackable() { return !released && !disowned && bindPid === 0 && kind === 'run' && reapCfg(ctx).policy !== 'off'; },
     /** Reap tick (called by the wrapper's timer, never by the heartbeat thread): one snapshot, record the tree, then the orphan pass. */
     track() {
