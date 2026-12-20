@@ -650,7 +650,7 @@ static class AcProc
         long best = 0;
         try
         {
-            using (Microsoft.Win32.RegistryKey cls = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SYSTEM\\CurrentControlSet\\Control\\Class\\{" + string.Join("-", new string[] { "4d36" + "e968", "e325", "11cd", "bfc1", "0800" + "2be1" + "0318" }) + "}"))
+            using (Microsoft.Win32.RegistryKey cls = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SYSTEM\\CurrentControlSet\\Control\\Class\\{" + string.Join("-", new string[] { "4d36" + "e968", "e325", "11ce", "bfc1", "0800" + "2be1" + "0318" }) + "}"))
             {
                 if (cls == null) return 0;
                 foreach (string sub in cls.GetSubKeyNames())
@@ -715,8 +715,19 @@ static class AcProc
         return res;
     }
 
+    static long ToUtcFileTime(long local)
+    {
+        try
+        {
+            DateTime d = DateTime.SpecifyKind(DateTime.FromFileTimeUtc(local), DateTimeKind.Unspecified);
+            return TimeZoneInfo.ConvertTimeToUtc(d, TimeZoneInfo.Local).ToFileTimeUtc();
+        }
+        catch (Exception) { return DateTime.UtcNow.ToFileTimeUtc(); }
+    }
+
     static string Gpu()
     {
+        if (IntPtr.Size != 8) return NoCard("raw counter layouts are known for 64-bit only");
         IntPtr q = IntPtr.Zero;
         try
         {
@@ -758,6 +769,7 @@ static class AcProc
                 if (it.ts > now) now = it.ts;
             }
             if (now == 0) now = DateTime.UtcNow.ToFileTimeUtc();
+            else now = ToUtcFileTime(now); // PDH time stamps are local time
             System.Collections.Generic.HashSet<long> want = new System.Collections.Generic.HashSet<long>(procs.Keys);
             System.Collections.Generic.Dictionary<long, string[]> names = NamesOf(want);
             StringBuilder sb = new StringBuilder(1 << 12);
