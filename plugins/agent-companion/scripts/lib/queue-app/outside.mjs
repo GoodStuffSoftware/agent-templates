@@ -105,7 +105,11 @@ function maskToolFlags(s) {
 export function maskCommand(cmd, max = MAX_CMD_CHARS) {
   let s = String(cmd ?? '');
   if (!s) return '';
-  if (s.length > PRE_CUT) s = s.slice(0, PRE_CUT).replace(/\S*$/, ''); // the last word is dropped: a half-cut secret would not match its pattern
+  if (s.length > PRE_CUT) { // the last word is dropped: a half-cut secret would not match its pattern
+    const cut = s.slice(0, PRE_CUT).replace(/\S*$/, '');
+    if (!cut) return '***'; // one token over the limit: a marker, not an empty line
+    s = cut;
+  }
   try {
     // user:password@ in an address
     s = s.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"']+@/gi, '$1***@');

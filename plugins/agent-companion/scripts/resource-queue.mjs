@@ -67,7 +67,7 @@ export { resourceStatus, formatResourceStatus, acquireResources, reserveResource
 
 const SELF = fileURLToPath(import.meta.url);
 const USAGE = [
-  'usage: resource-queue.mjs run [--resource box:N (default box:1)] [--resource <name>[:N]] [--class <id>] [--ram 4G] [--gpu-mem 9G] [--no-gpu] [--label <text>] [--max-wait <s> (0: no wait, start at once, over capacity if blocked)] [--group <name>] [--bind-pid <pid>] [--shell bash|powershell] [--check-push] -- <cmd...>',
+  'usage: resource-queue.mjs run [--resource box:N (default box:1)] [--resource <name>[:N]] [--class <id>] [--ram 4G] [--gpu-mem 9G] [--no-gpu] [--label <text>] [--max-wait <s> (0: no wait, start at once, over capacity if blocked; a taken one-at-a-time lane such as app-e2e or gpu still waits)] [--group <name>] [--bind-pid <pid>] [--shell bash|powershell] [--check-push] -- <cmd...>',
   '       resource-queue.mjs run --resource <name> --bind-pid <pid>          (hold for a running daemon, no command)',
   '       resource-queue.mjs reserve <resource> --for <group> --until <30m|2h|14:30|ISO> [--reason <text>]    (at most 4 h)',
   '       resource-queue.mjs unreserve <resource> [--for <group>]',

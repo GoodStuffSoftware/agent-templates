@@ -68,7 +68,7 @@
 //   (90 s). Stale entries are removed by whoever notices.
 
 import {
-  mkdirSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync, openSync, readSync, closeSync,
+  mkdirSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync, openSync, readSync, closeSync, linkSync,
 } from 'node:fs';
 import {
   BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, appendRotatingJsonl, recentClears, appendGrant, appendEnd, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable, nativeSamplerOn,
@@ -1581,7 +1581,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
     for (const name of names) {
       // Crash debris: a temp file from a crash between write and rename, or a
       // file moved aside and never unlinked. Young ones may be in flight.
-      if (/\.(?:tmp|stale)-[0-9a-f]+$/.test(name)) {
+      if (/\.(?:tmp|stale)-[0-9a-f]+$/.test(name) || /^\.probe-[0-9a-f]+$/.test(name)) { // .probe-: folderWritable's file, left when its unlink failed
         try { if (Date.now() - statSync(join(ctx.dir, name)).mtimeMs > DEBRIS_MAX_AGE_MS) tryUnlink(join(ctx.dir, name)); } catch { /* gone */ }
         continue;
       }
@@ -2373,6 +2373,8 @@ function createLease(ctx, {
       });
       reapLog(ctx, [{ result }]);
       if (cfg.policy === 'on' && Array.isArray(result.spared)) sparedAtRelease = result.spared.length;
+      // dry-run promised to end nothing: what it only logged ("would end") must outlive the wrapper too, so it counts as spared
+      else if (cfg.policy === 'dry-run' && Array.isArray(result.targets)) sparedAtRelease = result.targets.length + (Array.isArray(result.spared) ? result.spared.length : 0);
       if (cfg.policy === 'on' ? result.done : !result.targets.length) removeTree(ctx.dir, id);
       else if (cfg.policy === 'dry-run') writeTree(ctx.dir, id, { ...tree, dryLogged: true }); // logged once; the orphan pass stays quiet
       reapOrphanPass(ctx, 'orphan', table);
@@ -3218,15 +3220,23 @@ function folderWritable(ctx) {
 }
 // One waiter's turn to run unqueued: 'go' (the marker is made, so the next may go FAIL_OPEN_GAP_MS later), 'wait' (a marker
 // younger than that exists), or 'unwritable' (the folder refuses the marker). A marker older than the gap is stale and replaced.
-function claimFailOpenTurn(ctx) {
+export function claimFailOpenTurn(ctx) {
   const file = join(ctx.dir, FAIL_OPEN_TURN_FILE);
+  const stamp = (f) => { try { return num(JSON.parse(readFileSync(f, 'utf8')).at); } catch { try { return statSync(f).mtimeMs; } catch { return 0; } } };
   for (let i = 0; i < 3; i += 1) {
     try { (ctx.writeFile ?? writeFileSync)(file, JSON.stringify({ pid: ctx.pid, at: ctx.now() }), { flag: 'wx' }); return 'go'; } catch (err) {
       if (err?.code !== 'EEXIST') return 'unwritable';
-      let at = 0;
-      try { at = num(JSON.parse(readFileSync(file, 'utf8')).at); } catch { try { at = statSync(file).mtimeMs; } catch { at = 0; } }
+      const at = stamp(file);
       const age = ctx.now() - at;
-      if (age >= FAIL_OPEN_GAP_MS || age < -FAIL_OPEN_GAP_MS) { dropFile(file); continue; } // stale (or from a clock set back): replaced; of several, one rename wins
+      if (age >= FAIL_OPEN_GAP_MS || age < -FAIL_OPEN_GAP_MS) { // stale (or from a clock set back): replaced; of several, one rename wins
+        // Another waiter may have replaced it since the read: what is moved aside must still be the stale one. If it is a fresh
+        // marker, it goes back and this waiter waits (else two waiters both go within the same second).
+        const aside = `${file}.stale-${newId()}`;
+        try { renameSync(file, aside); } catch { continue; } // lost the race, or already gone
+        if (stamp(aside) !== at) { try { linkSync(aside, file); } catch { /* a third marker is there already */ } tryUnlink(aside); return 'wait'; }
+        tryUnlink(aside);
+        continue;
+      }
       return 'wait';
     }
   }
