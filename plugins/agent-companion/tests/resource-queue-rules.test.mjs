@@ -752,6 +752,31 @@ test('the launcher picks the newest installed plugin copy by numeric version and
   } finally { rm(d); }
 });
 
+test('a half written newest copy is skipped: the launcher uses the next complete one, and with none the command still runs', () => {
+  const d = tmp();
+  try {
+    const put = (v, body) => {
+      const dir = join(d, 'plugins', 'cache', 'mk', 'agent-companion', v, 'scripts');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'resource-queue.mjs'), body);
+    };
+    put('0.5.0', 'export async function cli(argv) { console.log("old " + argv.join(",")); return 3; }\n');
+    put('0.6.0', 'import { nothing } from "./does-not-exist.mjs";\nexport async function cli() { return 9; }\n'); // an import that is not there yet
+    put('0.7.0', 'export async function cli(argv) {\n'); // cut off mid-write
+    const env = { CLAUDE_CONFIG_DIR: d };
+    installLauncher(env);
+    const r = spawnSync(process.execPath, [launcherPath(env), 'status'], { encoding: 'utf8', windowsHide: true, env: { ...process.env, ...env } });
+    assert.equal(r.stdout.trim(), 'old status', r.stderr);
+    assert.equal(r.status, 3);
+    // No copy loads at all: run still runs the command, with one line saying why.
+    rm(join(d, 'plugins', 'cache', 'mk', 'agent-companion', '0.5.0'));
+    const run = spawnSync(process.execPath, [launcherPath(env), 'run', '--', process.execPath, '-e', 'console.log("ran"); process.exit(6)'], { encoding: 'utf8', windowsHide: true, env: { ...process.env, ...env } });
+    assert.equal(run.status, 6, run.stderr);
+    assert.match(run.stdout, /ran/);
+    assert.match(run.stderr, /no complete copy of agent-companion could be loaded.*running the command without the queue/);
+  } finally { rm(d); }
+});
+
 test('with no plugin installed the launcher still runs the command, unqueued, and keeps its exit code', () => {
   const d = tmp();
   try {
