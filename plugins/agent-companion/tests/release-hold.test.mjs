@@ -1000,3 +1000,34 @@ test('a legitimate maybeHold hold is never removed, fresh or old', () => withFx(
   assert.equal(existsSync(holdFile()), true);
   assert.equal(S.isHoldActive(), true);
 }));
+
+// 0.36.22: a clear that Claude Code moved to the background (result shape: backgroundTaskId string, no exit field) names no lead yet.
+const bgClearPayload = (tp, outputPath) => ({ ...clearPayload(tp, ''), tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false, noOutputExpected: false, backgroundTaskId: 'bq7w2k9x1', timedOutAfterMs: 5000, ...(outputPath ? { backgroundOutputPath: outputPath } : {}) } });
+
+test('hold-message post: a clear that runs in the background tells the agent to read its output and send the messages it lists', () => withFx((fx) => {
+  const tp = join(fx.dir, 't.jsonl');
+  const r = runHook('hooks/hold-message.mjs', bgClearPayload(tp, join(fx.dir, 'bg.out')), { args: ['--event', 'post'] });
+  const ctx = ctxOf(r);
+  assert.match(ctx, /running in the background/);
+  assert.match(ctx, /read its output/);
+  assert.match(ctx, /SendMessage/);
+}));
+
+test('hold-message stop: a background clear whose output names leads blocks once for the ones not messaged; an unread output gets one reminder', () => withFx((fx) => {
+  const tp = join(fx.dir, 't.jsonl');
+  const out = join(fx.dir, 'bg.out');
+  writeFileSync(tp, '');
+  runHook('hooks/hold-message.mjs', bgClearPayload(tp, out), { args: ['--event', 'post'] });
+  writeFileSync(out, clearOut(L_A, L_B));
+  appendFileSync(tp, sendUse('SendMessage', { to: L_A, message: 'hold cleared' }));
+  const b = runHook('hooks/hold-message.mjs', stopPayload(tp), { args: ['--event', 'stop'] });
+  assert.equal(b.json.decision, 'block');
+  assert.match(b.json.reason, new RegExp(L_B)); assert.doesNotMatch(b.json.reason, new RegExp(L_A));
+  assert.equal(runHook('hooks/hold-message.mjs', stopPayload(tp), { args: ['--event', 'stop'] }).json, null, 'one block at most');
+  // output not readable (no path): one reminder, then silent
+  runHook('hooks/hold-message.mjs', bgClearPayload(tp, null), { args: ['--event', 'post'] });
+  const c = runHook('hooks/hold-message.mjs', stopPayload(tp), { args: ['--event', 'stop'] });
+  assert.equal(c.json.decision, 'block');
+  assert.match(c.json.reason, /read its output/);
+  assert.equal(runHook('hooks/hold-message.mjs', stopPayload(tp), { args: ['--event', 'stop'] }).json, null);
+}));

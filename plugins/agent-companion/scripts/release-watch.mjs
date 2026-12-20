@@ -649,7 +649,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     add('runaway', count('runaway', () => 'fired'));
     {
       // bash-exit.jsonl rows do not say which failures were harness refusals; the worker transcripts do (out.bash, below). Kept for information only.
-      const c = count('bash-exit', (r) => (r.failed ? 'fail' : 'ok'), (r) => r.caller_is_subagent);
+      const c = count('bash-exit', (r) => (r.failed ? 'fail' : 'ok'), (r) => r.caller_is_subagent && !r.background);
       const f = c.fail || { since: 0, base: 0 }; const o = c.ok || { since: 0, base: 0 };
       out.bashExit = { since: { n: f.since + o.since, failPct: per(f.since, f.since + o.since) }, base: { n: f.base + o.base, failPct: per(f.base, f.base + o.base) } };
     }

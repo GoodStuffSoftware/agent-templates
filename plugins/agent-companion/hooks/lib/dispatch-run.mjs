@@ -18,6 +18,8 @@ import { redact } from './redact.mjs';
 import { heldDir, hasLiveFiles } from './dispatch-held.mjs';
 import { stateRoot } from './dispatch-state.mjs';
 
+export const PY_WORD = /(?:^|[^A-Za-z0-9_.])(?:python|pythonw|py|pyw)\d*(?:\.\d+)?(?:-(?:32|64|arm64))?(?:\.exe)?(?![A-Za-z0-9_])/i; // 0.36.22: a python launcher as a word (python3, py -3, C:\x\python.exe), not the letters in copy or happy; same test as netCandidate
+
 /** A handler's stdout (and, separately, its stderr) past this many bytes ends the handler: its result is a crash, not a reply. */
 export const MAX_OUT_BYTES = 3 * 1024 * 1024;
 /** A row without a usable timeout gets this many seconds (the largest timeout hooks.json ever carried). */
@@ -554,7 +556,7 @@ export async function dispatch({ event, group, stdin, registryPath, rows, hooksD
   if (event === 'PreToolUse' && payload.tool_name === 'Bash') {
     try {
       const c = payload.tool_input && payload.tool_input.command;
-      if (typeof c === 'string' && c.includes('<<') && /py/i.test(c)) {
+      if (typeof c === 'string' && c.includes('<<') && PY_WORD.test(c)) {
         const { pythonStdinNet } = await import('./python-stdin-net.mjs');
         const net = pythonStdinNet(payload, out.stdout);
         if (net) {
