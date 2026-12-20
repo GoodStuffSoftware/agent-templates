@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, utimes
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { briefDeclarations } from '../hooks/lib/brief-directives.mjs';
-import { routeReview, apiMarker, briefNeedsRun, diffRangeOf, diffRangeInfo, briefHash, notePendingRouted, runnerPrompt } from '../hooks/lib/sg-review-route.mjs';
+import { routeReview, apiMarker, briefNeedsRun, diffRangeOf, diffRangeInfo, briefHash, retryBriefHash, notePendingRouted, runnerPrompt } from '../hooks/lib/sg-review-route.mjs';
 import { DEFAULT_SHARES, decide, reviewShareLines } from '../scripts/lib/api-credits.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'ac-route-'));
@@ -287,7 +287,7 @@ const SA = 'abc' + '1234', SB = 'def' + '5678'; // commit-id-shaped, built so th
 // ---- 0.36.21: ranges read from words, the folder lookup, and the one retry after a range failure ----
 const WORDS = (extra = '') => `TYPE: code-review\nWRITER: sonnet/high\nROLE: reviewer\nRISK: mid\n${extra}\nPlease read what git diff ${SA} ${SB} shows.\n`;
 const freshTel = () => { const d = mkdtempSync(join(tmpdir(), 'ac-route-tel-')); return { d, deps: { telemetryDir: () => d } }; };
-const rangeRow = (cwd, over = {}) => JSON.stringify({ source: 'api-review', ok: false, reason: 'range_head', diff_ref: 'main..fix/zz-demo', cwd, at: new Date().toISOString(), ...over }) + '\n';
+const rangeRow = (cwd, over = {}) => JSON.stringify({ source: 'api-review', ok: false, reason: 'range_head', diff_ref: 'main..fix/zz-demo', cwd, at: new Date().toISOString(), brief_hash_r: retryBriefHash(BRIEF()), ...over }) + '\n';
 
 test('0.36.21: a range read from words with no folder found goes to the plan as no-range, and the governor is never asked', async () => {
   let asked = 0;
@@ -328,6 +328,19 @@ test('0.36.21: the first range failure retries once on the API in the new folder
     assert.doesNotMatch(r.updatedInput.prompt, /Exception:/, 'the retry run has no second retry');
     assert.match(r.updatedInput.prompt, /`API: no` added/, 'the retry run keeps the old fallback sentence');
   }
+});
+
+test('0.36.22: after one range failure only the retry of the failed review is marked as a retry; another review of that range is not', async () => {
+  const t = freshTel();
+  writeFileSync(join(t.d, 'review-verdicts.jsonl'), rangeRow('/zz/old'));
+  const find = async () => ({ dir: '/zz/new', source: 'line' });
+  const same = await call(BRIEF('WORKTREE: /zz/new'), { deps: { ...t.deps, findWorkdir: find } });
+  assert.equal(same.retry, true, 'the failed brief with the WORKTREE line the failure message names');
+  const other = await call(BRIEF().replace('RISK: mid', 'RISK: mid\nA different review of the same range: look at the tests only.'), { deps: { ...t.deps, findWorkdir: find } });
+  assert.equal(other.retry, undefined, 'another review of the range is counted by the round guard');
+  const legacy = freshTel();
+  writeFileSync(join(legacy.d, 'review-verdicts.jsonl'), rangeRow('/zz/old', { brief_hash_r: undefined }));
+  assert.equal((await call(BRIEF(), { deps: { ...legacy.deps, findWorkdir: find } })).retry, undefined, 'a failure row without the retry hash marks no retry');
 });
 
 test('0.36.21: the retry in the same folder, or with no folder, goes to the plan as repeat and is still marked as a retry', async () => {
