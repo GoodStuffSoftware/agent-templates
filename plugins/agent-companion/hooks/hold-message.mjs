@@ -9,7 +9,7 @@
 //                 mcp__ccd_session_mgmt__send_message with `session_id`), blocks ONCE with the missing ids. Never a second block.
 // Fails open on every path.
 
-import { openSync, readSync, closeSync, fstatSync, existsSync } from 'node:fs';
+import { openSync, readSync, closeSync, fstatSync, existsSync, readFileSync } from 'node:fs';
 import { readStdinRaw } from './lib/hook-io.mjs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -24,7 +24,7 @@ if (process.argv[process.argv.indexOf('--event') + 1] === 'pre') {
   if (none) { try { readStdinRaw(); } catch { /* no stdin */ } process.exit(0); }
 }
 const { readStdin, passthrough, deny, recordDenial } = await import('./lib/context.mjs');
-const { MESSAGE_LINE, releaseActionDeny, withoutSelf, clearInstruction, notePendingMessages, readPendingMessages, settlePendingMessages, takeOwedMessages, INSTALL_CMD_RE, noteInstaller } = await import('./lib/release-watch-state.mjs');
+const { MESSAGE_LINE, releaseActionDeny, withoutSelf, clearInstruction, notePendingMessages, notePendingBackgroundClear, readPendingMessages, settlePendingMessages, takeOwedMessages, INSTALL_CMD_RE, noteInstaller } = await import('./lib/release-watch-state.mjs');
 
 export const CLEAR_CMD_RE = /release-watch\.mjs["']?\s+clear(?:\s|$)/;
 const ID_RE = /^local_[A-Za-z0-9-]+$/;
@@ -39,6 +39,10 @@ export function idsFromOutput(out) {
     return (j.heldSessions || []).filter((x) => !x.agentId && x.localSessionId).map((x) => x.localSessionId);
   } catch { return []; }
 }
+
+// A Bash call that returned at once with a background task: its own run_in_background, or one Claude Code moved to the background (backgroundTaskId in the result).
+export const isBackground = (p) => (p && p.tool_input && p.tool_input.run_in_background === true) || !!(p && p.tool_response && typeof p.tool_response === 'object' && typeof p.tool_response.backgroundTaskId === 'string' && p.tool_response.backgroundTaskId);
+export const backgroundClearInstruction = (outPath) => `[agent-companion] The release-watch clear is running in the background, so the held leads are not named yet. When it finishes, read its output${outPath ? ` (${outPath})` : ''} and send each session it lists (the line starting "${MESSAGE_LINE.trim()}") SendMessage {to: "<id>"} or mcp__ccd_session_mgmt__send_message {session_id: "<id>"} saying the hold is cleared and it should resume from its handoff. You will be notified when it finishes; don't wait in a loop.`;
 
 // Ids messaged in the transcript from byte `offset` on.
 export function messagedSince(path, offset, ids) {
@@ -83,6 +87,13 @@ try {
     // The release owner sees the watch notice first. Only a lead's own install is noted (a worker's transcript path is not the lead's).
     if (INSTALL_CMD_RE.test(cmd) && !p.agent_id) noteInstaller(p.session_id, p.transcript_path);
     if (p.agent_id || !CLEAR_CMD_RE.test(cmd)) passthrough();
+    // 0.36.22: a clear that runs in the background has no output yet, so no held lead is named: tell the agent to read the output when it finishes.
+    if (isBackground(p)) {
+      const outPath = p.tool_response && typeof p.tool_response.backgroundOutputPath === 'string' ? p.tool_response.backgroundOutputPath : null;
+      notePendingBackgroundClear(p.session_id, p.transcript_path, outPath);
+      process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: backgroundClearInstruction(outPath) } }));
+      process.exit(0);
+    }
     const ids = withoutSelf(idsFromOutput(p.tool_response), p.session_id);
     takeOwedMessages(p.session_id); // this lead was told by the clear's output: no other lead is told again
     if (!ids.length) passthrough();
@@ -93,6 +104,19 @@ try {
     if (p.agent_id || !p.session_id) passthrough();
     const pend = readPendingMessages(p.session_id);
     if (!pend || !Array.isArray(pend.ids)) passthrough();
+    if (pend.background && !pend.ids.length) {
+      // A clear that ran in the background: its output names the leads. Only a readable output can say whether any lead was held, so:
+      // no known output path = nothing to check (the agent was told when the clear started); output not there yet = wait; output empty = the
+      // clear has not finished: let the stop pass; output with no lead named = nothing was held, done; output with leads = the usual check below.
+      if (typeof pend.outputPath !== 'string' || !pend.outputPath) { settlePendingMessages(p.session_id, null); passthrough(); }
+      let text = null;
+      try { text = readFileSync(pend.outputPath, 'utf8'); } catch { /* not there yet or unreadable */ }
+      if (text === null) passthrough();
+      const ids = withoutSelf(idsFromOutput(text), p.session_id);
+      if (ids.length) { settlePendingMessages(p.session_id, { ids }); pend.ids = ids; }
+      else if (text.trim()) { settlePendingMessages(p.session_id, null); passthrough(); }
+      else passthrough(); // output still empty: the clear has not finished; the next Stop after it finishes reads the real output
+    }
     const sent = messagedSince(p.transcript_path, pend.offset, pend.ids);
     const missing = pend.ids.filter((x) => !sent.has(x));
     if (!missing.length) { settlePendingMessages(p.session_id, null); passthrough(); }

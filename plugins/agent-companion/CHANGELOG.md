@@ -2,6 +2,63 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.22 — 2026-12-19
+
+**Changed: five features are removed, the coordinator gate warns instead of refusing, graphics-card commands wait in the resource queue, and the queue copes better with unreadable files.** Options of the removed features are still accepted and ignored.
+
+### Removed
+
+- **Redo alert.** The note that a new brief looks like a third attempt at an earlier task is gone, because it measured no saving. The option `redo_alert` is ignored.
+- **Writer split.** The warning that a writer brief looks too big for one worker, its five options and the line-range map added to a writer brief are gone, because they showed no measured benefit. The old options are ignored.
+- **Memory line in spawn briefs.** The short memory note added to a subagent brief and its four options are gone, because it showed no measured saving. The old options are ignored and the memory search command still works.
+- **Read budget.** A read of a large file is no longer refused after 400 lines of it, and the nudge at 300 lines is gone, because the saving was never shown. File outlines and the repeat-read check work as before, and old read-budget messages in earlier transcripts are no longer charged to the repeat-read feature. The options `read_budget` and `read_budget_lines` are ignored.
+- **Catch-up note.** The note listing new standing rules, memory lines and "always/never" instructions typed in other sessions is gone, because it showed no measured saving. New drift flags from the daily scout stay in the scout's own report and are no longer listed in ordinary sessions. The option `catchup_note` is ignored.
+
+### Changed
+
+- **The coordinator gate now warns instead of refusing.** A tag counts with or without the colon and with a short qualifier, such as "ANSWER (item 4): yes" or "DONE all merged". An untagged message is sent with a short note naming the tags. Set the option to `block` to get the old refusal back.
+- **Checkpoint text after compaction comes back only from a SESSION-STATE.md.** The saved text is put back only when the checkpoint's first file is a SESSION-STATE.md. The automatic record, which the summary already covers, is no longer sent.
+- **Graphics-card commands wait in the queue, and `run` asks for the card by itself.**
+  - A command that will load the card is sent to the queue as a `gpu` job, with one line saying why, and waits while someone else uses the card. That covers a device flag such as `--device cuda`, a known tool such as `ollama run`, a hardware encoder, a Python script that moves a model to the card, and a job that used the card last time.
+  - `--gpu-mem` sets how much card memory to wait for. `--no-gpu`, running on the CPU, or an empty or -1 `CUDA_VISIBLE_DEVICES` turns the guess and the memory of past runs off, and the run is not added to the job's history.
+  - Past runs are told apart by command: after a card run of `pytest tests/test_gpu.py`, `pytest tests/test_unit.py` is not held for the card, and `npm test` is not held because `npm run train` used it. Web servers are left alone, since one would hold the card slot for as long as it runs.
+  - The card check follows a script's own modules, including folders added to its import path, imports inside functions and packages, and libraries that take the card on their own (Whisper, faster-whisper, YOLO training, a `pipeline` on device 0). When its reading limit stops it early it says so.
+  - A card command sent to the background with a lone `&` (also with `nohup`, or at the end of a pipe or `&&` list) no longer takes the card slot, since the slot would end when the shell returns. `python train.py & wait` still counts.
+  - The check never reads a script or working folder on a network share or drive, and stays within the time limit on a very long command line or script.
+- **A graphics-card job waits while a program outside the queue is using the card.** The job looks at the card just before it starts and waits, naming the program, while one uses it or too little memory is free. It looks at most every 15 s at first and every 60 s after 5 minutes, and a card that cannot be read never holds a job for ever.
+- **A running graphics-card job gives way to a program outside the queue.** The job is paused 10 to 20 seconds after such a program starts to use the card and goes on 2 minutes after it stops. A paused job can still be cancelled, and a job needing nearly all the card memory starts when nothing but the desktop could free more. Whatever the queue pauses is resumed, also when the pause or the resume does not answer in time.
+- **Waiting `run` jobs past the 30-minute bound start one at a time.** Only the oldest waiter past the bound starts over capacity, and the next starts when that job ends or one bound after its start. A job waiting for a busy exclusive lane does not hold back younger ones. Time the PC slept no longer counts as waiting, and full runs past the bound still all start at once.
+- **Small jobs no longer wait beside idle cores for a job that cannot start yet.** A first job that waits for a taken one-at-a-time lane now keeps at most a few cores free for itself, so small jobs behind it start when box, memory and cores allow.
+- **An unexpected ledger error no longer sends every waiting job off at once.** A waiting job keeps its place and polls on for up to 5 minutes without one good poll. After that the waiters start without the queue one at a time, at least 60 s apart.
+- **A failed read no longer looks like an empty queue.** A folder listing or a lease, ticket or reservation file that cannot be read is retried briefly, then handled like other ledger errors, instead of letting the queue grant over a lease it could not see. One file that stays unreadable no longer fails the whole queue, and an empty or cut-off heartbeat file is judged by its modification time.
+- **A dead job's old copy no longer holds capacity.** A lease left in the old ledger folder counts only while its heartbeat is fresh, and reading that folder never deletes anything.
+- **`--max-wait 0` means "do not wait".** A blocked job starts at once, over capacity, except that a job waiting for a one-at-a-time slot or for the graphics card still waits.
+- **The queue command is sturdier.** The launcher skips a plugin copy that is half written during an update and says which older copy it uses. `run` carries on with the built-in rules when the rules file cannot be used and says so in one line. `status` exits 1 and says plainly when the ledger cannot be read.
+- **The queue page stays responsive with network and removable drives.** It no longer checks folders on network shares or non-local drives when it looks for a program's project, so a disconnected drive cannot freeze the list. The queue app also opens no window when an agent starts it: it prints the address, `--open` forces the window and `--no-open` still wins.
+- **Weight calibration no longer applies a failed fit.** A weight pinned to the top of the search range, or a range that collapsed to a single point, is kept out of the weights file and the weight in force stays, with the reason shown.
+- **One weekly limit everywhere.** A caller that does not name a limit gets the same one as the rest of the plugin: the one you typed, else the measured one, else the default.
+- **Kept usage figures say what a rebuild costs.** The `--force` help and the note on a kept figure now say that deleting the day's stored file rebuilds it from the sources that are left and loses the kept figure.
+- **Held notices are charged in full to `notice_hold`.** Its net saving is no longer overstated and the hook that delivers the notice is no longer overcharged.
+
+### Added
+
+- **The feature ledger says when it is incomplete.** A ledger built while some transcripts or logs could not be read now carries that fact and the number of unread files, shows it in the text and HTML report, and is kept out of the history that later ledgers compare against. Deprecation candidates are not listed from an incomplete ledger.
+- **A weekly ledger run that could not read some files leaves a trace.** The daily check reports it until a complete run clears it.
+
+### Fixed
+
+- **Release watch no longer reports clean when it could not read worker transcripts.** The verdict is now inconclusive and the status line says how many were skipped.
+- **The coverage check and the model mismatch check no longer say "ok" when they could not finish.** Days left unknown by the time limit make the coverage check warn, and an unreadable spawn log gives a warning that names the problem.
+- **Commands that Claude Code moves to the background are no longer counted as passes or failures.** They have no exit code yet, so the Bash exit counts and the release watch leave them out.
+- **A background release-watch clear now reminds the agent to message the held leads.** At the end of the turn a one-time block names any held lead that was not messaged. Nothing blocks when the clear held no leads, when its output is missing or empty, or in a session that did not run it.
+- **The Python heredoc check no longer fires on words that only contain "py".** Words such as "copy" or "happy" are ignored, and real launchers (python3, py -3, python.exe) are still caught.
+- **A failed review range now excuses only the retry of that review.** Before, every review of the same range was exempt from the review-round count for an hour. A `git -C \\server\share` path is skipped, so a dead share cannot hang the hook.
+- **Days with many unread transcripts get retried.** A day with more unread transcripts than its note lists is recomputed when one of the unlisted ones becomes readable. A day is marked as too low only for an input file its own figures read.
+- **Old code-graph nudges no longer land on other features.** Transcripts from before the code-graph feature was retired now charge that text to a retired record.
+- **Vue files are listed as ready only when they can be read.** The index status no longer claims Vue support while the TypeScript grammar that some Vue files need is missing, and plain JavaScript Vue files keep being indexed. The status and the refill now count Vue files the same way.
+- **Release and resize in the queue are safer.** A lease released by a rule is kept for the next sweep if its marker cannot be written, and a resize no longer writes after the queue lock was taken over. Programs the reaper spares outlive the job's wrapper only when the reap spared something, and a program that `dry-run` only logged keeps running when the job finishes, as the setting promises.
+- **Cancel results show on the right row of the queue page.** A cancel on a job that started under its own lease id, or one with no label, puts its result line on the running row, and so does the refusal "It has started already". Ending a program that started a moment ago works from a fresh reading, and an action with an odd name such as `constructor` is refused as unknown.
+
 ## 0.36.21 — 2026-12-16
 
 **Changed: code search answers more questions, the resource queue has a live page you can steer, and weekly limits change only when you accept them.** After updating, each C++ file and `.vue` file already in your code index is read once more in the background. If you use the `code_graph` options, they are ignored now.

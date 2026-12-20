@@ -322,8 +322,8 @@ test('a held or passed-over entry waits past the bounded wait; an ordinary one g
     const plain = w.start({ resources: { pool: 1 }, env: POOL2, maxWaitMs: 120_000, log: (l) => logs.push(l) });
     reserveResource(w.opts({ resource: 'q', forGroup: 'train', until: w.t + H, ownerPid: 5000 }));
     const passed = w.start({ resources: { q: 1 }, maxWaitMs: 120_000 });
-    w.t += 10 * 60_000;
-    await w.tick();
+    // Steps under a minute: one jump of 10 minutes between two polls would count as the PC asleep, not as waiting.
+    for (let i = 0; i < 12; i += 1) { w.t += 50_000; await w.tick(); }
     assert.equal(plain.done, true, 'an ordinary wait still ends over budget after the bound');
     assert.ok(logs.some((l) => /over budget/.test(l)));
     assert.equal(passed.done, false, 'a reservation is honored past the bound');

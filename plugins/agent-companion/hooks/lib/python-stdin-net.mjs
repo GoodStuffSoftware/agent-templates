@@ -9,10 +9,12 @@ import { opt, recordDenial } from './context.mjs';
 import { pythonStdinCheck, pythonStdinRewriteFor, PY_MSG } from './python-stdin.mjs';
 import { permissionHit } from './worker-wait-rewrite.mjs';
 
+export const PY_WORD = /(?:^|[^A-Za-z0-9_.])(?:python|pythonw|py|pyw)\d*(?:\.\d+)?(?:-(?:32|64|arm64))?(?:\.exe)?(?![A-Za-z0-9_])/i; // same test as dispatch-run.mjs (0.36.22)
+
 /** Cheap test on the caller's payload, before this module is even imported. */
 export function netCandidate(payload) {
   const c = payload && payload.tool_name === 'Bash' && payload.tool_input ? payload.tool_input.command : null;
-  return typeof c === 'string' && c.includes('<<') && /py/i.test(c);
+  return typeof c === 'string' && c.includes('<<') && PY_WORD.test(c);
 }
 
 /** The merged reply (a JSON string or '') -> { reply } the refusal to print instead, or null to leave the reply alone. */

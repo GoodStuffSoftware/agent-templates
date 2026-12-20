@@ -1,13 +1,13 @@
-// Shell reads, the per-file read budget and the outline (0.31.65): the parser and rules (unit), then the hooks run as the harness
+// Shell reads and the outline (0.31.65; the per-file read budget was retired in 0.36.22): the parser and rules (unit), then the hooks run as the harness
 // runs them. Rules and reasoning: hooks/lib/read-shell.mjs, hooks/lib/read-dedupe.mjs (decide, decideShell), hooks/bash-read.mjs.
 // Names in fixtures are invented.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
-import { join, resolve, dirname, relative, isAbsolute } from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { makeFixture, runHook, decisionOf } from './helpers.mjs';
-import { parseShellRead, resolveRange, isOutputFile, outlineOf, outlineKind, countLinesIn, mayBeShellRead, inBudgetScope } from '../hooks/lib/read-shell.mjs';
-import { decide, decideShell, budgetOf, budgetExempt, invalidate, record } from '../hooks/lib/read-dedupe.mjs';
+import { parseShellRead, resolveRange, isOutputFile, outlineOf, outlineKind, countLinesIn, mayBeShellRead } from '../hooks/lib/read-shell.mjs';
+import { decide, decideShell, invalidate, record } from '../hooks/lib/read-dedupe.mjs';
 
 // --- unit: parseShellRead -----------------------------------------------------
 
@@ -105,37 +105,13 @@ test('outline: at most 1500 chars and says how many more; empty when nothing fou
   assert.equal(countLinesIn('a\nb\n'), 2);
 });
 
-// --- unit: decide / decideShell budget ------------------------------------------
+// --- unit: decide / decideShell ------------------------------------------
 
 const STAT = { mtimeMs: 1000, size: 60000 };
-const BUD = budgetOf(400);
 const blank = () => ({ v: 1, agents: {}, pending: {} });
 function shell(state, a, b, extra = {}) {
-  return decideShell(state, { agent: 'w', pk: 'k', a, b, total: 1000, stat: STAT, budget: BUD, now: 5000, ...extra }).value;
+  return decideShell(state, { agent: 'w', pk: 'k', a, b, total: 1000, stat: STAT, now: 5000, ...extra }).value;
 }
-
-test('budgetOf: nudge at 75 percent, bad values fall back to 400', () => {
-  assert.deepEqual(budgetOf(400), { max: 400, nudge: 300 });
-  assert.deepEqual(budgetOf(200), { max: 200, nudge: 150 });
-  assert.equal(budgetOf('x').max, 400);
-  assert.equal(budgetOf(1).max, 400);
-});
-
-test('decideShell: nudge at 300 distinct lines once, deny new lines at 400, repeat runs', () => {
-  const s = blank();
-  assert.equal(shell(s, 1, 100).action, 'allow');
-  assert.equal(shell(s, 101, 200).nudge, undefined);
-  const n = shell(s, 201, 300);
-  assert.equal(n.nudge, true);
-  assert.equal(n.have, 200);
-  assert.equal(shell(s, 301, 350).nudge, undefined, 'nudged once');
-  assert.equal(shell(s, 351, 400).action, 'allow');
-  const d = shell(s, 401, 450);
-  assert.equal(d.action, 'deny');
-  assert.equal(d.reason, 'budget');
-  assert.equal(shell(s, 401, 450).action, 'retry', 'identical repeat runs');
-  assert.equal(shell(s, 401, 450).action, 'deny', 'override used up');
-});
 
 test('decideShell: covered big repeat denied, small one allowed; a changed file forgets', () => {
   const s = blank();
@@ -148,33 +124,30 @@ test('decideShell: covered big repeat denied, small one allowed; a changed file 
   assert.equal(shell(s2, 1, 100, { stat: { ...STAT, mtimeMs: 2000 } }).action, 'allow', 'changed on disk');
 });
 
-test('decideShell: cap denies a long span; budget off lets everything through; handoff files are exempt', () => {
+test('decideShell: cap denies a long span; a read of any number of new lines is not refused for its size', () => {
   const c = shell(blank(), 1, 500, { cap: 300 });
   assert.equal(c.action, 'deny');
   assert.equal(c.reason, 'cap');
-  const off = blank();
-  assert.equal(shell(off, 1, 390, { budget: null }).action, 'allow');
-  assert.equal(shell(off, 391, 800, { budget: null }).action, 'allow');
-  assert.equal(budgetExempt('x/task-handoff.md'), true);
-  assert.equal(budgetExempt('x/brief.md'), true);
-  assert.equal(budgetExempt('x/widget.mjs'), false);
-  const ex = blank();
-  const h = (a, b) => decideShell(ex, { agent: 'w', pk: 'x/task-handoff.md', a, b, total: 1000, stat: STAT, budget: BUD }).value.action;
-  assert.equal(h(1, 450), 'allow');
-  assert.equal(h(451, 900), 'allow');
+  const s = blank();
+  for (const [a, b] of [[1, 250], [251, 500], [501, 750], [751, 1000]]) {
+    const v = shell(s, a, b);
+    assert.equal(v.action, 'allow', `${a}-${b}`);
+    assert.equal(v.nudge, undefined);
+  }
 });
 
 test('decideShell: a shell read and a Read share one ledger', () => {
   const s = blank();
   const input = { file_path: 'x', offset: 1, limit: 350 };
-  assert.equal(decide(s, { agent: 'w', pk: 'k', input, stat: STAT, now: 5000, budget: BUD }).value.action, 'allow');
+  assert.equal(decide(s, { agent: 'w', pk: 'k', input, stat: STAT, now: 5000 }).value.action, 'allow');
   const resp = { type: 'text', file: { filePath: 'x', content: Array.from({ length: 350 }, () => 'a'.repeat(60)).join('\n'), numLines: 350, startLine: 1, totalLines: 1000 } };
   record(s, { agent: 'w', pk: 'k', input, response: resp, stat: STAT, now: 5000 });
   assert.equal(shell(s, 351, 400).action, 'allow');
-  assert.equal(shell(s, 401, 450).reason, 'budget'); // 400 lines read by Read and shell together
-  const r = decide(s, { agent: 'w', pk: 'k', input: { file_path: 'x', offset: 500, limit: 20 }, stat: STAT, now: 5001, budget: BUD }).value;
-  assert.equal(r.action, 'deny');
-  assert.equal(r.budget, true);
+  assert.equal(shell(s, 401, 450).action, 'allow'); // 400 lines read by Read and shell together: new lines still run
+  const r = decide(s, { agent: 'w', pk: 'k', input: { file_path: 'x', offset: 500, limit: 20 }, stat: STAT, now: 5001 }).value;
+  assert.equal(r.action, 'allow');
+  assert.equal(r.budget, undefined);
+  assert.equal(shell(s, 401, 450).reason, 'covered', 'a repeat of a covered read is still refused');
   invalidate(s, { agent: 'w', pk: 'k' });
   assert.equal(shell(s, 401, 450).action, 'allow', 'after an edit the ledger is cleared');
 });
@@ -218,23 +191,17 @@ test('hook: cap deny names the Read call; cat of a long file is over the cap', (
   assert.match(reason(d), /Read\(file_path="src\/long\.mjs", offset=1, limit=300\)/);
 }));
 
-test('hook: shell reads and Reads count against one budget; the nudge comes first', () => withFx((fx) => {
+test('hook: a read that used to be refused for the lines already read now runs, in the shell and in Read', () => withFx((fx) => {
   const f = makeFile(fx, 'src/big.mjs', 900);
   const w = (a, b) => sh(fx, `sed -n '${a},${b}p' src/big.mjs`);
-  assert.notEqual(decisionOf(w(1, 100).json), 'deny');
-  assert.notEqual(decisionOf(w(101, 200).json), 'deny');
-  assert.match(context(w(201, 310)), /read budget/);
-  assert.notEqual(decisionOf(w(311, 400).json), 'deny');
-  const d = w(401, 450);
-  assert.equal(decisionOf(d.json), 'deny');
-  assert.match(reason(d), /Read budget/);
-  assert.match(reason(d), /Read\(file_path="src\/big\.mjs", offset=401, limit=50\)/);
-  // The Read tool sees the same ledger.
+  for (const [a, b] of [[1, 100], [101, 200], [201, 310], [311, 400], [401, 450]]) {
+    const r = w(a, b);
+    assert.notEqual(decisionOf(r.json), 'deny', `${a}-${b}`);
+    assert.doesNotMatch(context(r), /read budget/);
+  }
   const r = rd(fx, f, 500, 20);
-  assert.equal(decisionOf(r.json), 'deny');
-  assert.match(reason(r), /Read budget/);
-  // The identical shell call, repeated, runs.
-  assert.notEqual(decisionOf(w(401, 450).json), 'deny');
+  assert.notEqual(decisionOf(r.json), 'deny');
+  assert.doesNotMatch(context(r), /read budget/);
 }));
 
 test('hook: untouched cases - main thread, grep pipelines, logs, outside the repo, non-reads, binaries', () => withFx((fx) => {
@@ -273,19 +240,15 @@ test('hook: the Read hook gives the outline on a first Read of a big file, subag
   assert.equal(context(rd(fx, f, 41, 40)), '', 'once');
 }));
 
-test('hook: read_budget off and read_budget_lines override through plugin options', () => withFx((fx) => {
+test('hook: the retired read_budget options left in a config change nothing', () => withFx((fx) => {
   makeFile(fx, 'src/big.mjs', 900);
-  const off = { CLAUDE_PLUGIN_OPTION_READ_BUDGET: '0' };
-  for (const [a, b] of [[1, 250], [251, 500], [501, 750]]) {
-    const r = sh(fx, `sed -n '${a},${b}p' src/big.mjs`, { env: off, sid: 'off' });
-    assert.notEqual(decisionOf(r.json), 'deny', `${a}-${b}`);
-    assert.doesNotMatch(context(r), /read budget/);
+  const old = { CLAUDE_PLUGIN_OPTION_READ_BUDGET: '1', CLAUDE_PLUGIN_OPTION_READ_BUDGET_LINES: '100' };
+  const r1 = sh(fx, "sed -n '1,100p' src/big.mjs", { env: old, sid: 'old' });
+  const r2 = sh(fx, "sed -n '101,150p' src/big.mjs", { env: old, sid: 'old' });
+  for (const r of [r1, r2]) {
+    assert.notEqual(decisionOf(r.json), 'deny');
+    assert.equal(r.stderr.trim(), '');
   }
-  const small = { CLAUDE_PLUGIN_OPTION_READ_BUDGET_LINES: '100' };
-  assert.notEqual(decisionOf(sh(fx, "sed -n '1,100p' src/big.mjs", { env: small, sid: 'small' }).json), 'deny');
-  const d = sh(fx, "sed -n '101,150p' src/big.mjs", { env: small, sid: 'small' });
-  assert.equal(decisionOf(d.json), 'deny');
-  assert.match(reason(d), /budget 100/);
 }));
 
 test('hook: PowerShell tool and Get-Content go through the same path', () => withFx((fx) => {
@@ -296,7 +259,7 @@ test('hook: PowerShell tool and Get-Content go through the same path', () => wit
   assert.match(reason(d), /Read\(file_path="src\/widget\.mjs", offset=1, limit=100\)/);
 }));
 
-// --- review round 1 (0.31.65): outline survives a denied first read; the Read hook has the same budget scope ---
+// --- review round 1 (0.31.65): outline survives a denied first read ---
 
 test('decideShell: a denied first read leaves the outline for the next read that runs', () => {
   const s = blank();
@@ -312,22 +275,4 @@ test('hook: a cat denied for its length does not use up the outline; the Read th
   const d = sh(fx, 'cat src/big.mjs');
   assert.equal(decisionOf(d.json), 'deny');
   assert.match(context(rd(fx, f, 1, 100)), /outline of .*big\.mjs/);
-}));
-
-test('inBudgetScope: source in the repository yes; logs, test output and files outside no', () => withFx((fx) => {
-  const fs = { existsSync };
-  const path = { resolve, dirname, relative };
-  const pu = (child, parent) => { const r = relative(parent, child); return r === '' || (!r.startsWith('..') && !isAbsolute(r)); };
-  assert.equal(inBudgetScope('src/big.mjs', fx.dir, pu, fs, path), true);
-  assert.equal(inBudgetScope(join(fx.dir, 'src', 'big.mjs'), fx.dir, pu, fs, path), true);
-  assert.equal(inBudgetScope('logs/run.log', fx.dir, pu, fs, path), false);
-  assert.equal(inBudgetScope('logs/test-output.txt', fx.dir, pu, fs, path), false);
-  assert.equal(inBudgetScope('tmp/scratch.mjs', fx.dir, pu, fs, path), false);
-  assert.equal(inBudgetScope('../../outside-the-repo.mjs', fx.dir, pu, fs, path), false);
-}));
-
-test('hook: the Read hook still denies new lines of source past the budget (scope check did not switch it off)', () => withFx((fx) => {
-  const f = makeFile(fx, 'src/big.mjs', 900);
-  for (const [a, b] of [[1, 250], [251, 400]]) assert.notEqual(decisionOf(sh(fx, `sed -n '${a},${b}p' src/big.mjs`).json), 'deny');
-  assert.equal(decisionOf(rd(fx, f, 401, 100).json), 'deny');
 }));

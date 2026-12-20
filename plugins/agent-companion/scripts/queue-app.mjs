@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // The queue app: a live, read-only page of the resource queue, in its own window.
 //
-//   node queue-app.mjs [--no-open] [--foreground]      (also: resource-queue.mjs app [--no-open])
+//   node queue-app.mjs [--no-open|--open] [--foreground]    (also: resource-queue.mjs app [--no-open])
 //
 // Default: starts a small local server in the background (detached, no console, no output) and opens the page
 // as an app window (Edge or Chrome with --app=<url>, else the system's default browser). The command returns at
 // once. The server ends by itself 10 s after the last window closes, or after 60 s if no window ever opened.
-// --no-open: print the address (it carries the key) instead of opening a window.
+// --no-open: print the address (it carries the key) instead of opening a window. That is also the default when an agent session
+// started the command; --open forces the window.
 // --foreground: run the server in this terminal (tests, debugging); Ctrl-C ends it.
 //
 // The key. A random key is made by the background server and sent to this command over a pipe that only the two
@@ -216,7 +217,7 @@ export async function startWired({ env = process.env, startServer = null, startH
       const readFresh = () => resourceStatus({ sample: false, strays: false, sweep: false, alerts: false });
       // End (stage 3): a fresh outside reading, with the queue's own processes included so they show as protected.
       const ender = (await importLib('end.mjs')).createEnder({
-        outsideView: async () => outside.sample({ leasePids: serverMod.leasePidsOf(await readFresh()) }),
+        outsideView: async () => outside.sample({ leasePids: serverMod.leasePidsOf(await readFresh()), fresh: true }),
         only: controls.end?.only ?? null, onlyDir: controls.end?.onlyDir ?? null, never: () => neverNow(), neverOff: NEVER_OFF_SENTENCE, ...enderSeams,
       });
       actions = mod.createActions({ dir, readStatus: readFresh, ender, endOff: () => (controls.end?.enabled === false ? (controls.end.why || true) : (neverNow().ok ? '' : NEVER_OFF_SENTENCE)) });
@@ -276,11 +277,18 @@ export async function run(argv, io = {}) {
   const open = io.openWindow ?? openWindow;
   const flags = new Set(argv);
   for (const f of flags) {
-    if (!['--no-open', '--foreground', '--child'].includes(f)) {
+    if (!['--no-open', '--open', '--foreground', '--child'].includes(f)) {
       err(`queue-app: unknown option "${f}"`);
-      err('usage: queue-app.mjs [--no-open] [--foreground]');
+      err('usage: queue-app.mjs [--no-open | --open] [--foreground]');
       return 2;
     }
+  }
+
+  // No window when an agent session started this (nobody is there to see it), unless --open; --no-open always wins.
+  let noOpen = flags.has('--no-open'); let why = 'because of --no-open';
+  if (!noOpen && !flags.has('--open') && !flags.has('--child')) {
+    try { noOpen = (await importLib('actions.mjs')).startedByAgent(env); } catch { /* no actions module: open as before */ }
+    if (noOpen) why = 'because an agent session started it; pass --open to force the window';
   }
 
   // The background server itself: report the address to the starter over stdout, then keep serving.
@@ -301,14 +309,14 @@ export async function run(argv, io = {}) {
       const srv = await (io.startWired ?? startWired)({ env });
       const stop = () => { srv.close(); };
       process.once('SIGINT', stop); process.once('SIGTERM', stop);
-      if (flags.has('--no-open')) out(`Queue app: ${srv.pageUrl}`);
+      if (noOpen) { out(`Queue app: ${srv.pageUrl}`); out(`No window opened, ${why}.`); }
       else { open(srv.pageUrl); out('Queue app: opened in a window (Ctrl-C ends it).'); }
       await srv.closed;
       process.off('SIGINT', stop); process.off('SIGTERM', stop);
       return 0;
     }
     const started = await (io.startInBackground ?? startInBackground)({ env });
-    if (flags.has('--no-open')) out(`Queue app: ${started.pageUrl}`);
+    if (noOpen) { out(`Queue app: ${started.pageUrl}`); out(`No window opened, ${why}.`); }
     else { open(started.pageUrl); out('Queue app: opened in a window. It ends by itself after the window closes.'); }
     return 0;
   } catch (e) {

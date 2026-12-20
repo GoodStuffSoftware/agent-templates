@@ -294,3 +294,22 @@ test('net: refuses when the final command still holds the original text, bare or
     assert.equal(pythonStdinNet({ ...payload, tool_input: { command: `${P} - < /dev/null` } }, ''), null, 'not a command poll-guard stood down for');
   } finally { fx.cleanup(); }
 });
+
+// 0.36.22: the cheap gate before the module loads looks for a python launcher as a word, not the letters "py" (copy, happy).
+import { netCandidate, PY_WORD as NET_PY_WORD } from '../hooks/lib/python-stdin-net.mjs';
+import { PY_WORD } from '../hooks/lib/dispatch-run.mjs';
+test('cheap gate: a heredoc that only contains the letters py is not a candidate; a real launcher still is', () => {
+  const cmd = (c) => ({ tool_name: 'Bash', tool_input: { command: c } });
+  for (const c of ["cp a b <<'E'\nhappy copy of x.py\nE", "cat <<'E'\ncopy happy pyramid\nE"]) {
+    assert.equal(netCandidate(cmd(c)), false, c);
+    assert.equal(PY_WORD.test(c), false, c);
+  }
+  for (const c of ["python3 - <<'E'\nE", "py -3 - <<'E'\nE", "/c/Python314/python.exe - <<'E'\nE", "C:\\Python314\\python.exe - <<'E'\nE", "cd x && python - <<'E'\nE", "uv run python3 - <<'E'\nE"]) {
+    assert.equal(netCandidate(cmd(c)), true, c);
+    assert.equal(PY_WORD.test(c), true, c);
+  }
+});
+test('cheap gate: the dispatcher and the net module use the same word test', () => {
+  assert.equal(PY_WORD.source, NET_PY_WORD.source);
+  assert.equal(PY_WORD.flags, NET_PY_WORD.flags);
+});

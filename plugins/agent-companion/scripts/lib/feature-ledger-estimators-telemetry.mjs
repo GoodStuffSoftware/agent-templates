@@ -30,7 +30,7 @@
 // Units: read_cap uses keptOutUnits() from feature-ledger-units.mjs (a leaf module; the lib imports this file, so it must not import the lib).
 import { keptOutUnits, median, R_RATE } from './feature-ledger-units.mjs';
 
-const CHARS_PER_LINE = 54.2; // same constant savingEvents() uses for read_budget
+const CHARS_PER_LINE = 54.2; // measured chars per line of source
 const t = (s) => { const n = Date.parse(s || ''); return Number.isFinite(n) ? n : null; };
 const arr = (x) => (Array.isArray(x) ? x : []);
 const projOf = (scan, sid) => scan?.sessions?.get?.(sid)?.proj || '(unmapped)';

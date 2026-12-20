@@ -12,7 +12,7 @@
 // Two INDEPENDENT sources feed one combined output, each gated by its own
 // option, neither allowed to early-exit the whole hook (a single early
 // `passthrough()` would silence the other):
-//   1. the triage line for sessions in scout_triage_cwds (the passive signal list is now a catch-up item).
+//   1. the triage line for sessions in scout_triage_cwds (the passive signal list was dropped with the catch-up note in 0.36.22).
 //   2. ci_status_signal — a one-line "main CI red since ..." note, read ONLY
 //      from the cache detect.mjs's main_ci_red check already wrote to
 //      baseline.json (state/baseline.json's `ciStatusCache`). This NEVER
@@ -74,7 +74,7 @@ function buildTriageBlock() {
 }
 
 function buildScoutBlock(payload) {
-  // Triage sessions only. The passive signal list moved to the catch-up note (hooks/lib/session-delta.mjs): once per new flag, on a prompt.
+  // Triage sessions only. There is no passive signal list since the catch-up note was removed.
   if (!isTriageCwd((payload && payload.cwd) || process.cwd(), parseTriagePatterns(opt('scout_triage_cwds', '')))) return null;
   // The triage line is shown once per session start; a compact start of the same
   // session does not repeat it.

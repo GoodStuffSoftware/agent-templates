@@ -31,13 +31,15 @@ import { constants as osConstants, cpus } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, holdLeases, REENTRY_ENV, BOX_ENV, reapSettings, makeTickSchedule, reapPlan, defaultReapTable,
-  appendCancelRecord, capNames,
+  appendCancelRecord, capNames, budgetDir,
   reserveResource, unreserveResource, holdMine, resumeMine, releaseLease, setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop,
 } from './ci-budget.mjs';
 import {
-  BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, slowCapOf, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
+  BOX, NAME_RE, loadRules, shippedRules, classOf, ruleOf, limitsFor, parseRam, slowCapOf, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
 } from './lib/resource-rules.mjs';
 import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason, endProcessesOnce } from './lib/win-proc.mjs';
+import { askGpu } from './lib/gpu-ask.mjs';
+import { startGpuWire } from './lib/gpu-wire.mjs';
 import { createRunControl, cancelMessage, ctlFile, CONTROL_SIDE_EXTS, CANCEL_WAIT_MAX_MS, isNameableSpared } from './lib/run-control.mjs';
 import { collectJobsReport, formatJobs, JOB_ROWS_DEFAULT } from './lib/lease-jobs.mjs';
 import { readTree } from './lib/reaper.mjs';
@@ -65,7 +67,7 @@ export { resourceStatus, formatResourceStatus, acquireResources, reserveResource
 
 const SELF = fileURLToPath(import.meta.url);
 const USAGE = [
-  'usage: resource-queue.mjs run [--resource box:N (default box:1)] [--resource <name>[:N]] [--class <id>] [--ram 4G] [--label <text>] [--max-wait <s>] [--group <name>] [--bind-pid <pid>] [--shell bash|powershell] [--check-push] -- <cmd...>',
+  'usage: resource-queue.mjs run [--resource box:N (default box:1)] [--resource <name>[:N]] [--class <id>] [--ram 4G] [--gpu-mem 9G] [--no-gpu] [--label <text>] [--max-wait <s> (0: no wait, start at once, over capacity if blocked; a job waiting for a one-at-a-time slot such as app-e2e, or for the graphics card, still waits)] [--group <name>] [--bind-pid <pid>] [--shell bash|powershell] [--check-push] -- <cmd...>',
   '       resource-queue.mjs run --resource <name> --bind-pid <pid>          (hold for a running daemon, no command)',
   '       resource-queue.mjs reserve <resource> --for <group> --until <30m|2h|14:30|ISO> [--reason <text>]    (at most 4 h)',
   '       resource-queue.mjs unreserve <resource> [--for <group>]',
@@ -78,7 +80,7 @@ const USAGE = [
   '       resource-queue.mjs sweep',
   '       resource-queue.mjs reap --dry-run [--json]    show which leftover processes of finished leases would be stopped (stops nothing, writes nothing)',
   '       resource-queue.mjs push-light <repo folder> <file> [<file>...] | --list | --remove <repo folder>    approve a repository\'s pre-push hook as light (no end-to-end slot) while those files stay as read',
-  '       resource-queue.mjs app [--no-open]    open the live queue page in its own window (read only; it closes itself after the window does; --no-open prints the address instead)',
+  '       resource-queue.mjs app [--no-open] [--open]    open the live queue page in its own window (read only; it closes itself after the window does; --no-open prints the address instead, which is also the default when an agent session started it; --open forces the window)',
   '       resource-queue.mjs install-launcher',
 ].join('\n');
 
@@ -372,9 +374,9 @@ export function makeRateGate(getJob, { slowCap = 100 } = {}) {
 }
 
 export async function runUnderQueue({
-  request: requestIn, label, cmd, maxWaitSeconds = null, group = '', bindPid = 0, shell = '', checkPush = false, pushGateRequest = null,
+  request: requestIn, label, cmd, maxWaitSeconds = null, group = '', bindPid = 0, shell = '', checkPush = false, pushGateRequest = null, gpuKey = requestIn?.gpuKey ?? null, gpuMemMb = requestIn?.gpuMemMb ?? 0,
 }, io = {}) {
-  let request = requestIn;
+  let request = requestIn; // gpuKey: the job's key in the ledger of card use, kept for whoever notes the measured memory when the job ends
   const env = io.env ?? process.env;
   const err = io.err ?? ((l) => process.stderr.write(`${l}\n`));
   const spawnFn = io.spawn ?? spawn;
@@ -461,8 +463,8 @@ export async function runUnderQueue({
       for (const [s, h] of early) process.on(s, h);
       try {
         lease = await (io.acquire ?? acquireResources)({
-        env, cls: request.class ?? '', box: req.box, resources: req.resources, ramMb: req.ramMb, label, limits: req.limits, monitored: req.monitored,
-        maxWaitMs: maxWaitSeconds === null ? undefined : maxWaitSeconds * 1000, log: err, group, bindPid, ...ledger,
+        env, cls: request.class ?? '', box: req.box, resources: req.resources, ramMb: req.ramMb, ...(req.resources?.gpu ? { gpuMemMb: Math.max(0, Math.trunc(Number(gpuMemMb ?? request.gpuMemMb) || 0)) } : {}), label, limits: req.limits, monitored: req.monitored,
+        maxWaitMs: maxWaitSeconds === null ? undefined : maxWaitSeconds * 1000, log: err, group, bindPid, ...(io.rules ? { rules: io.rules } : {}), ...ledger,
         });
       } catch (e) {
         for (const [s, h] of early) process.off(s, h);
@@ -596,6 +598,7 @@ export async function runUnderQueue({
     return Array.isArray(rows) ? rows : defaultReapTable();
   };
   let control = null;
+  let gpuWire = null; // the pause controller of a graphics-card job (lib/gpu-wire.mjs), made once the command is running
   let leaseStartedAt = 0; let leaseLabel = label;
   const sideFiles = () => (leased && lease.dir && lease.id ? CONTROL_SIDE_EXTS.flatMap((x) => [join(lease.dir, `lease-${lease.id}${x}`), join(lease.dir, `lease-${lease.id}${x}.tmp`)]) : []);
   if (leased && !lease.bound && lease.dir && lease.id) {
@@ -620,11 +623,20 @@ export async function runUnderQueue({
     await waitForControl(control, { exit: io.controlExit ?? ((c) => process.exit(c)) });
     if (control?.gaveUp) { const note = giveUpNote(control.left); if (note) err(note); }
   };
-  // At an orderly end (Windows): take kill-on-close off the job Node made for the wrapper's children, so programs the reaper
-  // spared (and what they run) outlive this wrapper. Never throws, waits at most 2 s, changes no exit code. Tests `sampler.job`,
-  // not `.on`: after failed reads `on` is false but the processes are still members. Stand-in helpers may lack keepMembers.
-  const keepSurvivors = async () => {
+  // At an orderly end (Windows), only when the release-time reap spared something: take kill-on-close off the job Node made for the
+  // wrapper's children, so the spared programs (and what they run) outlive this wrapper; without it a spared program dies when the
+  // job closes (live proof, Windows). With nothing spared or the process table unread, the job keeps kill-on-close, so a leftover the
+  // reap missed still ends with the wrapper. With the reaper off no program is a member of the job to begin with (live proof: nothing
+  // is ended, whether or not this runs), so a program started detached or by a shell outlives the wrapper either way. `force` skips
+  // the test (the throw path, where no release has run). Runs after lease.release() (that is when the spared are known), before the
+  // helper closes.
+  // Never throws, waits at most 2 s, changes no exit code. Tests `sampler.job`, not `.on`: after failed reads `on` is false but
+  // the processes are still members. Stand-in helpers may lack keepMembers.
+  const keepSurvivors = async (force = false) => {
     if (!sampler.job) return;
+    // A cancel ends the programs itself (its record holds the ones it spared); the release reap then has no tree left to count.
+    const cancelSpared = Array.isArray(sparedFresh) && sparedFresh.length > 0;
+    if (!force && !(Number(lease?.sparedAtRelease) > 0) && !cancelSpared) return;
     let timer = null;
     try {
       await Promise.race([
@@ -635,6 +647,7 @@ export async function runUnderQueue({
   };
   const controlEnd = () => { // the very end: the files the control and its requests left (the ledger removes them too; either is enough)
     try { control?.stop(); } catch { /* best effort */ }
+    try { gpuWire?.cleanup(); } catch { /* best effort */ }
     for (const f of sideFiles()) { try { unlinkSync(f); } catch { /* gone */ } }
   };
   // How a cancelled job ended, written to the queue folder BEFORE the lease goes (the page reads the lease gone, then looks for this).
@@ -692,7 +705,9 @@ export async function runUnderQueue({
     return e.code === 'EACCES' ? 126 : 127;
   }
   let childEnded = false; // a throw while the command still runs must not let it outlive its lease
+  let signalled = false; // a signal was passed on to the command: it is ended, not started again
   try {
+    gpuWire = startGpuWire({ io, platform: io.platform ?? process.platform, lease, nestedIn, declared: Boolean(request?.resources?.gpu), key: gpuKey, needMb: gpuMemMb, sampler, getControl: () => control, err });
     // The probe tick, shared by both drivers below. With the native sampler its table is the wrapper's shared
     // snapshot (one per tick), else sampleTree's own default (PowerShell). Windows parent links from msys stay
     // on `ps -a -l` (msysLinks) while the job tree (leg B) is not in use.
@@ -708,7 +723,7 @@ export async function runUnderQueue({
       if (!s) return; // unreadable: leave the sidecar alone, the lease reads "unknown", never "idle"
       if (s.ev && typeof s.ev === 'object' && !jr && sampler.job) s.ev.job = `off (${jobWhy()})`; // the fallback reason, as the replay record shows it
       probePrev = s;
-      if (s.active) probeActiveAt = s.at;
+      if (s.active || gpuWire?.paused()) probeActiveAt = s.at; // a paused job is waiting for the card, not idle
       lease.recordActivity(s.at, probeActiveAt, s.ev);
     };
     const sampleMs = io.probeMs ?? (ruleOf(rulesNow, 'idle') ?? {}).sampleMs ?? 30_000;
@@ -747,6 +762,7 @@ export async function runUnderQueue({
     }
 
     const fwd = (sig) => () => {
+      signalled = true;
       try { child.kill(sig); } catch { /* gone */ }
       if (!abort.timer) {
         abort.timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 5000);
@@ -767,10 +783,12 @@ export async function runUnderQueue({
     clearInterval(probeTimer);
     stopped = true;
     clearTimeout(reapTimer);
+    await gpuWire?.finish({ ending: Boolean(control?.cancelled) || signalled }); // before the lease is released and the helper closes
     // A cancel waits here until a fresh reading shows no process of the job left: the job meter and the helper stay up for it,
     // and the lease is released only after it. The forwarders to the dead child go first: a signal now ends the wrapper (waitForControl).
     if (control?.cancelled) for (const [s, h] of handlers) process.off(s, h); // an untouched job keeps them as before
     await controlDone();
+    await gpuWire?.thaw(); // a program the clean-up spared is not left frozen
     // jobReap: one last job read and one last tick record before the helper closes, so a daemon started since the last
     // tick is a reap target too. Best effort; without it the record is as of the last tick.
     if (sampler.job && rulesNow?.cpu?.jobReap === true && lease && !lease.off && !lease.released) {
@@ -781,24 +799,26 @@ export async function runUnderQueue({
     await readSpared(); // the last reading that still works: the helper closes next
     sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
     if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the job's processes may live on: neither limit stays
-    await keepSurvivors(); // orderly end: the spared programs must outlive this wrapper
-    sampler.job = null; // the job handle lives in the helper: closing it ends it, and the lease job (no limits of its own) just stops being watched
-    sampler.helper?.close();
     clearTimeout(abort.timer);
     for (const [s, h] of handlers) process.off(s, h);
     const cap = tmpCapture(jobPids);
     const wasCancelled = Boolean(control?.cancelled); const cancelAt = control?.cancelAt ?? null;
     writeCancelRecord();
-    if (!lease?.bound) lease?.release();
+    if (!lease?.bound) lease?.release(); // the reap at release stops the leftovers and counts what it spared
+    await keepSurvivors(); // orderly end: the spared programs (only those: see above) must outlive this wrapper
+    sampler.job = null; // the job handle lives in the helper: closing it ends it, and the lease job (no limits of its own) just stops being watched
+    sampler.helper?.close();
     tmpFinish(cap);
     controlEnd();
     return wasCancelled ? cancelRunExit(cancelAt, err) : code;
   } catch (e) { // a throw: the same rule as every other way out; the lease stays until a cancelled job's processes are gone
+    await gpuWire?.finish({ ending: Boolean(control?.cancelled) || signalled });
     await controlDone();
+    await gpuWire?.thaw();
     await readSpared();
     writeCancelRecord(); // a throw after a cancel: the ledger's exit hook releases the lease later, so the record goes first
     if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the Slow down limit does not outlive the wrapper
-    if (childEnded) await keepSurvivors(); // still running: it ends with this wrapper, as before
+    if (childEnded) await keepSurvivors(true); // still running: it ends with this wrapper, as before
     controlEnd();
     throw e;
   }
@@ -834,9 +854,10 @@ export const LAUNCHER_SOURCE = `#!/usr/bin/env node
 // Stable entry point for the agent-companion resource queue. Generated by
 // \`resource-queue.mjs install-launcher\`; do not edit (it is rewritten when the
 // plugin updates). It finds the newest installed agent-companion and runs its
-// resource-queue CLI, so this path survives plugin updates. If no plugin copy is
-// found, \`run\` still runs the command (unqueued), so a missing plugin never
-// breaks the caller.
+// resource-queue CLI, so this path survives plugin updates. A copy that is half
+// written (an update is running) is skipped for the next older one. If no copy
+// loads, \`run\` still runs the command (unqueued), so a missing or broken plugin
+// never breaks the caller.
 import { readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -856,27 +877,39 @@ function find() {
     }
   }
   found.sort((a, b) => cmp(b.v, a.v));
-  if (found.length) return found[0].f;
+  const files = found.map((c) => ({ f: c.f, v: c.v }));
   for (const mk of ls(join(home, 'plugins', 'marketplaces'))) {
     const f = join(home, 'plugins', 'marketplaces', mk, 'plugins', 'agent-companion', 'scripts', 'resource-queue.mjs');
-    if (existsSync(f)) return f;
+    if (existsSync(f)) files.push({ f, v: 'the marketplace copy' });
   }
-  return null;
+  return files;
 }
 const argv = process.argv.slice(2);
-const target = find();
-if (target) {
-  const m = await import(pathToFileURL(target).href);
-  process.exitCode = await m.cli(argv);
+// Newest first. A copy that cannot be loaded (an update is writing it) is skipped for the next one.
+const files = find();
+let cli = null;
+const skipped = [];
+let usedVer = '';
+for (const c of files) {
+  try {
+    const m = await import(pathToFileURL(c.f).href);
+    if (typeof m.cli === 'function') { cli = m.cli; usedVer = c.v; break; }
+    skipped.push(c.v);
+  } catch { skipped.push(c.v); /* half written: try the next copy */ }
+}
+if (cli && skipped.length) console.error('resource-queue: agent-companion ' + skipped[0] + ' could not be loaded; using ' + usedVer + ' instead.');
+if (cli) {
+  process.exitCode = await cli(argv);
 } else {
+  const why = files.length ? 'no complete copy of agent-companion could be loaded (an update may be running)' : 'agent-companion is not installed';
   const i = argv.indexOf('--');
   if (argv[0] === 'run' && i > 0 && argv[i + 1]) {
-    console.error('resource-queue: agent-companion is not installed; running the command without the queue.');
+    console.error('resource-queue: ' + why + '; running the command without the queue.');
     const c = spawn(argv[i + 1], argv.slice(i + 2), { stdio: 'inherit', windowsHide: true, shell: argv.length === i + 2 });
     c.on('exit', (code) => { process.exitCode = code ?? 1; });
     c.on('error', () => { process.exitCode = 127; });
   } else {
-    console.error('resource-queue: agent-companion is not installed.');
+    console.error('resource-queue: ' + why + '.');
     process.exitCode = 1;
   }
 }
@@ -914,13 +947,13 @@ const wordQuote = (t) => (/^[\w@%+=:,./-]+$/.test(t) ? t : `'${String(t).replace
  * A hand-wrapped `node --test <whole suite>` then gets the suite's box, RAM and hold limit instead of one unit.
  * Fails open: any error, an unknown class or no heavy class keeps the one-unit default.
  */
-export function classFromCommand(command, shell, rules, { classify = classifyCommand, err = () => {}, cwd = process.cwd() } = {}) {
+export function classFromCommand(command, shell, rules, { classify = classifyCommand, err = () => {}, cwd = process.cwd(), dropGpu = false } = {}) {
   try {
     const text = shell || command.length === 1 ? String(command[0]) : command.map((t) => wordQuote(String(t).replace(/\\/g, '/'))).join(' ');
     const found = classify(text, { cwd, shell: shell || 'bash' });
     const id = found?.heavy?.[0]?.class;
     const klass = id ? classOf(rules, id) : null;
-    if (!klass) return null;
+    if (!klass || (dropGpu && id === 'gpu')) return null; // --no-gpu: a guessed gpu class is dropped
     err(`resource-queue: no --resource given; sized as class ${id} (box ${Math.max(0, Math.trunc(klass.box ?? 0))})`);
     return id;
   } catch { return null; }
@@ -937,7 +970,7 @@ export async function cli(argv, io = {}) {
       const sep = rest.indexOf('--');
       if (sep >= 0 && sep === rest.length - 1) throw new Error('run needs a command after "--"');
       const flags = sep < 0 ? rest : rest.slice(0, sep); let command = sep < 0 ? [] : rest.slice(sep + 1);
-      const resources = []; let ram = null; let cls = null; let label = ''; let maxWait = null; let group = ''; let bindPid = 0; let shell = ''; let checkPush = false;
+      const resources = []; let ram = null; let cls = null; let label = ''; let maxWait = null; let group = ''; let bindPid = 0; let shell = ''; let checkPush = false; let gpuMem = null; let noGpu = false;
       for (let i = 0; i < flags.length; i += 1) {
         const f = flags[i];
         if (f === '--check-push') checkPush = true;
@@ -958,7 +991,12 @@ export async function cli(argv, io = {}) {
           ram = parseRam(flagValue(flags, i, f));
           if (ram === null) throw new Error(`bad --ram "${flags[i + 1]}" (want 512M, 4G or megabytes)`);
           i += 1;
-        } else if (f === '--class') { cls = flagValue(flags, i, f); i += 1; }
+        } else if (f === '--gpu-mem') {
+          gpuMem = parseRam(flagValue(flags, i, f));
+          if (gpuMem === null) throw new Error(`bad --gpu-mem "${flags[i + 1]}" (want 512M, 9G or megabytes)`);
+          i += 1;
+        } else if (f === '--no-gpu') noGpu = true;
+        else if (f === '--class') { cls = flagValue(flags, i, f); i += 1; }
         else if (f === '--label') { label = flagValue(flags, i, f); i += 1; }
         else if (f === '--max-wait') {
           maxWait = Number(flagValue(flags, i, f));
@@ -970,11 +1008,42 @@ export async function cli(argv, io = {}) {
       if (shell === 'powershell' && !command.length && String(env[SHELL_COMMAND_ENV] ?? '').trim()) command = [env[SHELL_COMMAND_ENV]];
       if (!command.length && !bindPid) throw new Error('run needs a command after "--" (or --bind-pid <pid> to hold for a running process)');
       if (shell && command.length !== 1) throw new Error(`--shell ${shell} takes exactly one command line (after "--" or, for powershell, in ${SHELL_COMMAND_ENV})`);
-      const rules = io.rules ?? loadRules(env);
-      if (!resources.length && !cls && !bindPid && command.length) {
-        cls = classFromCommand(command, shell, rules, { classify: io.classify, err });
+      let rules = io.rules;
+      if (!rules) {
+        try { rules = (io.loadRules ?? loadRules)(env); } catch (e) {
+          // The queue never fails a command for its own rules: run with the shipped ones and say so (a wrong option above still exits 2).
+          err(`resource-queue: your rules file could not be used; running with the built-in rules (${e.message}).`);
+          rules = shippedRules();
+        }
       }
-      const request = buildRequest({ resources, ram, cls }, rules);
+      if (!resources.length && !cls && !bindPid && command.length) {
+        cls = classFromCommand(command, shell, rules, { classify: io.classify, err, dropGpu: noGpu });
+      }
+      // The graphics card: --gpu-mem, the command itself and the job's past runs decide whether `gpu` is asked for too (lib/gpu-ask.mjs).
+      // Any fault in this check costs one line and the job runs as it would have.
+      let gpuKey = null; let gpuMemMb = 0;
+      const declaredGpu = resources.some((r) => r.name === 'gpu') || gpuMem !== null || Boolean(cls && classOf(rules, cls)?.resources?.gpu);
+      if (command.length && !bindPid) {
+        try {
+          const a = (io.askGpu ?? askGpu)({ command, shell, cwd: io.cwd ?? process.cwd(), env, dir: io.ledger?.dir ?? budgetDir(env), noGpu, declared: declaredGpu, saveDrives: true });
+          gpuKey = a.key ?? null;
+          gpuMemMb = gpuMem ?? a.needMb ?? 0;
+          if (a.ask && !declaredGpu) {
+            if (!resources.length && !cls) resources.push({ name: BOX, units: 1 }); // the default box unit stays when gpu is the only name given
+            resources.push({ name: 'gpu', units: 1 });
+            err(`resource-queue: ${a.why}${noGpu || a.source !== 'command' ? '' : ' (--no-gpu turns the guess off)'}.`);
+          }
+        } catch (e) {
+          err(`resource-queue: could not check whether the command uses the graphics card (${e?.message ?? e}); running it as asked.`);
+          if (gpuMem !== null) gpuMemMb = gpuMem;
+        }
+      }
+      if (gpuMem !== null && !resources.some((r) => r.name === 'gpu') && !(cls && classOf(rules, cls)?.resources?.gpu)) {
+        if (!resources.length && !cls) resources.push({ name: BOX, units: 1 });
+        resources.push({ name: 'gpu', units: 1 });
+        gpuMemMb = gpuMem;
+      }
+      const request = { ...buildRequest({ resources, ram, cls }, rules), gpuKey, gpuMemMb };
       let pushGateRequest = null;
       if (checkPush) {
         if (shell !== 'bash' || command.length !== 1) throw new Error('--check-push takes one bash command line (--shell bash), the push');
@@ -1054,7 +1123,7 @@ export async function cli(argv, io = {}) {
         st.recentClears = st.recentClears.filter((c) => c.resources && only in c.resources);
       }
       out(json ? JSON.stringify(st, null, 2) : formatResourceStatus(st));
-      return 0;
+      return st.ok ? 0 : 1; // an unreadable ledger is a failure a script can see; the text or JSON above says why
     }
     if (cmd === 'jobs') {
       let json = false; let noSample = false; let all = false; let id = null;

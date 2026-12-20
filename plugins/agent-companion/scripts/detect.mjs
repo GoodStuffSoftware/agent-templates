@@ -38,7 +38,7 @@ import { churnVerdict, churnFreshness } from './lib/session-churn.mjs';
 import { runReleaseWatch } from './lib/release-watch.mjs';
 import { ossWatchDetector } from './lib/oss-watch.mjs';
 import { launchCheckup } from './lib/daily-checkup.mjs';
-import { launchLedger, candidateSignal, repeatsFailureSignal } from './lib/ledger-weekly.mjs';
+import { launchLedger, candidateSignal, repeatsFailureSignal, ledgerIncompleteSignal } from './lib/ledger-weekly.mjs';
 import { longRuns } from './long-runs.mjs';
 import { usageSignals } from './lib/usage/signals.mjs';
 import { loadRegister, readState as readRegisterState, openFlags, scanChangelogToState, scanSignalsToState, scanDatesToState } from './lib/decision-register.mjs';
@@ -398,6 +398,10 @@ try {
 try {
   const bad = opt('feature_ledger', true) ? repeatsFailureSignal() : null;
   if (bad) sig('repeat_list_failed', bad, 'none');
+} catch { /* advisory: never block the scout */ }
+try {
+  const part = opt('feature_ledger', true) ? ledgerIncompleteSignal() : null;
+  if (part) sig('ledger_incomplete', part, 'none');
 } catch { /* advisory: never block the scout */ }
 
 // --- 1f2. Long runs ----------------------------------------------------------

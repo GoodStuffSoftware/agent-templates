@@ -8,7 +8,10 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import './helpers.mjs';
-import { scanTranscripts, collectTelemetry, buildLedger, SCAN_VERSION, TELEMETRY_FILES } from '../scripts/lib/feature-ledger-lib.mjs';
+import { scanTranscripts, collectTelemetry, buildLedger, priorHistory, LEDGER_VERSION, SCAN_VERSION, TELEMETRY_FILES } from '../scripts/lib/feature-ledger-lib.mjs';
+import { renderTable } from '../scripts/feature-ledger.mjs';
+import { renderHtml } from '../scripts/lib/feature-ledger-html.mjs';
+import { noteLedgerIncomplete, clearLedgerIncomplete, ledgerIncompleteSignal } from '../scripts/lib/ledger-weekly.mjs';
 import { REGISTRY } from '../scripts/lib/feature-registry.mjs';
 import { OUTCOME_COUNTERS } from '../scripts/lib/feature-ledger-outcomes.mjs';
 import * as units from '../scripts/lib/feature-ledger-units.mjs';
@@ -78,7 +81,7 @@ test('collectTelemetry: reads every new file, normalises grants, and a missing f
     assert.equal(t.prWait.length, 1);
     assert.equal(t.apiReviews.length, 1);
     assert.equal(t.ladderCheck.length, 1);
-    assert.deepEqual(t.spawns, []); assert.deepEqual(t.readCap, []); assert.deepEqual(t.allowance, []); assert.deepEqual(t.sessionSignals, []);
+    assert.deepEqual(t.spawns, []); assert.deepEqual(t.readCap, []); assert.deepEqual(t.allowance, []);
     assert.equal(t.resourceGrants.length, 1);
     assert.equal(t.resourceGrants[0].wait_ms, 5000);
     assert.equal(t.resourceGrants[0].event, 'queued');
@@ -130,4 +133,43 @@ test('import cycles: each module imports standalone and none of them import the 
     assert.ok(!/^\s*(import|export)\b[^;]*from\s+['"]\.\/feature-ledger-lib\.mjs['"]/m.test(src), `${f} must not import the lib`);
     execFileSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(libDir, f)).href)})`], { windowsHide: true, stdio: 'pipe' });
   }
+});
+
+// 0.36.22: a ledger built while files could not be read says so and does not serve as earlier history.
+test('incomplete ledger: marked in the stored totals, shown in text and HTML, kept out of history, and a complete one carries no mark', async () => {
+  const { dir, root, tel } = setup();
+  try {
+    const scan = await scanTranscripts({ root, since: SINCE, until: UNTIL });
+    const telemetry = await collectTelemetry(tel, SINCE, UNTIL);
+    const whole = buildLedger({ scan, telemetry, since: SINCE, until: UNTIL });
+    assert.equal('incomplete' in whole.totals, false, 'a complete ledger has no mark (and old stored ones load without it)');
+    const part = buildLedger({ scan, telemetry, since: SINCE, until: UNTIL, unread: [{ file: join(tel, 'holdout.jsonl'), why: 'EBUSY' }] });
+    assert.equal(part.totals.incomplete, true);
+    assert.equal(part.totals.unread_files, 1);
+    assert.match(part.totals.unread_note, /holdout\.jsonl/);
+    const withScan = buildLedger({ scan: { ...scan, unread: [{ file: 'a.jsonl', why: 'EBUSY' }] }, telemetry, since: SINCE, until: UNTIL, unread: [{ file: 'b.jsonl', why: 'EBUSY' }] });
+    assert.equal(withScan.totals.unread_files, 2, 'transcripts and logs are counted together');
+    assert.match(renderTable(part), /INCOMPLETE: 1 file not read: holdout\.jsonl/);
+    assert.doesNotMatch(renderTable(whole), /INCOMPLETE/);
+    assert.match(renderHtml(part), /Incomplete:<\/strong> 1 file\(s\) could not be read/);
+    assert.doesNotMatch(renderHtml(whole), /Incomplete:/);
+    // history: a complete earlier ledger chains, the same ledger marked incomplete does not
+    const hist = join(dir, 'hist'); mkdirSync(hist);
+    const earlier = (totals) => ({ v: LEDGER_VERSION, window: { kind: 'default', since: new Date(SINCE - 28 * 864e5).toISOString(), until: new Date(SINCE).toISOString() }, projectPrefix: '', totals, features: [{ id: 'keep_warm', status: 'keep' }] });
+    writeFileSync(join(hist, 'ledger-a.json'), JSON.stringify(earlier({ sessions: 1 })));
+    assert.deepEqual(priorHistory(hist, SINCE).keep_warm, ['keep']);
+    writeFileSync(join(hist, 'ledger-a.json'), JSON.stringify(earlier({ sessions: 1, incomplete: true, unread_files: 1 })));
+    assert.deepEqual(priorHistory(hist, SINCE), {});
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('incomplete ledger: the weekly run leaves a note the scout reads, and a complete run removes it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-incomplete-'));
+  try {
+    assert.equal(ledgerIncompleteSignal(dir), null);
+    noteLedgerIncomplete(dir, '2 files not read: a.jsonl, b.jsonl', 2);
+    assert.match(ledgerIncompleteSignal(dir), /2 files not read.*incomplete/);
+    clearLedgerIncomplete(dir);
+    assert.equal(ledgerIncompleteSignal(dir), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

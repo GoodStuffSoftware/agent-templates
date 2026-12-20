@@ -51,6 +51,8 @@ export function markOf(block, { nowT, kept = false } = {}) {
     files: block.unreadable,
     why: unreadWhy(block.unreadable, unread),
     unread,
+    // more unread files than are listed: how all of the day's transcripts looked, so a change to an unlisted one is noticed
+    ...(block.statesDigest && block.unreadable > unread.length ? { statesDigest: block.statesDigest } : {}),
     checkedAt: new Date(nowT).toISOString(),
     ...(kept ? { kept: 'the values of the earlier computation are kept: more transcripts are gone now than when it ran' } : {}),
   };
@@ -85,7 +87,7 @@ export function incompleteOf(res) {
 }
 
 /** Why a stored incomplete day is worth recomputing now, or '' (complete, or nothing about its files changed). `stateOf(path)` is injectable. */
-export function retryReason(res, transcriptsRoot, stateOf = fileStateOf, locate = null) {
+export function retryReason(res, transcriptsRoot, stateOf = fileStateOf, locate = null, statesDigestNow = null) {
   const m = incompleteOf(res);
   if (!m) return '';
   if (m.legacy) return 'stored by a version that kept only the count of unread transcripts';
@@ -100,6 +102,12 @@ export function retryReason(res, transcriptsRoot, stateOf = fileStateOf, locate 
     const alt = now === 'missing' && typeof locate === 'function' ? locate(String(u.sid)) : null;
     if (alt) now = stateOf(alt);
     if (now !== u.state) return `transcript ${String(u.sid).slice(0, 8)} is now ${now === 'missing' ? 'missing' : alt ? 'found under another project folder' : 'present or changed'}`;
+  }
+  // the mark lists only some of the unread files: one it does not list turning up or going missing shows in the fingerprint of which of the day's transcripts exist
+  const unlisted = (m.unread || []).length < m.files - (m.inputs || []).length;
+  if (unlisted && m.statesDigest && typeof statesDigestNow === 'function') {
+    const now = statesDigestNow();
+    if (now && now !== m.statesDigest) return 'a transcript the mark does not list now looks different (appeared, went missing, or became readable)';
   }
   return '';
 }

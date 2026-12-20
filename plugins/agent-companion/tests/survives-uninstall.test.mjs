@@ -11,8 +11,8 @@ test('spawns.jsonl survives a plugin uninstall (rm -rf on the plugin data dir)',
 
     // Seed the plugin data dir the way a real installed plugin would have
     // (a disposable cache file) BEFORE the hook runs — with the guard's
-    // default config, spawn-guard.mjs never itself calls dataDir() (that only
-    // happens when memory_search/memory_brief are both on), so the directory
+    // default config, spawn-guard.mjs may never itself call dataDir() (it only
+    // does on some paths), so the directory
     // is not guaranteed to exist otherwise. Seeding it here makes the
     // "simulated uninstall" below a real rm -rf on real content, not a no-op.
     mkdirSync(pluginDataDir, { recursive: true });

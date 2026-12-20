@@ -29,6 +29,44 @@ test('a notice a removed hook put in an old transcript is charged to the retired
   assert.equal(attribute('unknown-hook.mjs', 'no marker at all'), null);
 });
 
+test('S10: the retired code-graph nudge text is charged to code_graph, whichever hook delivered it', () => {
+  const nudge = '[code-graph] this repo has an index; ask it before you search by hand.';
+  assert.equal(attribute(null, nudge), 'code_graph');
+  assert.equal(attribute('read-cap.mjs', nudge), 'code_graph', 'its marker wins over the hook that carried it');
+  assert.equal(attribute(null, '[code-index] Search first: node x'), 'code_index', 'the current code-index text is not taken for it');
+  assert.deepEqual(attributeLines(null, nudge, 10), [['code_graph', 10]]);
+});
+
+test('the retired redo-alert note is charged to redo_alert, whichever hook delivered it', () => {
+  const note = 'third attempt at this task: re-brief it or move it up a rung instead of retrying';
+  assert.equal(attribute(null, note), 'redo_alert');
+  assert.equal(attribute('spawn-guard.mjs', note), 'redo_alert');
+});
+
+test('the retired writer-split warning and its line-range map are charged to writer_split; the code-index text stays code_index', () => {
+  assert.equal(attribute(null, 'agent-companion (writer split): this writer brief looks too big for one worker: 6 deliverables (limit 4).'), 'writer_split');
+  assert.equal(attribute(null, '[code-index] Read these line ranges, not whole files (top-level symbols, start-end): a.mjs'), 'writer_split');
+  assert.equal(attribute(null, '[code-index] Search first: node x'), 'code_index');
+});
+
+test('the retired memory line in a spawn brief is charged to memory_brief', () => {
+  assert.equal(attribute(null, '[agent-companion: memory] user 7 here, 1 elsewhere'), 'memory_brief');
+  // spawn-guard.mjs still owns a live feature, so its hook wins over the text marker (as on 0.36.21); only a hook-less line is charged to memory_brief
+  assert.equal(attribute('spawn-guard.mjs', '[agent-companion: memory] user 7 here'), 'spawn_guard');
+});
+
+test('the retired catch-up note in an old transcript is charged to session_signals', () => {
+  assert.equal(attribute(null, 'Three standing rules added since this session started: a, b, c'), 'session_signals');
+  assert.equal(attribute('session-delta.mjs', 'New flags: release-watch'), 'session_signals');
+});
+
+test('the retired read-budget nudge and refusal text is charged to read_budget; the outline text stays read_dedupe', () => {
+  assert.equal(attribute(null, '[agent-companion] read budget: you have read 300 distinct lines of a.mjs and this read passes 300.'), 'read_budget');
+  assert.equal(attribute(null, 'Read budget: you have already read 400 distinct lines of a.mjs (budget 400).'), 'read_budget');
+  assert.equal(attribute('bash-read.mjs', '[agent-companion] read budget: you have read 300 distinct lines of a.mjs and this read passes 300.'), 'read_budget', 'the old nudge delivered by the hook that now belongs to read_dedupe');
+  assert.equal(attribute('bash-read.mjs', '[agent-companion] outline of a.mjs (500 lines, name:line): f:1'), 'read_dedupe');
+});
+
 const scanOf = (injections) => ({
   sessions: new Map([['s1', { proj: 'projA', mainUnits: 50, subUnits: 50 }]]), injections,
   totalUnits: 100, files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [],

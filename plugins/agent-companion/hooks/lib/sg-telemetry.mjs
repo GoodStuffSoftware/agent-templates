@@ -33,7 +33,7 @@ export function writeSpawnRow({
   autofilled, trulyInherited, namegateName, subagentCaller, callerModel, declaredWeight, declaredKind,
   declaredConsequence, declaredTypeRaw, declaredType, declaredRole, route, fit, routeLabel, parityFloorLabel,
   routed, writer, writerInferred, selfReviewSpawn, reviewBySubagent, selfReviewExpected, selfReviewInjected,
-  pinned, pin, pinModelOverridden, callerRow, callerDeclaredType, consequenceFromCaller, memoryFacts,
+  pinned, pin, pinModelOverridden, callerRow, callerDeclaredType, consequenceFromCaller,
   silentFixes, fitBeforeFix, gate1Mode, gate1Applicable, gate1Exempt, gate1Action, gate2Fired, gate3Fired,
   gate4Applicable, gate4Action, fitRoute = null, lookupRouted = false,
 }) {
@@ -186,24 +186,6 @@ export function writeSpawnRow({
       // row to its writer's row (that row's tool_use_id) from spawns.jsonl alone.
       caller_tool_use_id: callerRow && typeof callerRow.toolUseId === 'string' ? callerRow.toolUseId : null,
       consequence_from_caller: consequenceFromCaller, // declared_consequence "critical" came from the caller's own TYPE (F1)
-      // --- Memory nudge/brief observability -------------------------------
-      // null across the board when the feature never ran for this spawn
-      // (memory_search/memory_brief off, or mode "off") — distinct from
-      // `attached: false`, which means it ran and had nothing to say.
-      memory_addition_mode: memoryFacts ? memoryFacts.mode : null,
-      memory_addition_attached: memoryFacts ? !!memoryFacts.attached : null,
-      // nudge-mode facts (null when the row came from pointers mode instead)
-      memory_addition_here_count: (memoryFacts && typeof memoryFacts.hereCount === 'number') ? memoryFacts.hereCount : null,
-      memory_addition_other_count: (memoryFacts && typeof memoryFacts.otherCount === 'number') ? memoryFacts.otherCount : null,
-      memory_addition_repo_count: (memoryFacts && typeof memoryFacts.repoFileCount === 'number') ? memoryFacts.repoFileCount : null,
-      // pointers-mode facts (null when the row came from nudge mode instead)
-      memory_addition_hit_count: (memoryFacts && typeof memoryFacts.hitCount === 'number') ? memoryFacts.hitCount : null,
-      memory_addition_top_score: (memoryFacts && typeof memoryFacts.topScore === 'number') ? memoryFacts.topScore : null,
-      // shared: which candidate resolveMemoryScopeDir() actually used — see
-      // its precedence in hooks/lib/memory-index.mjs. This is the field that
-      // makes the worktree-scope bug fix itself observable going forward:
-      // "worktree-main" firing on a worktree spawn is the fix working.
-      memory_addition_here_source: memoryFacts ? (memoryFacts.hereSource || null) : null,
       // --- Spawn-shape gate outcomes (additive v2 fields) -----------------
       silent_fixes: silentFixes.length ? silentFixes : null, // what the guard fixed or logged without a message (background_set, role_inserted:<role>, fit_over_rewrite:<from>-><to>, fit_under_logged, foreground_logged)
       fit_before_fix: fitBeforeFix,      // 'over' when the spawn was rewritten to the routed rung (fit then reads 'fit')

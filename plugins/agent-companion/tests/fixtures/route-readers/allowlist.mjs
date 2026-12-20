@@ -318,6 +318,11 @@ export const ALLOWED = {
     "export function unitsFromTokens(t, spec, multOverride) {",
     "return usd * (multOverride ?? spec.mult);",
   ],
+  // gpu-command.mjs: queueStateDir() copies the queue's state folder rule (scripts/lib/resource-rules.mjs claudeHome(), used by ci-budget.mjs budgetDir())
+  // so the hook need not load those files; AGENT_COMPANION_HOME_OVERRIDE is the test sandbox home switch, not a routing override.
+  "scripts/lib/gpu-command.mjs": [
+    "export const queueStateDir = (env = process.env) => env.CI_BUDGET_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion', 'ci-budget');",
+  ],
   // release-watch.mjs: AGENT_COMPANION_HOME_OVERRIDE is the test sandbox home switch, not a routing override.
   "scripts/release-watch.mjs": [
     "!process.env.AGENT_COMPANION_HOME_OVERRIDE && process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'ci-budget', 'clears.jsonl')].filter(Boolean).map((p) => p.replace(/\\\\/g, '/')))];",

@@ -22,11 +22,13 @@
 
 import fs from 'node:fs';
 import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { startHelper as realStartHelper, nativeFallbackReason } from '../win-proc.mjs';
 import { protectedReason, processSnapshot, isDatabaseServer } from '../reaper.mjs';
 
 export const MAX_CMD_CHARS = 300;
-const PRE_CUT = 8000; // a longer line is cut before masking: nothing past 300 characters is shown anyway
+const PRE_CUT = 2000; // a longer line is cut before masking: nothing past 300 characters is shown anyway
 const MAX_PROCS_PER_GROUP = 100;
 const NEW_PROC_SLACK_MS = 500;
 
@@ -103,7 +105,11 @@ function maskToolFlags(s) {
 export function maskCommand(cmd, max = MAX_CMD_CHARS) {
   let s = String(cmd ?? '');
   if (!s) return '';
-  if (s.length > PRE_CUT) s = s.slice(0, PRE_CUT);
+  if (s.length > PRE_CUT) { // the last word is dropped: a half-cut secret would not match its pattern
+    const cut = s.slice(0, PRE_CUT).replace(/\S*$/, '');
+    if (!cut) return '***'; // one token over the limit: a marker, not an empty line
+    s = cut;
+  }
   try {
     // user:password@ in an address
     s = s.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"']+@/gi, '$1***@');
@@ -321,11 +327,56 @@ function pathCandidates(cmd) {
 const PROJECT_TTL_MS = 5 * 60_000; // an answer about a folder is kept this long
 const PROJECT_CACHE_MAX = 5000;
 
-export function makeProjectFinder({ fsx, homeDir, systemRoot, now }) {
+const execFileP = promisify(execFile);
+
+/** "C:=3" lines -> Map(letter -> 'fixed' | 'other'): only drive type 3 (a local fixed disk) is 'fixed'. */
+export function parseDriveList(text) {
+  const kinds = new Map();
+  for (const m of String(text ?? '').matchAll(/^\s*([A-Za-z]):=(\d+)\s*$/gm)) kinds.set(m[1].toLowerCase(), m[2] === '3' ? 'fixed' : 'other');
+  return kinds;
+}
+
+const realListDrives = async () => {
+  const { stdout } = await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "Get-CimInstance Win32_LogicalDisk | ForEach-Object { $_.DeviceID + '=' + $_.DriveType }"], { windowsHide: true, timeout: 8000 });
+  return parseDriveList(stdout);
+};
+
+/**
+ * letter -> 'fixed' | 'other' | undefined (not known yet). Never waits: the first question starts one background
+ * read of the drive list and answers undefined until it lands; it is read again now and then.
+ */
+export function createDriveKinds({ list = realListDrives, now = Date.now, retryMs = 60_000, refreshMs = 5 * 60_000 } = {}) {
+  let kinds = null;
+  let at = -Infinity;
+  let busy = false;
+  return (letter) => {
+    if (!busy && now() - at >= (kinds ? refreshMs : retryMs)) {
+      busy = true;
+      at = now();
+      Promise.resolve().then(list).then((m) => { if (m instanceof Map && m.size) kinds = m; }).catch(() => {}).finally(() => { busy = false; });
+    }
+    return kinds ? (kinds.get(String(letter).toLowerCase()) ?? 'other') : undefined;
+  };
+}
+
+export function makeProjectFinder({ fsx, homeDir, systemRoot, now, platform = null, driveKind = null }) {
   const home = lowerNorm(homeDir).replace(/\/+$/, '');
+  const sysDrive = /^([a-z]):/.exec(lowerNorm(systemRoot))?.[1] ?? null;
   const cache = new Map(); // dir -> {name, at}; kept between readings by the sampler
+  // Windows only: a share, or a drive that is not a local fixed disk, is never touched (a dead one stalls a file check).
+  // A drive whose type is not known yet is left alone too, except the system drive. Nothing is cached for it.
+  const offDisk = (l) => {
+    if (platform !== 'win32') return false;
+    if (l.startsWith('//')) return true;
+    const d = /^([a-z]):/.exec(l)?.[1];
+    if (!d || !driveKind) return false;
+    const k = driveKind(d);
+    return k === 'fixed' ? false : !(k === undefined && d === sysDrive);
+  };
   const skip = (p) => {
     const l = lowerNorm(p);
+    if (offDisk(l)) return true;
     const root = lowerNorm(systemRoot).replace(/\/+$/, '');
     if (root && (l === root || l.startsWith(`${root}/`))) return true;
     if (home && l.startsWith(`${home}/.claude/`)) return true;
@@ -454,7 +505,7 @@ export function createSessionLookup({ claudeHome = null, homeDir = os.homedir(),
 export function computeOutside({
   prevRows, curRows, spanMs, at, cpuPrev = null, cpuCur = null, leasePids = [], ownPids = [], never = [],
   platform = process.platform, systemRoot = process.env.SystemRoot || 'C:\\Windows', homeDir = os.homedir(),
-  fsx = realFsx, now = Date.now, totalCores = null, prevAt = null, sessions = null, findProject: findProjectIn = null,
+  fsx = realFsx, now = Date.now, totalCores = null, prevAt = null, sessions = null, findProject: findProjectIn = null, driveKind = null,
 }) {
   const total = totalCores ?? (cpuCur?.length || os.availableParallelism?.() || 1);
   const rows = curRows.filter((r) => Number.isInteger(r.pid) && r.pid > 0);
@@ -535,7 +586,7 @@ export function computeOutside({
     return (r) => up(r, 0);
   })();
 
-  const findProject = findProjectIn ?? makeProjectFinder({ fsx, homeDir, systemRoot, now });
+  const findProject = findProjectIn ?? makeProjectFinder({ fsx, homeDir, systemRoot, now, platform, driveKind });
   const projectMemo = new Map();
   const projectOf = (r, depth = 0) => {
     if (projectMemo.has(r.pid)) return projectMemo.get(r.pid);
@@ -683,9 +734,10 @@ export function createOutsideSampler({
   cpus = () => os.cpus(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)), pid = process.pid, fsx = realFsx,
   homeDir = os.homedir(), systemRoot = process.env.SystemRoot || 'C:\\Windows', never = [], primeMs = 1000,
   maxSpanMs = 30_000, minSpanMs = 400, exitHook = true, sessions = null, claudeHome = null, env = process.env,
+  driveKind = platform === 'win32' && fsx === realFsx ? createDriveKinds({ now }) : null,
 } = {}) {
   const sessionLookup = sessions ?? createSessionLookup({ claudeHome, homeDir, env, now });
-  const findProject = makeProjectFinder({ fsx, homeDir, systemRoot, now }); // one for the sampler: its answers outlive a reading
+  const findProject = makeProjectFinder({ fsx, homeDir, systemRoot, now, platform, driveKind }); // one for the sampler: its answers outlive a reading
   let live = helper;
   let baseline = null; // {rows, at, cpu}
   let last = null; // the last good view, handed back for a call that comes right after it
@@ -726,7 +778,7 @@ export function createOutsideSampler({
     return { rows, at, cpu };
   }
 
-  async function run(leasePids) {
+  async function run(leasePids, fresh = false) {
     const started = now();
     const total = totalNow();
     if (closed) return failView(started, 'The queue app has closed its process reader.', total);
@@ -734,7 +786,7 @@ export function createOutsideSampler({
     if (base) {
       const age = started - base.at;
       if (age <= 0 || age > maxSpanMs) base = baseline = null; // the clock jumped back, or the last reading is too old to mean "now"
-      else if (age < minSpanMs && last) return last;
+      else if (age < minSpanMs && last && !fresh) return last; // End asks for fresh: a program started a moment ago must be in it
     }
     if (!base) {
       const a = await read();
@@ -757,8 +809,9 @@ export function createOutsideSampler({
   }
 
   return {
-    sample({ leasePids = [] } = {}) {
-      inflight ??= run(leasePids).catch((e) => failView(now(), `The outside part could not be read (${String(e?.message ?? e).slice(0, 120)}).`, totalNow())).finally(() => { inflight = null; });
+    sample({ leasePids = [], fresh = false } = {}) {
+      if (fresh && inflight) return inflight.then(() => this.sample({ leasePids, fresh })); // the one in flight may have begun before the program did
+      inflight ??= run(leasePids, fresh).catch((e) => failView(now(), `The outside part could not be read (${String(e?.message ?? e).slice(0, 120)}).`, totalNow())).finally(() => { inflight = null; });
       return inflight;
     },
     close() {

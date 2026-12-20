@@ -1,5 +1,5 @@
 // Shared memory-retrieval engine, imported by scripts/memory-search.mjs (the
-// CLI) and hooks/lib/memory-brief.mjs (the spawn-time pointer function).
+// CLI) and hooks/lib/knowledge-store.mjs.
 //
 // The corpus is every *.md under ~/.claude/projects/*/memory/, recursing into
 // subdirectories like archive/. It is STRICTLY READ-ONLY here: this module
@@ -753,7 +753,7 @@ export function buildRepoIndex(root, opts = {}) {
       // scope: 'repo' up front on every chunk — this is the field a caller
       // combining both scopes' chunks into one search pool relies on to know
       // which one it is looking at (see search()'s consumers in
-      // scripts/memory-search.mjs and hooks/lib/memory-brief.mjs).
+      // scripts/memory-search.mjs).
       chunks.push({
         scope: 'repo', project: 'repo', file: f.relPath, heading: c.heading, text: c.text,
         fmName: fm.name, fmDescription: fm.description, fmFirstLine: fm.firstLine,
@@ -886,7 +886,7 @@ export function corpusStatsRepo(index) {
 // session's own memory store — the "N here" the nudge reports, and the
 // project a spawn brief's local-project boost prefers. This used to be a
 // substring guess against basename(cwd) (projectLeaf(), formerly in
-// memory-brief.mjs) — correct only because it happened to assume the
+// a retired spawn-brief module) — correct only because it happened to assume the
 // SESSION TRANSCRIPT naming rule (literal cwd, encoded) also governs auto
 // memory. It does not: a git WORKTREE session's transcript is written to the
 // worktree-encoded directory, but its auto memory resolves back to the MAIN

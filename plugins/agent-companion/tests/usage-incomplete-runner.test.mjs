@@ -299,3 +299,60 @@ test('a complete day: no new fields, the file is the same bytes after a rerun an
     D.forEach((d, i) => assert.equal(readFileSync(resultPath(s.root, d), 'utf8'), files[i], 'a forced rerun of unchanged inputs gives the same bytes'));
   } finally { fx.cleanup(); }
 });
+
+// A day with more unread transcripts than the mark lists (20): a transcript the mark does not list that becomes readable still gets the day retried.
+function manySessions(s, day, n) {
+  const p = join(s.root, 'state', 'usage-facts', `${day}.json`);
+  const f = JSON.parse(readFileSync(p, 'utf8'));
+  f.rows = Array.from({ length: n }, (_, i) => ({ ...f.rows[0], sid: `many-${String(i).padStart(2, '0')}` }));
+  writeFileSync(p, JSON.stringify(f));
+  return (i) => join(s.tdir, 'proj-a', `many-${String(i).padStart(2, '0')}.jsonl`);
+}
+
+test('more unread transcripts than the mark lists: one that is not listed becoming readable retries the day, once; the stored list stays capped', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx, [D[2]]);
+    const at = manySessions(s, D[2], 25);
+    s.run();
+    const first = readResult(s.root, D[2]);
+    assert.equal(first.incomplete.files, 25);
+    assert.equal(first.incomplete.unread.length, 20, 'the stored list stays capped');
+    assert.deepEqual(s.run().computed, [], 'nothing changed: no retry');
+    writeFileSync(at(24), `${boundary('many-24', `${D[2]}T10:30:00Z`)}\n`); // the last one, not among the 20 listed
+    assert.deepEqual(s.run().computed, [D[2]], 'an unlisted transcript appeared: retried');
+    const res = readResult(s.root, D[2]);
+    assert.equal(res.incomplete.files, 24);
+    assert.equal(res.efficiency.compactions.total, 1);
+    assert.deepEqual(s.run().computed, [], 'not again');
+  } finally { fx.cleanup(); }
+});
+
+test('a truncated mark stored by an older version (no fingerprint) loads and is not retried on its own', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx, [D[2]]);
+    const at = manySessions(s, D[2], 25);
+    s.run();
+    const p = resultPath(s.root, D[2]);
+    const r = JSON.parse(readFileSync(p, 'utf8'));
+    delete r.incomplete.statesDigest; delete r.efficiency.compactions.statesDigest;
+    writeFileSync(p, `${JSON.stringify(r, null, 2)}\n`);
+    assert.equal(incompleteOf(readResult(s.root, D[2])).files, 25);
+    writeFileSync(at(24), `${boundary('many-24', `${D[2]}T10:30:00Z`)}\n`);
+    assert.deepEqual(s.run().computed, [], 'no fingerprint to compare with: left alone');
+  } finally { fx.cleanup(); }
+});
+
+test('more unread transcripts than the mark lists: a readable transcript that keeps growing does not retry the day', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx, [D[2]]);
+    const at = manySessions(s, D[2], 25);
+    s.run();
+    writeFileSync(at(24), `${boundary('many-24', `${D[2]}T10:30:00Z`)}\n`);
+    assert.deepEqual(s.run().computed, [D[2]], 'it became readable: retried');
+    writeFileSync(at(24), `${boundary('many-24', `${D[2]}T10:30:00Z`)}\n${boundary('many-24', `${D[2]}T10:40:00Z`)}\n`);
+    assert.deepEqual(s.run().computed, [], 'it only grew: left alone');
+  } finally { fx.cleanup(); }
+});

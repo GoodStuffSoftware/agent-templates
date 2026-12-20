@@ -1,4 +1,4 @@
-// Brief text helpers for the token bleed guard, phase 2 (new-file tripwire, redo alert).
+// Brief text helpers for the token bleed guard, phase 2 (new-file tripwire; the outcome counter for repeated spawns).
 //
 //   firstUserText(path)   the first user message of a transcript: for a helper, its brief
 //   briefBody(text)       the lead's own words: cut at the plugin's appended clauses, drop the

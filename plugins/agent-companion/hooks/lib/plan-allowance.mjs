@@ -172,10 +172,14 @@ export function rateLabel(r = currentRate()) {
   return `${r.value} units = 1% (${what}${how ? `, ${how}` : ''})`;
 }
 
-// What 100% of the weekly plan limit is, in plan units: 100 x units per 1% (2860 shipped). The ONE place the weekly limit comes from:
-// the session budget notice, the daily checkup and the usage analysis all call this; the option `weekly_limit_units` replaces it when set above 0.
-// `rate` (units per 1%) defaults to the shipped figure; the session budget passes the current account's (currentRate().value).
-export function weeklyLimitUnits(rate = unitsPerPercent()) {
+// What 100% of the weekly plan limit is, in plan units. The ONE answer the plugin gives: typed, then measured, then default (weeklyLimitAt).
+// With no `rate` it IS weeklyLimitAt() for the account in use now: a typed limit, else the account's or plan's fitted figure, else 100 x the
+// shipped units per 1% (2860). With `rate` (units per 1%) it is 100 x that rate, and the option weekly_limit_units still replaces it when set above 0.
+export function weeklyLimitUnits(rate) {
+  if (rate === undefined) {
+    try { return weeklyLimitAt().limit; } catch { /* fall through to the shipped figure */ }
+    rate = unitsPerPercent();
+  }
   const o = opt('weekly_limit_units', 0);
   return o > 0 ? o : Math.round(100 * rate * 1e6) / 1e6;
 }

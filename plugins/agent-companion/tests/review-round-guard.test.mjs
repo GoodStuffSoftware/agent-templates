@@ -5,6 +5,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl, decisionOf } from './helpers.mjs';
 import { changeKey, reReviewReason } from '../hooks/lib/sg-review-rounds.mjs';
+import { retryBriefHash } from '../hooks/lib/sg-review-route.mjs';
 
 const XHIGH = 'agent-companion:ac-opus-xhigh';
 const REVIEW = (target = 'release/0.31.90', extra = '', writer = 'opus/xhigh') => `TYPE: code-review\nWRITER: ${writer}\n${extra}review the diff on ${target}`;
@@ -254,7 +255,7 @@ test('0.36.21: the one retry after a range failure is not a second review; a sec
   const range = 'main..release/0.36.21';
   const brief = `TYPE: code-review\nWRITER: sonnet/high\nreview the diff ${range}`;
   const SON = { subagent_type: 'agent-companion:ac-sonnet-high' };
-  const failure = () => JSON.stringify({ source: 'api-review', ok: false, reason: 'range_head', diff_ref: range, cwd: '/zz/old', at: new Date().toISOString() }) + '\n';
+  const failure = () => JSON.stringify({ source: 'api-review', ok: false, reason: 'range_head', diff_ref: range, cwd: '/zz/old', brief_hash_r: retryBriefHash(brief), at: new Date().toISOString() }) + '\n';
   for (const who of ['sub', 'lead']) {
     const h = harness({ CLAUDE_PLUGIN_OPTION_API_REVIEW_ROUTE: 'all' });
     try {
@@ -266,6 +267,8 @@ test('0.36.21: the one retry after a range failure is not a second review; a sec
       assert.equal(go().decision, 'proceed', `${who}: the retry after the first range failure is let through`);
       assert.equal(h.rows().filter((r) => r.counted).length, 1, `${who}: and not counted`);
       assert.ok(h.rows().some((r) => r.action === 'api-retry'));
+      writeFileSync(vfile, failure().replace(/"brief_hash_r":"[0-9a-f]+",/, ''));
+      assert.equal(go().decision, 'deny', `${who}: a failure row without the retry hash (written before it existed) marks no retry`);
       writeFileSync(vfile, failure() + failure());
       assert.equal(go().decision, 'deny', `${who}: after a second failure it is a second review again`);
     } finally { h.cleanup(); }

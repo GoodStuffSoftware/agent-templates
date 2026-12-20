@@ -46,7 +46,8 @@
   },
   "resources": {
     "box": { "notes": "capacity is the CI budget (CI_LOCAL_BUDGET, default max(2, floor(cores / 2))); sized from the machine, never set here" },
-    "app-e2e": { "capacity": 1, "maxHoldMs": 1800000, "minHoldMs": 600000, "idleMs": 300000 }
+    "app-e2e": { "capacity": 1, "maxHoldMs": 1800000, "minHoldMs": 600000, "idleMs": 300000 },
+    "gpu": { "capacity": 1, "notes": "the graphics card: one job at a time; no hold limit, a GPU run can take hours" }
   },
   "classes": [
     { "id": "e2e", "box": 8, "resources": { "app-e2e": 1 }, "ramMb": 5000, "maxHoldMs": 1800000, "ports": [[9100, 9103], [14000, 14999], [18080, 18999], [19099, 19999], [24000, 24999], [28080, 28999], [29099, 29999], [34000, 34999], [38080, 38999], [39099, 39999]], "busyChildren": ["java", "chrome-headless-shell", "playwright", "vitest"], "notes": "M: 8 emulator JVMs + about 12 Chrome (plan: 4.8 GB per 8 slots)" },
@@ -62,6 +63,7 @@
     { "id": "install", "box": 3, "ramMb": 1000, "maxHoldMs": 600000, "notes": "npm ci; disk and Defender bound (E)" },
     { "id": "node-test-full", "box": 8, "ramMb": 1500, "maxHoldMs": 720000, "notes": "node --test over a whole directory (not ci-local, which holds its own lease); E: the ci-budget plain budget is 8" },
     { "id": "build", "box": 6, "ramMb": 3000, "maxHoldMs": 900000, "notes": "E: compile and bundle steps of other toolchains and package scripts: xcodebuild, cargo, dotnet, go build, docker build, npm run build, vite/nuxt/next/quasar build" },
+    { "id": "gpu", "box": 2, "resources": { "gpu": 1 }, "ramMb": 2000, "notes": "E: a command that loads the graphics card (a device flag, a GPU tool, an encoder, a Python script that moves a model to the card; see hooks and docs/resource-queue.md). One at a time, no maxHoldMs: GPU runs can take hours." },
     { "id": "test-suite", "box": 8, "ramMb": 2000, "maxHoldMs": 900000, "notes": "E: test runs of other toolchains: pytest, cargo test, dotnet test, go test" }
   ],
   "rules": [

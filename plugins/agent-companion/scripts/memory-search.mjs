@@ -40,8 +40,7 @@
 //
 // Output is capped at memory_search_max_tokens (default 2000) and every search
 // appends one row to telemetry/memory-search.jsonl; `stats` reads it back.
-// Hooks do not come through here: hooks/lib/memory-brief.mjs calls the search
-// engine in-process and bounds its own block (see the cap note in the docs).
+// No hook calls the search engine: this CLI and the memory-search skill are its only users.
 
 const startedAt = Date.now();
 // Chars per token for prose, measured for this tokenizer. The one place the
@@ -159,7 +158,7 @@ const jsonOut = args.flags.has('--json');
 const forceRebuild = args.flags.has('--rebuild');
 const statsOnly = args.flags.has('--stats');
 // --here scopes the user-scope pool to THIS session's own project, resolved
-// the same way hooks/lib/memory-brief.mjs's nudge/pointers modes do (see
+// the same way the CLI resolves it everywhere (see
 // resolveMemoryScopeDir() in hooks/lib/memory-index.mjs) — an EXACT match
 // against the resolved directory, not the fuzzy substring --project does.
 // This is the fix made reachable from the CLI: from a worktree cwd,

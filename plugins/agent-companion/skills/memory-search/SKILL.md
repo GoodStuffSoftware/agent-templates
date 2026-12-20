@@ -91,9 +91,8 @@ snippet) for a caller that wants to post-process rather than read prose.
 `--stats` reports both scopes' size separately (projects/files/chunks for
 user; files/chunks/skipped-for-size/truncated for repo) with no query, useful
 for sanity-checking that either corpus sees anything at all. `--cwd <path>`
-resolves the repo scope from a directory other than the current one. The
-spawn-time hook needs this since its cwd is the spawning agent's, not this
-script's own.
+resolves the repo scope from a directory other than the current one, for a
+caller whose cwd is not the repo to search.
 
 Output is capped at `memory_search_max_tokens` (default 2000); `--max-tokens N` sets it for one call (0 = no cap), and `node "$AC/scripts/memory-search.mjs" stats [--since 7d]` reads the query log.
 

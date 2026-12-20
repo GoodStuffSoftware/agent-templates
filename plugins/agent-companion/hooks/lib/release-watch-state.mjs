@@ -934,6 +934,19 @@ export function notePendingMessages(sessionId, transcriptPath, ids, at = now()) 
     });
   } catch { return false; }
 }
+// 0.36.22: a clear that runs in the background names its held leads only in its output, later. The pending entry has no ids yet; the Stop check
+// reads the output file (when known) or reminds the agent once.
+export function notePendingBackgroundClear(sessionId, transcriptPath, outputPath, at = now()) {
+  try {
+    if (!sessionId) return false;
+    let offset = 0; try { offset = statSync(transcriptPath).size; } catch { /* no transcript: scan from 0 */ }
+    return locked(paths().messagePending, () => {
+      const f = readJson(paths().messagePending) || {};
+      f[sessionId] = { ids: [], background: true, outputPath: typeof outputPath === 'string' ? outputPath : null, offset, blocked: false, at: iso(at) };
+      return writeJson(paths().messagePending, f);
+    });
+  } catch { return false; }
+}
 export const readPendingMessages = (sessionId) => { const f = readJson(paths().messagePending); return f && f[sessionId] ? f[sessionId] : null; };
 export function settlePendingMessages(sessionId, patch) {
   try {

@@ -134,29 +134,32 @@ function usageOf(line) {
 // the features whose marker wins over the hook owner. The runaway hooks queue the worker-context notices, which belong to
 // subagent_handoff_limits (the old /subagent context/ -> runaway line charged them to runaway); the runaway spawn note stays with runaway.
 export const TEXT_FEATURE = [
-  [/\[agent-companion: standing rules\]/, 'standing_rules'], [/\[agent-companion: reporting contract\]/, 'brevity'], [/\[agent-companion: memory/, 'memory_brief'],
+  [/\[agent-companion: standing rules\]/, 'standing_rules'], [/\[agent-companion: reporting contract\]/, 'brevity'], [/\[agent-companion: memory/, 'memory_brief'], // memory_brief retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it
   [/self-review protocol/, 'self_review_parity'], [/^\s*Git: /, 'git_brief'], [/\[agent-companion\] capacity:/, 'resource_gate'], [/Context at \d+K/, 'subagent_handoff_limits'],
-  [/added since this session/, 'session_signals'], [/read budget|distinct lines/, 'read_budget'], [/environment variable VALUES/, 'env_dump_guard'],
-  [/^New flags: /, 'session_signals'], // 0.36.1: scout_surface merged into the catch-up note
+  [/added since this session/, 'session_signals'], // session_signals retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it
+  [/read budget|distinct lines/, 'read_budget'], // read_budget retired 0.36.22: only old transcripts carry it
+  [/environment variable VALUES/, 'env_dump_guard'],
+  [/^New flags: /, 'session_signals'], // old catch-up note (retired 0.36.22; scout_surface flags were merged into it in 0.36.1)
   [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'], // kept for transcripts written before 0.36.1 (also the triage line)
   [/\[agent-companion\] subagent context:|\] subagent .* handed off: "DONE: partial/, 'subagent_handoff_limits'],
   [/\[agent-companion\] \d+ of \d+ steps used:|\[agent-companion\] Step \d+: the checkpoint your brief set/, 'step_budget'],
-  [/namegate guard/, 'namegate'], [/third attempt at this task/, 'redo_alert'],
+  [/namegate guard/, 'namegate'], [/third attempt at this task/, 'redo_alert'], // redo_alert retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it
   [/\[agent-companion: knowledge check\]|brief gets a knowledge check clause/, 'knowledge_check'],
   [/\[agent-companion\] One-wait rule for workers|\[agent-companion\] Refused: a second sleep, poll or watch loop/, 'worker_wait'],
-  [/agent-companion \(writer split\)|\[code-index\] Read these line ranges/, 'writer_split'],
+  [/agent-companion \(writer split\)|\[code-index\] Read these line ranges/, 'writer_split'], // writer_split retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it; listed before code_index so its map text is not taken for code-index text
   [/\[code-index\] /, 'code_index'],
+  [/\[code-graph\]/, 'code_graph'], // retired 0.36.21 (RETIRED_FEATURES): only old transcripts carry it
   [/\[oss-watch\]/, 'oss_watch'],
   [/Notices held earlier, no action was needed at the time/, 'notice_hold'],
-  [/^\s*Keep-warm/m, 'keep_warm'], [/\[agent-companion\] outline of /, 'read_budget'], [/Artifact watches may have dropped/, 'artifact_watch'],
+  [/^\s*Keep-warm/m, 'keep_warm'], [/\[agent-companion\] outline of /, 'read_dedupe'], [/Artifact watches may have dropped/, 'artifact_watch'],
   [/^\s*Shared resources:|Heavy command \(|machine-wide resource queue/, 'resource_gate'],
 ];
-export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_index', 'oss_watch', 'notice_hold', 'resource_gate', 'keep_warm', 'writer_split']);
+export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_index', 'code_graph', 'oss_watch', 'notice_hold', 'resource_gate', 'keep_warm', 'writer_split']);
 // Spawn-prompt clauses the spawn guard appends, each costed to the feature that owns it (writer: the handoff and staging
 // sentences; worktree: the main-checkout guard's marker; commands: the queue-wrapped project commands).
 export const SUFFIX_MARKS = [
   ['self_review_parity', /\(agent-companion: your definition does not carry the self-review protocol/], ['brevity', /\[agent-companion: reporting contract\]/],
-  ['standing_rules', /\[agent-companion: standing rules\]/], ['memory_brief', /\[agent-companion: memory/],
+  ['standing_rules', /\[agent-companion: standing rules\]/], ['memory_brief', /\[agent-companion: memory/], // retired 0.36.22: only old transcripts carry it
   ['scope_tripwire', /\[agent-companion: scope\]/], ['subagent_handoff_limits', /\[agent-companion: writer\]/], ['main_checkout_guard', /\[agent-companion: worktree\]/],
   ['resource_gate', /\[agent-companion: commands\]/], ['knowledge_check', /\[agent-companion: knowledge check\]/], ['project_tier', /\[agent-companion: tier\]/],
   ['brevity', /\[agent-companion: peer brevity\]/], ['namegate', /You are worker `[^`]*` \(name auto-assigned by agent-companion's namegate guard/],
@@ -169,7 +172,7 @@ export const featureOfText = (t) => {
 };
 // hook owner unless the text names a TEXT_FIRST feature. A script of a retired feature (0.36.18) is charged to the retired id, so text it put in a
 // transcript written before the removal is neither '(unattributed)' nor another feature's: buildLedger lists only the registry's features and drops it.
-export const attribute = (script, text) => { const tf = featureOfText(text); return tf && TEXT_FIRST.has(tf) ? tf : (featureOfHook(script) || retiredFeatureOfHook(script) || tf); };
+export const attribute = (script, text) => { const tf = featureOfText(text); return tf && (TEXT_FIRST.has(tf) || (tf === 'read_budget' && script === 'bash-read.mjs')) ? tf : (featureOfHook(script) || retiredFeatureOfHook(script) || tf); };
 // One hook output can join several features' notices with '\n' (runaway-notice.mjs). Each line is attributed on its own (its marker, else the
 // hook owner) and costed with its own chars; a line's newline counts with it, so the parts sum to `chars` and nothing is counted twice.
 // Returns [[feature|null, chars]], same-feature lines merged, in first-seen order.
@@ -177,9 +180,10 @@ export function attributeLines(script, text, chars = String(text).length) {
   const s = String(text); const lines = s.split('\n');
   if (lines.length < 2 || !s.length) return [[attribute(script, s), chars]];
   const scale = chars / s.length; const by = new Map();
-  // No owning script and no marker on this line (a continuation of a multi-line block): it belongs to the line before it.
+  // A marker-less line continues the block before it: with no owning script always; with one, only the handed-over held notices (notice_hold),
+  // whose first line alone carries the marker and whose body is the held text. A line with a marker of its own ends the block.
   let prev = null;
-  lines.forEach((ln, i) => { let f = attribute(script, ln); if (f == null && !script) f = prev; prev = f; by.set(f, (by.get(f) || 0) + (ln.length + (i < lines.length - 1 ? 1 : 0)) * scale); });
+  lines.forEach((ln, i) => { let f = attribute(script, ln); if (featureOfText(ln) == null && (!script ? f == null : prev === 'notice_hold')) f = prev; prev = f; by.set(f, (by.get(f) || 0) + (ln.length + (i < lines.length - 1 ? 1 : 0)) * scale); });
   return [...by];
 }
 const scriptOf = (cmd) => (String(cmd || '').match(/([\w.-]+\.mjs)/) || [])[1] || null;
@@ -202,7 +206,7 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 8; // 8: the record carries the compaction times (compacts), for the moment a trial starts counting a session. 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
+export const SCAN_VERSION = 9; // 9: the outline-of text belongs to read_dedupe (read_budget is retired and keeps only its old nudge text). The lines after a held-notices header that carry no marker of their own belong to notice_hold (they were charged to the hook that delivers them). 8: the record carries the compaction times (compacts), for the moment a trial starts counting a session. 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
@@ -441,13 +445,11 @@ function savingEvents({ scan, denials, bashTail, readDedupe }) {
     else if (['fit', 'inherit', 'warrant'].includes(r.guard) && r.outcome === 'deny') ev('fit_guard', r.session_id, p, 0.26 * scan.meanSubFile);
   }
   for (const r of bashTail) if (r.event === 'result') ev('bash_tail', r.session_id || `day:${String(r.at).slice(0, 10)}`, r.project, keptOutUnits(Math.max(0, (r.bytes || 0) - (r.shown_chars || 0))));
-  // read_budget has no stream of its own: the hooks append its denials to read-dedupe.jsonl as outcome 'deny', reason 'budget',
-  // range 'a-b' (the lines refused), est_chars_avoided 0.
-  const rangeLines = (r) => { const m = /^(\d+)-(\d+)$/.exec(r.range || ''); return m ? Math.max(0, Number(m[2]) - Number(m[1]) + 1) : 0; };
+  // read_budget is retired (0.36.22): rows it left in read-dedupe.jsonl (outcome 'deny', reason 'budget', est_chars_avoided 0) still load and count for nothing.
   for (const r of readDedupe) {
     if (r.outcome !== 'deny') continue;
-    if (r.reason === 'budget') ev('read_budget', r.session_id, r.project, keptOutUnits(rangeLines(r) * 54.2));
-    else ev('read_dedupe', r.session_id, r.project, keptOutUnits(r.est_chars_avoided || 0));
+    if (r.reason === 'budget') continue;
+    ev('read_dedupe', r.session_id, r.project, keptOutUnits(r.est_chars_avoided || 0));
   }
   return out;
 }
@@ -1035,7 +1037,12 @@ export function benefitRows(source, telemetry) {
 }
 
 // windowKind: 'default' (the 28 days ending now, no flags) or 'custom' (--since or --until). projectPrefix: '' = every project.
-export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY, history = {}, projectPrefix = '', windowKind = 'default' }) {
+// A ledger built while files could not be read says so: totals.incomplete and totals.unread_files (a count), plus the one-line note. A complete ledger carries neither (ledgers stored before 0.36.22 never had them and still load).
+export function incompleteMark(unread) {
+  const n = Array.isArray(unread) ? unread.length : 0;
+  return n ? { incomplete: true, unread_files: n, unread_note: unreadNote(unread) } : {};
+}
+export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY, history = {}, projectPrefix = '', windowKind = 'default', unread = [] }) {
   const total = scan.totalUnits;
   const projOf = (sid) => scan.sessions.get(sid)?.proj || '(unmapped)';
   const tag = (rows) => rows.map((r) => ({ ...r, project: r.project || projOf(r.session_id) }));
@@ -1170,7 +1177,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     v: LEDGER_VERSION, generated_at: new Date().toISOString(),
     window: { since: new Date(since).toISOString(), until: new Date(until).toISOString(), days: Math.round((until - since) / 864e5), kind: windowKind },
     projectPrefix: projectPrefix || '',
-    totals: { feature_cost_pct: pct(totalCost, total), unattributed_pct: pct(unattributed.units, total), unattributed_injections: unattributed.n, sessions: scan.sessions.size, transcript_files: scan.files },
+    totals: { feature_cost_pct: pct(totalCost, total), unattributed_pct: pct(unattributed.units, total), unattributed_injections: unattributed.n, sessions: scan.sessions.size, transcript_files: scan.files, ...incompleteMark([...(scan.unread || []), ...unread]) },
     // beside the features (not netted against plan usage): API review dollars, and high-risk writer spawns with no reviewer (must be 0)
     apiBudget: apiBudgetDollars(telemetry), projectTierGuardrail: projectTierGuardrail(telemetry),
     holdout: hold.length ? { rows: telemetry.holdout.length, features: hold.map((h) => h.feature) } : { rows: telemetry.holdout.length },
@@ -1183,7 +1190,7 @@ export const TELEMETRY_FILES = [
   ['coordinatorMessages', 'coordinator-messages.jsonl'], ['prWait', 'pr-wait.jsonl'], ['spawns', 'spawns.jsonl'], ['apiReviews', 'api-reviews.jsonl'],
   ['readCap', 'read-cap.jsonl'], ['reviewVerdicts', 'review-verdicts.jsonl'], ['allowance', 'allowance.jsonl'], ['ladderCheck', 'ladder-check.jsonl'],
   ['selfUpdate', 'self-update.jsonl'], ['artifactWatch', 'artifact-watch.jsonl'], ['checkpoint', 'checkpoint.jsonl'], ['statusChecks', 'status-checks.jsonl'],
-  ['sessionSignals', 'session-signals.jsonl'], ['codeIndex', 'code-index.jsonl'], ['bashExit', 'bash-exit.jsonl'], ['ossWatch', 'oss-watch.jsonl'], ['noticeHold', 'notice-hold.jsonl'],
+  ['codeIndex', 'code-index.jsonl'], ['bashExit', 'bash-exit.jsonl'], ['ossWatch', 'oss-watch.jsonl'], ['noticeHold', 'notice-hold.jsonl'],
 ];
 
 // The resource queue's grants.jsonl (epoch-ms `ts`, `waitedMs`) read as telemetry rows: `at` ISO, `_t` ms, plus `event: 'queued'` and `wait_ms`
@@ -1231,7 +1238,8 @@ export async function collectTelemetry(dir, since, until, { grantsDir = dir, unr
 const DAY_MS = 864e5;
 const CHAIN_TOLERANCE_MS = 3.5 * DAY_MS; // half the weekly cadence: a run lands 7 days plus drift after the last one, and weeklies 7 days apart never both fit
 // A ledger that may sit in the history chain: the default 28-day window (+/- 1 day), every project.
-const chainable = (d) => d && d.v === LEDGER_VERSION && d.window?.kind === 'default' && !d.projectPrefix
+const chainable = (d) => d && d.v === LEDGER_VERSION && !d.totals?.incomplete && // an incomplete ledger is no earlier history
+  d.window?.kind === 'default' && !d.projectPrefix
   && Number.isFinite(Date.parse(d.window.since)) && Number.isFinite(Date.parse(d.window.until))
   && Math.abs((Date.parse(d.window.until) - Date.parse(d.window.since)) / DAY_MS - 28) <= 1;
 

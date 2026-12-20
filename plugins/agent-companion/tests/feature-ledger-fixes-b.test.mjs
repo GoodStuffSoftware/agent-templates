@@ -168,8 +168,21 @@ test('L5d: a multi-line standing-rules block gives its continuation lines to sta
   assert.deepEqual(Object.keys(by).sort(), ['brevity', 'standing_rules']);
 });
 
-test('L5d: keep_warm, read_budget "outline of" and artifact_watch text carry their own markers', () => {
+test('S9: a handed-over held notice is charged to notice_hold in full; the line after it stays with its own feature', () => {
+  const head = 'Notices held earlier, no action was needed at the time (batch ab12cd, 2 held prompts):';
+  const body = ['First held notice, a plain sentence with no marker.', '', 'Second held notice, also unmarked.'];
+  const next = '[agent-companion] subagent context: a1 is at 80% of its window';
+  const text = [head, ...body, next].join('\n');
+  const by = Object.fromEntries(attributeLines('runaway-notice.mjs', text, text.length));
+  assert.deepEqual(Object.keys(by).sort(), ['notice_hold', 'subagent_handoff_limits']);
+  assert.ok(Math.abs(by.notice_hold - [head, ...body].join('\n').length - 1) < 1e-9, 'header and every body line (and their newlines) go to notice_hold');
+  assert.ok(Math.abs(by.subagent_handoff_limits - next.length) < 1e-9, 'the next feature keeps exactly its own line');
+  // without a held header, a marker-less line still goes to the hook owner
+  assert.deepEqual(attributeLines('runaway-notice.mjs', 'plain one\nplain two', 10).map(([f]) => f), ['runaway']);
+});
+
+test('L5d: keep_warm, read_dedupe "outline of" and artifact_watch text carry their own markers', () => {
   assert.equal(featureOfText('Keep-warm: the cache lapses in 4 minutes.'), 'keep_warm');
-  assert.equal(featureOfText('[agent-companion] outline of src/a.mjs (120 lines): ...'), 'read_budget');
+  assert.equal(featureOfText('[agent-companion] outline of src/a.mjs (120 lines): ...'), 'read_dedupe');
   assert.equal(featureOfText('Artifact watches may have dropped: re-open them.'), 'artifact_watch');
 });

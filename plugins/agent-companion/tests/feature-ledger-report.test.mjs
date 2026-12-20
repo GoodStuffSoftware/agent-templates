@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './helpers.mjs';
 import { buildLedger, TEXT_FEATURE, SUFFIX_MARKS, featureOfText, attribute, splitSuffix, LEDGER_VERSION, SCAN_VERSION } from '../scripts/lib/feature-ledger-lib.mjs';
-import { REGISTRY } from '../scripts/lib/feature-registry.mjs';
+import { REGISTRY, isRetiredFeature } from '../scripts/lib/feature-registry.mjs';
 import { renderHtml } from '../scripts/lib/feature-ledger-html.mjs';
 import { launchLedger, ledgerDue, candidateSignal } from '../scripts/lib/ledger-weekly.mjs';
 import { parseArgs } from '../scripts/feature-ledger.mjs';
@@ -131,7 +131,7 @@ test('cost markers: every inject feature without a hook of its own has a text ma
   const marked = new Set([...TEXT_FEATURE.map(([, f]) => f), ...SUFFIX_MARKS.map(([f]) => f)]);
   const inject = REGISTRY.filter((e) => /inject/.test(e.cost));
   for (const e of inject) if (!e.hooks.length) assert.ok(marked.has(e.id), `${e.id} injects text through another feature's hook and needs a marker`);
-  for (const [, f] of [...TEXT_FEATURE, ...SUFFIX_MARKS.map(([f, re]) => [re, f])]) assert.ok(REGISTRY.some((e) => e.id === f), `marker names a registry feature: ${f}`);
+  for (const [, f] of [...TEXT_FEATURE, ...SUFFIX_MARKS.map(([f, re]) => [re, f])]) assert.ok(REGISTRY.some((e) => e.id === f) || isRetiredFeature(f), `marker names a registry or retired feature: ${f}`);
   const sample = {
     subagent_handoff_limits: '[agent-companion] subagent context: ac-sonnet-high (a1) passed 110K tokens of context; it was told mid-run to hand off.',
     step_budget: '[agent-companion] 20 of 25 steps used: finish, write your detail file, report what is left.',
@@ -209,4 +209,16 @@ test('weekly run: due without a ledger or when the newest is older than 7 days; 
     if (keep[1] !== undefined) process.env.AGENT_COMPANION_LEDGER_NO_LAUNCH = keep[1]; else delete process.env.AGENT_COMPANION_LEDGER_NO_LAUNCH;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('candidateSignal: a newest ledger that left files out lists no candidates', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ac-cand-'));
+  try {
+    const feats = [{ id: 'resume_guard', deprecation: { candidate: true, reason: 'costs more than it saves' } }];
+    writeFileSync(join(dir, 'ledger-a.json'), JSON.stringify({ window: { until: '2026-12-01' }, features: feats, totals: {} }));
+    assert.match(candidateSignal(dir) || '', /resume_guard/);
+    writeFileSync(join(dir, 'ledger-b.json'), JSON.stringify({ window: { until: '2026-12-08' }, features: feats, totals: { incomplete: true, unread_files: 2 } }));
+    utimesSync(join(dir, 'ledger-b.json'), new Date(Date.now() + 5000), new Date(Date.now() + 5000));
+    assert.equal(candidateSignal(dir), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
