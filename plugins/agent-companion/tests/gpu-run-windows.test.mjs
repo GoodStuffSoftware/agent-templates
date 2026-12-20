@@ -2,6 +2,7 @@
 // and resumes it with the real process start time, and a fake card reading says an outside program came and went. Skipped
 // elsewhere and when the compiled helper is missing. It suspends nothing but its own child; the card read is read only.
 
+import './isolate.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';

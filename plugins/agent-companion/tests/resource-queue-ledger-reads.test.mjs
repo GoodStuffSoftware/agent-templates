@@ -1,5 +1,6 @@
 // Ledger reads: old-ledger copies need proof of life, a failed read never looks like an empty ledger,
 // an unknown heartbeat is not stale, one process-table snapshot per sweep, and the small write guards.
+import './isolate.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';

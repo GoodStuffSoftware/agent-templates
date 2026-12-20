@@ -1,4 +1,5 @@
 // GPU command recognition: gpuCommand / textUsesCard (scripts/lib/gpu-command.mjs) and the gate that queues a match as class `gpu`.
+import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { gpuCommand, textUsesCard, scriptUsesCard, gpuOffInText, LIMITS } from '../scripts/lib/gpu-command.mjs';
@@ -115,7 +116,9 @@ test('gpu: quoting in bash and PowerShell', () => {
   assert.equal(classifyCommand('python train.py', { cwd: CWD, ...fs, shell: 'powershell' }).heavy.some((h) => h.gpu), true);
   assert.equal(classifyCommand('$env:CUDA_VISIBLE_DEVICES = "-1"; python train.py', { cwd: CWD, ...fs, shell: 'powershell' }).heavy.some((h) => h.gpu), false);
   assert.equal(classifyCommand('Get-Content train.py', { cwd: CWD, ...fs, shell: 'powershell' }).heavy.length, 0);
-  assert.equal(classifyCommand('python "C:\\work\\app\\train.py"', { cwd: CWD, ...fs, shell: 'powershell' }).heavy.some((h) => h.gpu), true);
+  assert.equal(classifyCommand('python "/work/app/train.py"', { cwd: CWD, ...fs, shell: 'powershell' }).heavy.some((h) => h.gpu), true);
+  // A drive-letter path with backslashes is an absolute path only on Windows; on Linux it is a relative name that does not exist.
+  assert.equal(classifyCommand('python "C:\\work\\app\\train.py"', { cwd: CWD, ...fs, shell: 'powershell' }).heavy.some((h) => h.gpu), process.platform === 'win32');
 });
 
 test('gpu: a missing, huge or unreadable script is not known, never an error', () => {
