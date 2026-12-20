@@ -235,7 +235,7 @@ test('shippedOff exempts only the equals-default check', () => {
 // ---- 0.36.18: the four removed features --------------------------------------------------------------------------
 
 test('removed features: gone from the registry, kept as retired ids, and nothing else claims their hooks', () => {
-  assert.deepEqual(RETIRED_FEATURES.map((e) => e.id).sort(), ['compact_floor', 'mcp_failure', 'memory_budget', 'status_checks']);
+  assert.deepEqual(RETIRED_FEATURES.map((e) => e.id).sort(), ['code_graph', 'compact_floor', 'mcp_failure', 'memory_budget', 'status_checks']);
   for (const e of RETIRED_FEATURES) {
     assert.equal(entryById(e.id), null, `${e.id} is not a current feature`);
     assert.ok(isRetiredFeature(e.id), e.id);
