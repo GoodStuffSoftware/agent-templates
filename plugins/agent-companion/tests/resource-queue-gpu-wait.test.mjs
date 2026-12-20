@@ -409,3 +409,50 @@ test('readings: one per 15 s in the first 5 minutes of waiting, then one per 60 
     a.lease.release();
   } finally { w.done(); }
 });
+
+test('past its longest wait, a job whose gpu slot is held by another queue job still neither reads the card nor carries the mark', async () => {
+  const { w, c, gpu } = rig();
+  try {
+    const holder = await w.acq(gpu({ resources: { gpu: 1 }, label: 'holder' }));
+    const reads = c.reads;
+    c.add(7801, 'solver.exe', 8 * 1024, 90);
+    const a = waiter(w, gpu({ maxWaitMs: BOUND, resources: { gpu: 1 }, label: 'A' }));
+    let marked = 0;
+    const end = w.t + 6 * BOUND;
+    while (w.t < end) { await pass(w, 5 * SEC); marked += w.tickets().filter((t) => t.cardWait).length; }
+    assert.equal(c.reads, reads, 'no reading while the slot is held, also past the longest wait');
+    assert.equal(marked, 0, 'no mark while the slot is held, also past the longest wait');
+    assert.equal(a.at, null);
+    holder.release(); c.drop(7801);
+    await until(() => a.at !== null, 'A starts when the slot and the card are free');
+    a.lease.release();
+  } finally { w.done(); }
+});
+
+test('past its longest wait, a ticket ahead no longer sends the job away: it tests the card, keeps a steady mark and the reading pace, and starts only when the card is free', async () => {
+  const { w, c, gpu } = rig();
+  try {
+    c.add(7802, 'solver.exe', 8 * 1024, 90);
+    const holder = await w.acq({ resources: { pool: 2 }, label: 'pool holder' });
+    const x = waiter(w, { resources: { pool: 2 }, label: 'X (older, plain)' }); w.t += 5; await settle();
+    const a = waiter(w, gpu({ maxWaitMs: BOUND, resources: { gpu: 1, pool: 1 }, label: 'A (gpu)' }));
+    await until(() => w.tickets().some((t) => /gpu/.test(t.label) && t.cardWait), 'A waits for the card past its longest wait');
+    const mark = () => w.tickets().find((t) => /gpu/.test(t.label))?.cardWait;
+    await pass(w, 5 * 60 * SEC); // the first five minutes of waiting for the card are over
+    const r0 = c.reads; const t0 = w.t;
+    let gaps = 0; let worst = 0;
+    while (w.t - t0 < 600 * SEC) {
+      await pass(w, 5 * SEC);
+      const m = mark();
+      if (!m || !m.real) gaps += 1; else worst = Math.max(worst, w.t - m.at);
+    }
+    assert.equal(gaps, 0, 'the mark never goes off while the job waits for the card');
+    assert.ok(worst < 60 * SEC, `the mark was never older than ${worst} ms`);
+    const late = c.reads - r0;
+    assert.ok(late <= Math.ceil(600 / 60) + 1, `${late} readings in 10 minutes after the first five (the pace is not reset)`);
+    assert.equal(a.at, null, 'not started over capacity while a program has the card');
+    c.drop(7802);
+    await until(() => a.at !== null, 'A starts over capacity once the card is free');
+    a.lease.release(); x.lease?.release(); holder.release();
+  } finally { w.done(); }
+});

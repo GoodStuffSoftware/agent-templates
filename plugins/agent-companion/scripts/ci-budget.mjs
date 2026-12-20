@@ -3283,7 +3283,11 @@ export async function acquireResources(opts = {}) {
     delete ticket.cardWait; cardWrittenText = ''; cardWrittenAt = -Infinity; cardWrittenReal = false;
     try { writeAtomic(ctx, ticketFile, ticket); } catch { /* the next poll tries again */ }
   };
-  const notMyTurn = (rs) => rs.some((r) => r.order || (r.resource === 'gpu' && !r.kind)); // the slot is held, or a ticket ahead goes first
+  // The slot is held by another job (never a reading, never a mark), or a ticket ahead goes first. Past the longest wait the job is
+  // about to start over capacity, so a ticket ahead no longer sends it away: it tests the card and keeps its mark steady.
+  const slotHeld = (rs) => rs.some((r) => r.resource === 'gpu' && !r.kind);
+  const notMyTurn = (rs, past) => slotHeld(rs) || (!past && rs.some((r) => r.order));
+  let pastBound = false; // the last poll's wait was at the longest wait or beyond
   // Which resource blocked this request, and for how long: each poll interval is split over the resources
   // that blocked it at the start of the interval; the last interval is closed at the grant.
   const waitedBy = {}; const limited = new Set(); let prevBlockers = []; let lastAccrue = begin;
@@ -3394,7 +3398,7 @@ export async function acquireResources(opts = {}) {
       let cardDone = false;
       const addCard = (cr) => { reasons = [...reasons, cr]; shownNow = [...shownNow.filter((r) => !r.order), cr]; policy = true; };
       if (gate) {
-        if (policy || notMyTurn(reasons)) cardClear(); // the slot is its reason: no reading and no mark, its place stays
+        if (policy || notMyTurn(reasons, pastBound)) cardClear(); // the slot is its reason: no reading and no mark, its place stays
         else if (ticket.cardWait) {
           cardDone = true;
           const cr = await cardStep(state, ctx.now());
@@ -3407,7 +3411,7 @@ export async function acquireResources(opts = {}) {
         const external = load ? load.external : 0;
         if (gate && !cardDone) { // the card is the last test: only when the rest (with the measured load) lets the job start
           const pre = evaluateFit(ctx, state, req, id, external, load);
-          if (pre.reasons.length) { reasons = pre.reasons; shownNow = pre.shown; policy = pre.policy; blk = pre.blockedBy; if (pre.policy || notMyTurn(reasons)) cardClear(); }
+          if (pre.reasons.length) { reasons = pre.reasons; shownNow = pre.shown; policy = pre.policy; blk = pre.blockedBy; if (pre.policy || notMyTurn(reasons, pastBound)) cardClear(); }
           else {
             cardDone = true;
             const cr = await cardStep(state, ctx.now());
@@ -3475,10 +3479,11 @@ export async function acquireResources(opts = {}) {
       if (lastPolicy) excluded += tickAt - lastTick;
       lastTick = tickAt; lastPolicy = policy;
       const waited = tickAt - begin - excluded;
+      pastBound = waited >= maxWait;
       // Held or passed over by a reservation: the wait is the policy's, not the queue's, so it neither
       // goes over budget nor times out here; a hold and a reservation both end by their own clock (4 h at most).
       let boundWait = '';
-      if (gate && !policy && !cardDone && waited >= maxWait) { // about to start over capacity: the card decides first
+      if (gate && !policy && !cardDone && waited >= maxWait && !slotHeld(reasons)) { // about to start over capacity: the card decides first
         cardDone = true;
         const cr = await cardStep(state, ctx.now());
         if (cr) { addCard(cr); lastPolicy = true; }
