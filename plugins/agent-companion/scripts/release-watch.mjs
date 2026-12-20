@@ -1058,10 +1058,11 @@ export function evaluate(m, opts = {}) {
   // A log the metrics rest on could not be read (m.unreadLogs): an empty log must not give a clean ok, and a baseline that is missing must not give a regression.
   // The check cannot be judged: every flag falls back to 'inconclusive' and the verdict is 'inconclusive'. What was read stays in the rows.
   const unreadLogs = !!(m.unreadLogs && m.unreadLogs.n);
+  const unreadWorkers = !!(m.unreadableWorkers && m.unreadableWorkers.n); // 0.36.22: transcripts a worker metric rests on could not be read: never clean
   if (unreadLogs) for (const x of metrics) if (x.status === 'flag') x.status = 'inconclusive';
   const flags = metrics.filter((x) => x.status === 'flag').map((x) => ({ name: x.name, value: x.value, level: x.level, limit: x.limit, detail: x.detail, n: x.n, events: x.events, base: x.base, ...(x.p != null ? { p: x.p } : {}) }));
   const conclusive = sp.since >= FL.spawns && wn >= FL.workers && bs.n >= FL.bash;
-  return { verdict: flags.length ? 'flag' : conclusive && !unreadLogs ? 'clean' : 'inconclusive', metrics, flags };
+  return { verdict: flags.length ? 'flag' : conclusive && !unreadLogs && !unreadWorkers ? 'clean' : 'inconclusive', metrics, flags };
 }
 
 // ---------- run state v2 ----------
