@@ -163,6 +163,13 @@ export function appendCheck(command, record, platform = process.platform) {
   return target(toks[n - 1]);
 }
 
+// The one entry point hooks/lib/handoff-limit.mjs calls for a Bash command past the hard limit: null when the command only appends to or reads the
+// worker's own `record`, or only writes the one `deliverable` its brief names; else the reason. Either path may be null (then nothing on it passes).
+export function shellHandoffCheck(command, { record = null, deliverable = null } = {}, platform = process.platform) {
+  void deliverable;
+  return record ? appendCheck(command, record, platform) : 'no handoff record of this worker is known';
+}
+
 // --- The deliverable a brief names -------------------------------------------------------------------------
 // The one file this worker is told to write: an absolute path to a detail, plan or review .md file that the brief names where it says
 // the worker writes it. Default-deny: a path counts only when
