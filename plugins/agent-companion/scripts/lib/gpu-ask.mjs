@@ -1,10 +1,11 @@
 // gpu-ask.mjs: before `resource-queue.mjs run` queues a command, find out whether the command will load the graphics card, so the
 // run can ask for the `gpu` slot by itself. Two sources: the command (gpu-command.mjs reads its words and, for a Python script, the
 // script and the modules it imports) and the job's own past runs (gpu-jobs.mjs, keyed by repository, program and first script, plus the first arguments for a launcher such as npm or pytest).
-// Never throws and never waits for long: the command is read within about 100 ms, whatever it names (after that no key is made and nothing is remembered).
+// Never throws and never waits for long: the command is read within about 100 ms, whatever it names (after that nothing is asked and nothing is remembered).
+// The job's key has a small limit of its own (KEY_MS) that starts after the card check, so a slow script read does not cost the job its history.
 
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { gpuCommand, gpuOffInText, offDisk, savedDriveKinds, winPath, DRIVE_KINDS_FILE, RUN_LIMITS, SERVER_OFF } from './gpu-command.mjs';
 import { parseDriveList } from './queue-app/outside.mjs';
@@ -13,30 +14,68 @@ import { scanCommand, wordsOf, stripPrefix, psScanText, backgrounded } from '../
 import { projectLabel } from '../ci-budget.mjs';
 
 export const ASK_MS = 100;
+export const KEY_MS = 20;
 const DRIVE_REFRESH_MS = 30 * 60_000;
+const DRIVE_PENDING_MS = 5 * 60_000;
+export const DRIVE_TRIED_FILE = 'drive-kinds.tried.json';
 const MAX_DEPTH = 3;
 const baseName = (w) => String(w ?? '').replace(/\\/g, '/').split('/').pop().replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();
 const OFF_VALUE = /^\s*(?:-1)?\s*$/;
 
-const realDriveList = () => new Promise((done) => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-  "Get-CimInstance Win32_LogicalDisk -Property DeviceID,DriveType | ForEach-Object { $_.DeviceID + '=' + $_.DriveType }"],
-{ windowsHide: true, timeout: 8000 }, (e, out) => done(e ? null : parseDriveList(out))));
+// The lookup never keeps `run` alive: the child and its pipes are unref'd, the 8 s limit is a timer that is unref'd too, and a child still going when
+// `run` ends is killed with it (a PowerShell nobody waits for would be left behind). So a lookup that has not finished when `run` ends writes nothing.
+const LOOKUP_MS = 8000;
+const realDriveList = () => new Promise((done) => {
+  let child = null;
+  let timer = null;
+  const stop = () => { try { child?.kill(); } catch { /* already gone */ } };
+  const finish = (v) => { clearTimeout(timer); process.removeListener('exit', stop); done(v); };
+  try {
+    child = execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      "Get-CimInstance Win32_LogicalDisk -Property DeviceID,DriveType | ForEach-Object { $_.DeviceID + '=' + $_.DriveType }"],
+    { windowsHide: true }, (e, out) => finish(e ? null : parseDriveList(out)));
+    for (const h of [child, child.stdin, child.stdout, child.stderr]) { try { h?.unref?.(); } catch { /* not a handle */ } }
+    timer = setTimeout(() => { stop(); finish(null); }, LOOKUP_MS);
+    timer.unref();
+    process.once('exit', stop);
+  } catch { finish(null); }
+});
 const savingNow = new Map();
+const readAt = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
+/** Left-over `drive-kinds.json.<pid>.tmp` files (a write that died before its rename), older than a minute. */
+function sweepDriveTemps(dir, now) {
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!/^drive-kinds\.json\.\d+\.tmp$/.test(name)) continue;
+      try { if (now() - statSync(join(dir, name)).mtimeMs > 60_000) unlinkSync(join(dir, name)); } catch { /* gone, or in use */ }
+    }
+  } catch { /* no folder */ }
+}
 /**
  * Windows: save which drives are fixed disks, in the queue's state folder, for the hook (it cannot ask Windows itself: that is a slow call).
- * Started in the background, never awaited by `run`; not started when the saved file is under 30 minutes old. Returns the promise or null.
+ * Started in the background, never awaited by `run`; not started when the saved file is under 30 minutes old. Every attempt is stamped
+ * (DRIVE_TRIED_FILE), so a lookup that fails is not repeated for 30 minutes, and one that is still going (or was cut short when `run` ended)
+ * is not started again by a run in the next 5 minutes. Returns the promise or null.
  */
 export function saveDriveKinds(dir, { platform = process.platform, now = Date.now, list = realDriveList } = {}) {
   if (platform !== 'win32' || !dir) return null;
   if (savingNow.has(dir)) return savingNow.get(dir);
   const file = join(dir, DRIVE_KINDS_FILE);
-  try { if (Math.abs(now() - Number(JSON.parse(readFileSync(file, 'utf8')).at)) < DRIVE_REFRESH_MS) return null; } catch { /* none yet */ }
+  const tried = join(dir, DRIVE_TRIED_FILE);
+  const young = (j, ms) => Boolean(j) && Math.abs(now() - Number(j.at)) < ms;
+  const stamped = readAt(tried);
+  if (young(readAt(file), DRIVE_REFRESH_MS) || young(stamped, stamped?.done ? DRIVE_REFRESH_MS : DRIVE_PENDING_MS)) return null;
+  sweepDriveTemps(dir, now);
+  const stamp = (done) => { try { writeFileSync(tried, JSON.stringify({ at: now(), done })); } catch { /* the folder is not writable: the next run tries again */ } };
+  stamp(false);
   const p = Promise.resolve().then(list).then((m) => {
-    if (!(m instanceof Map) || !m.size) return;
+    if (!(m instanceof Map) || !m.size) { stamp(true); return; }
     const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ at: now(), fixed: [...m].filter(([, k]) => k === 'fixed').map(([l]) => l) }));
-    renameSync(tmp, file);
-  }).catch(() => {}).finally(() => savingNow.delete(dir));
+    try {
+      writeFileSync(tmp, JSON.stringify({ at: now(), fixed: [...m].filter(([, k]) => k === 'fixed').map(([l]) => l) }));
+      renameSync(tmp, file);
+    } catch (e) { try { unlinkSync(tmp); } catch { /* not written */ } throw e; }
+  }).catch(() => { stamp(true); }).finally(() => savingNow.delete(dir));
   savingNow.set(dir, p);
   return p;
 }
@@ -182,7 +221,8 @@ export function askGpu({ command, shell = '', cwd = process.cwd(), env = process
   if (hit) out.server = false;
 
   // --no-gpu: the run is not asked about, and it is not added to the history of card use either
-  out.key = noGpu ? null : jobKey(found, deps.exists, platform, driveKind, () => now() - t0 > ASK_MS);
+  const tKey = now();
+  out.key = noGpu ? null : jobKey(found, deps.exists, platform, driveKind, () => now() - tKey > KEY_MS);
 
   if (out.key && dir) {
     try { out.record = (deps.record ?? gpuRecord)(dir, out.key); } catch { out.record = null; }

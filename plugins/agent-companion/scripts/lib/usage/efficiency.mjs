@@ -272,17 +272,26 @@ function leadSessionsOf(rows) {
   return sess;
 }
 
+// Can the file be opened and its first byte read? The same two calls that make the compaction read fail on a locked or broken file.
+function readableNow(path) {
+  let fd;
+  try { fd = openSync(path, 'r'); readSync(fd, Buffer.alloc(1), 0, 1, 0); return true; } catch { return false; } finally { if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } } }
+}
+
 /**
- * A short fingerprint of which lead transcripts of the day exist now ('present' or 'missing', a stat per file, no read; a file that grows keeps it). A mark that lists
- * only the first MAX_UNREAD_LISTED unread files keeps it, so a later run can tell that one of the files it does not list has changed.
+ * A short fingerprint of how the day's lead transcripts stand now: 'missing', 'unreadable' (there, but cannot be opened or read: a lock, a broken file)
+ * or 'present'. A stat per file and, for a file that is there, a one-byte read; the file is never read through, so one that grows keeps its state, and
+ * one that was unreadable and now reads, or was missing and appears, changes it. A mark that lists only the first MAX_UNREAD_LISTED unread files keeps it,
+ * so a later run can tell that one of the files it does not list has changed.
  */
 export function leadStatesDigest({ rows, transcriptsRoot, locate = null }) {
   const parts = [];
   for (const e of [...leadSessionsOf(rows).values()].sort((a, b) => (a.sid < b.sid ? -1 : 1))) {
+    let path = e.proj && transcriptsRoot ? join(transcriptsRoot, e.proj, `${e.sid}.jsonl`) : null;
     let st = null;
-    try { st = e.proj && transcriptsRoot ? statSync(join(transcriptsRoot, e.proj, `${e.sid}.jsonl`)) : null; } catch { st = null; }
-    if (!st && typeof locate === 'function') { const alt = locate(String(e.sid)); try { st = alt ? statSync(alt) : null; } catch { st = null; } }
-    parts.push(`${e.sid}:${st ? 'present' : 'missing'}`);
+    try { st = path ? statSync(path) : null; } catch { st = null; }
+    if (!st && typeof locate === 'function') { const alt = locate(String(e.sid)); try { st = alt ? statSync(alt) : null; } catch { st = null; } if (st) path = alt; }
+    parts.push(`${e.sid}:${!st ? 'missing' : readableNow(path) ? 'present' : 'unreadable'}`);
   }
   return createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 12);
 }

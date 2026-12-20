@@ -107,7 +107,7 @@ export function retryReason(res, transcriptsRoot, stateOf = fileStateOf, locate 
   const unlisted = (m.unread || []).length < m.files - (m.inputs || []).length;
   if (unlisted && m.statesDigest && typeof statesDigestNow === 'function') {
     const now = statesDigestNow();
-    if (now && now !== m.statesDigest) return 'a transcript the mark does not list is now present or missing';
+    if (now && now !== m.statesDigest) return 'a transcript the mark does not list now looks different (appeared, went missing, or became readable)';
   }
   return '';
 }
