@@ -1127,7 +1127,7 @@ const telemetryCoverageCheck = {
   async run(ctx) {
     let result;
     try {
-      result = await telemetryCoverage({ days: ctx.days || 7, partialRatio: opt('coverage_partial_ratio', 0.5) });
+      result = await telemetryCoverage({ days: ctx.days || 7, partialRatio: opt('coverage_partial_ratio', 0.5), maxMs: ctx.coverageMaxMs });
     } catch (e) {
       return { status: 'skip', findings: [`coverage check failed: ${e.message}`] };
     }
@@ -1139,7 +1139,9 @@ const telemetryCoverageCheck = {
       findings.push(`transcripts ${result.scope.sentence}: ${unknown.length} day(s) unknown (may be undercounted)${unknown.length ? `: ${unknown.join(', ')}` : ''}`);
     }
     if (result.notRead && result.notRead.files > 0) findings.push(result.notRead.sentence);
-    return { status: bad.length || (result.notRead && result.notRead.files > 0) ? 'warn' : 'ok', findings, data: result };
+    // 0.36.22: days the time limit left unknown may hide a silent guard: not 'ok'.
+    const unknownDays = result.days.some((d) => d.status === 'unknown');
+    return { status: bad.length || unknownDays || (result.notRead && result.notRead.files > 0) ? 'warn' : 'ok', findings, data: result };
   },
 };
 

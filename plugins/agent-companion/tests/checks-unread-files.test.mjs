@@ -247,3 +247,17 @@ test('cache-ttl: a cap that leaves files out says what it left out and does not 
     assert.match(r.verdictBasis, /1 older file left out; 1 file not read/);
   } finally { cleanup(); }
 });
+
+test('coverage check: days left unknown by the time limit make the status warn, not ok', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const now = new Date();
+    const { root } = twoFiles(dir, now);
+    process.env.AGENT_COMPANION_TRANSCRIPTS_ROOT = root;
+    const { CHECKS } = await import('../scripts/checks.mjs');
+    const check = CHECKS.find((c) => c.id === 'telemetry-coverage');
+    const r = await check.run({ days: 7, coverageMaxMs: -1 });
+    assert.ok(r.data.days.some((d) => d.status === 'unknown'), 'the cut leaves days unknown');
+    assert.equal(r.status, 'warn');
+  } finally { delete process.env.AGENT_COMPANION_TRANSCRIPTS_ROOT; cleanup(); }
+});
