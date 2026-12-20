@@ -2279,19 +2279,29 @@ function createLease(ctx, {
       }
       if (done || !wait) return { units: rec.units, heavy: rec.heavy };
       if (ctx.now() - begin >= ctx.heavyMaxWaitMs) { // no unbounded wait: go on with one heavy worker
-        withAdmit(ctx, () => {
-          if (!admitStillOurs(ctx)) throw admitLostError(); // before rec changes: memory, heartbeat thread and file stay one
-          rec.heavy = want.heavy > 0 ? 1 : rec.heavy;
-          rec.units = want.units > 0 ? Math.max(rec.units, 1) : rec.units;
-          if (rec.units + rec.heavy === 0) rec.units = 1;
-          rec.heartbeatAt = ctx.now();
-          if (!existsSync(file) && existsSync(clearedFile)) return; // dropped from outside: leave it dropped
-          writeAtomic(ctx, file, rec);
-          heartbeat.setRecord(rec);
-        });
-        ctx.log(`ci-budget: waited ${Math.round((ctx.now() - begin) / 1000)} s for a heavy-lane slot; `
-          + `running the heavy files with one heavy worker anyway (CI_LOCAL_HEAVY_MAX_WAIT_MS=${ctx.heavyMaxWaitMs}).`);
-        return { units: rec.units, heavy: rec.heavy };
+        const before = { units: rec.units, heavy: rec.heavy, heartbeatAt: rec.heartbeatAt };
+        let forced = false;
+        try { // a lost lock or a transient read error here is handled as in the poll above: keep polling, timeoutMs still ends the wait
+          withAdmit(ctx, () => {
+            if (!admitStillOurs(ctx)) throw admitLostError(); // before rec changes: memory, heartbeat thread and file stay one
+            rec.heavy = want.heavy > 0 ? 1 : rec.heavy;
+            rec.units = want.units > 0 ? Math.max(rec.units, 1) : rec.units;
+            if (rec.units + rec.heavy === 0) rec.units = 1;
+            rec.heartbeatAt = ctx.now();
+            if (!existsSync(file) && existsSync(clearedFile)) return; // dropped from outside: leave it dropped
+            writeAtomic(ctx, file, rec);
+            heartbeat.setRecord(rec);
+          });
+          forced = true;
+        } catch (err) {
+          if (err.code !== 'EADMITLOST' && !isTransientFsError(err)) throw err;
+          Object.assign(rec, before); // the turn did not finish: the record stays what the file says
+        }
+        if (forced) {
+          ctx.log(`ci-budget: waited ${Math.round((ctx.now() - begin) / 1000)} s for a heavy-lane slot; `
+            + `running the heavy files with one heavy worker anyway (CI_LOCAL_HEAVY_MAX_WAIT_MS=${ctx.heavyMaxWaitMs}).`);
+          return { units: rec.units, heavy: rec.heavy };
+        }
       }
       if (ctx.now() - begin >= ctx.timeoutMs) {
         const e = new Error('ci-budget: timed out waiting for a heavy-lane slot');

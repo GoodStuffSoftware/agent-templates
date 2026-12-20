@@ -228,3 +228,62 @@ test('EACCES is transient on Windows only', () => {
   assert.equal(isTransientFsError(err, 'linux'), false);
   assert.equal(isTransientFsError({ code: 'EBUSY' }, 'linux'), true);
 });
+
+test('resize wait: the last-resort turn after the bound keeps polling on a transient error, and timeoutMs still ends the wait', () => {
+  const w = makeWorld({ cores: 64, budget: 16, heavyMax: 1 });
+  try {
+    const t0 = w.t; let thrown = 0; let armed = false;
+    const lock = join(w.dir, 'admit.lock');
+    const opts = {
+      ...w.opts, heavyMaxWaitMs: 10_000, timeoutMs: 60_000,
+      // from the bound on, the first two turns that hold the lock (the normal turn, then the last-resort turn) hit a busy file
+      now: () => {
+        if (armed && thrown < 2 && existsSync(lock)) { thrown += 1; const e = new Error('busy'); e.code = 'EBUSY'; throw e; }
+        return w.t;
+      },
+      sleep: (ms) => { w.t += ms; if (w.t - t0 >= 10_000) armed = true; },
+    };
+    const hog = acquire({ ...opts, kind: 'full', desired: 1 });
+    hog.resize({ units: 1, heavy: 1 });
+    const b = acquire({ ...opts, kind: 'full', desired: 1 });
+    const got = b.resize({ units: 1, heavy: 1 }, { wait: true });
+    assert.equal(thrown, 2, 'both turns hit the error');
+    assert.equal(got.heavy, 1, 'went on with one heavy worker after the bound');
+    assert.equal(w.leases().length, 2, 'the lease was not dropped');
+    assert.ok(w.leases().every((l) => l.heavy === 1));
+    assert.ok(!w.lines.some((l) => /went on without|goes on without the budget/.test(l)), 'no fail-open line');
+    b.release(); hog.release();
+  } finally { w.done(); }
+
+  const x = makeWorld({ cores: 64, budget: 16, heavyMax: 1 });
+  try {
+    const t0 = x.t;
+    const always = (f) => { const e = new Error('busy'); e.code = 'EBUSY'; throw e; };
+    let armed = false;
+    const lock = join(x.dir, 'admit.lock');
+    const opts = {
+      ...x.opts, heavyMaxWaitMs: 10_000, timeoutMs: 20_000,
+      now: () => { if (armed && existsSync(lock)) always(); return x.t; },
+      sleep: (ms) => { x.t += ms; if (x.t - t0 >= 10_000) armed = true; },
+    };
+    const hog = acquire({ ...opts, kind: 'full', desired: 1 });
+    hog.resize({ units: 1, heavy: 1 });
+    const b = acquire({ ...opts, kind: 'full', desired: 1 });
+    assert.throws(() => b.resize({ units: 1, heavy: 1 }, { wait: true }), (e) => e.code === 'EBUDGETTIMEOUT');
+    assert.ok(x.t - t0 <= 20_000 + 3_000, 'the wait ended near timeoutMs');
+  } finally { x.done(); }
+});
+
+test('old ledger: a live pid with a stale heartbeat does not count, one with a fresh heartbeat does', () => {
+  const w = makeWorld(); const old = makeWorld();
+  try {
+    const stale = fakePid(); const fresh = fakePid() + 1;
+    plant(w, old.dir, { pid: stale, ageMs: 600_000, hbAgeMs: 300_000 }); // beyond staleMs (90 s), inside the live ceiling
+    plant(w, old.dir, { pid: fresh, ageMs: 600_000, hbAgeMs: 5_000 });
+    plant(w, old.dir, { pid: fakePid() + 2, ageMs: 600_000, hbAgeMs: null }); // an old record and no heartbeat file: no proof
+    const ctx = ctxOf(w, { foreignDirs: [old.dir] });
+    assert.ok(ctx.isAlive(stale) && ctx.isAlive(fresh), 'both pids are alive');
+    const st = readState(ctx);
+    assert.deepEqual(st.leases.map((l) => l.pid), [fresh]);
+  } finally { w.done(); old.done(); }
+});
