@@ -4,7 +4,7 @@
 // directly or through other modules, a module that does. No JS guard can catch that abort, so this file is the guard:
 //   1. a static scan of every script in hooks/handlers.json (V8's own parse, tests/helpers/tla-graph.cjs): a script with a
 //      top-level-await module under it needs top-level await itself, or `isolate: "process"` on every one of its rows;
-//   2. fixture handlers with the safe shapes run through the dispatcher in threads mode, and the real session-delta rows too.
+//   2. fixture handlers with the safe shapes run through the dispatcher in threads mode, and the real standing-rules rows too.
 //   3. a stuck worker (a sync native call that outlives its row timeout) must not hold the dispatcher open: the reply arrives whole and
 //      the process ends right after it (forced exit, code 1); the in-flight marker is written and cleared; a marker left by a dispatcher
 //      that was killed becomes an `aborted` row on the next run; no dispatcher entry in hooks.json can turn that exit code into a block;
@@ -13,7 +13,7 @@
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, mkdtempSync, rmSync, cpSync, readdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, mkdtempSync, rmSync, cpSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -39,7 +39,7 @@ function violations(scanned) {
   return scanned
     .filter((s) => s.asyncDeps.length > 0 && !s.selfTla && !s.rows.every((r) => r.isolate === 'process'))
     .map((s) => `${s.script} has no top-level await of its own but imports ${s.asyncDeps.join(', ')}, which do: it aborts the hook dispatcher `
-      + 'in threads mode. Add a top-level await (`await null;`, with the comment session-delta.mjs has) or `"isolate": "process"` on its handlers.json rows.');
+      + 'in threads mode. Add a top-level await (`await null;`, with the comment standing-rules.mjs has) or `"isolate": "process"` on its handlers.json rows.');
 }
 
 // ---- 1. the static gate ----------------------------------------------------------------------------------------------------------
@@ -50,10 +50,10 @@ test('every script in hooks/handlers.json is safe to run in a worker thread', ()
   assert.deepEqual(violations(scanned), []);
 });
 
-test('the scan is not vacuous: session-delta.mjs is a script with top-level-await modules under it, and it has its own', () => {
-  const s = scan(HOOKS).find((x) => x.script === 'session-delta.mjs');
-  assert.ok(s, 'session-delta.mjs is in the registry');
-  assert.ok(s.asyncDeps.length > 0, 'it reaches a module with top-level await (lib/rules.mjs, lib/knowledge-hook-mode.mjs)');
+test('the scan is not vacuous: standing-rules.mjs is a script with top-level-await modules under it, and it has its own', () => {
+  const s = scan(HOOKS).find((x) => x.script === 'standing-rules.mjs');
+  assert.ok(s, 'standing-rules.mjs is in the registry');
+  assert.ok(s.asyncDeps.length > 0, 'it reaches a module with top-level await (lib/rules.mjs and others)');
   assert.equal(s.selfTla, true, 'its own top-level await is what keeps it safe in a worker');
 });
 
@@ -137,7 +137,7 @@ test('threads mode: the bare shape aborts the dispatcher (the bug the gate exist
   assert.ok([3, 134, 0x80000003, -2147483645].includes(r.status) || posixSignal, `expected the V8 abort (0x80000003, 3, 134, SIGABRT or SIGTRAP), got status ${r.status} signal ${r.signal}`);
 });
 
-// The real session-delta rows, run from a temp copy of the plugin (the handlers import ../scripts and read files beside hooks/, so
+// The real standing-rules rows, run from a temp copy of the plugin (the handlers import ../scripts and read files beside hooks/, so
 // the registry must sit in a hooks/ directory with the plugin around it). The real hooks/ directory is never written to: parallel
 // runs and a crash cannot leave a stray registry in the repo. Tests, benchmarks and evals are left out of the copy.
 let pluginCopy = null;
@@ -162,21 +162,20 @@ function realRegistry(ids) {
   return file;
 }
 
-test('threads mode: the real session-delta rows (SessionStart snapshot, UserPromptSubmit diff) exit 0 with outcome ok', () => {
+test('threads mode: the real standing-rules rows (SessionStart, UserPromptSubmit) exit 0 with outcome ok', () => {
   const fx = makeFixture();
   const sid = `test-dsafe-${process.pid}`;
-  const reg = realRegistry(['sessionstart.session-delta.snapshot', 'userpromptsubmit.session-delta.diff']);
+  const reg = realRegistry(['sessionstart.standing-rules.session-start', 'userpromptsubmit.standing-rules.user-prompt']);
   try {
     const env = { AGENT_COMPANION_STATE_DIR: fx.stateDir, AGENT_COMPANION_HOME_OVERRIDE: fx.dir };
-    const start = trace(reg, 'SessionStart', { session_id: sid, transcript_path: join(fx.dir, 'x.jsonl'), cwd: fx.dir, hook_event_name: 'SessionStart', source: 'startup', model: 'claude-sonnet-5-5' }, { group: 'start', env });
+    const start = trace(reg, 'SessionStart', { session_id: sid, transcript_path: join(fx.dir, 'x.jsonl'), cwd: fx.dir, hook_event_name: 'SessionStart', source: 'startup', model: 'claude-sonnet-5-5' }, { group: 'rules', env });
     assert.equal(start.status, 0, start.stderr + start.stdout.slice(0, 500));
     assert.equal(start.json.exit, 0);
-    assert.deepEqual(start.json.results.map((x) => [x.id, x.outcome]), [['sessionstart.session-delta.snapshot', 'ok']]);
-    assert.ok(existsSync(join(fx.stateDir, 'state', 'session-delta', `${sid}.json`)), 'the snapshot handler ran to its end');
+    assert.deepEqual(start.json.results.map((x) => [x.id, x.outcome]), [['sessionstart.standing-rules.session-start', 'ok']]);
     const prompt = trace(reg, 'UserPromptSubmit', { session_id: sid, transcript_path: join(fx.dir, 'x.jsonl'), cwd: fx.dir, hook_event_name: 'UserPromptSubmit', prompt: 'fix the failing test in src/a.js' }, { env });
     assert.equal(prompt.status, 0, prompt.stderr + prompt.stdout.slice(0, 500));
     assert.equal(prompt.json.exit, 0);
-    assert.deepEqual(prompt.json.results.map((x) => [x.id, x.outcome]), [['userpromptsubmit.session-delta.diff', 'ok']]);
+    assert.deepEqual(prompt.json.results.map((x) => [x.id, x.outcome]), [['userpromptsubmit.standing-rules.user-prompt', 'ok']]);
   } finally { fx.cleanup(); }
 });
 

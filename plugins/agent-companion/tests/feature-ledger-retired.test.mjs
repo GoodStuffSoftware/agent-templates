@@ -54,6 +54,11 @@ test('the retired memory line in a spawn brief is charged to memory_brief', () =
   assert.equal(attribute('spawn-guard.mjs', '[agent-companion: memory] user 7 here'), 'memory_brief');
 });
 
+test('the retired catch-up note in an old transcript is charged to session_signals', () => {
+  assert.equal(attribute(null, 'Three standing rules added since this session started: a, b, c'), 'session_signals');
+  assert.equal(attribute('scout-surface.mjs', 'New flags: release-watch'), 'session_signals');
+});
+
 const scanOf = (injections) => ({
   sessions: new Map([['s1', { proj: 'projA', mainUnits: 50, subUnits: 50 }]]), injections,
   totalUnits: 100, files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [],

@@ -1186,17 +1186,6 @@ Written by `hooks/window-check.mjs`, a PreToolUse check on Write and Edit. A row
 
 `resolved` can under-count: an Edit whose `old_string` is not found, or a Write that removes `child_process`, does not resolve. A Write or Edit of a file that was never flagged reads no state.
 
-#### `session-signals.jsonl`: the catch-up line
-
-Written by `hooks/session-delta.mjs` on UserPromptSubmit. `session_signals` has no holdout.
-
-| field | type | meaning |
-|---|---|---|
-| `session_id` | string | the session |
-| `kind` | string | the kind of signal surfaced |
-| `items` | number | signals in the line |
-| `chars` | number | characters injected (the cost side) |
-
 #### Changes to existing files
 
 - `resource-gate.jsonl` is unchanged. The gate's benefit is not read from it: the ledger reads the resource queue's `grants.jsonl` and counts only grants that were actually blocked (`limiting` non-empty and the total of `waitedBy` at least 1000 ms). `grants.jsonl` keeps 20 rotated generations of 512 KB each (about 40 days; it kept one before), so a 28-day window is covered; rotation is in `scripts/lib/resource-rules.mjs` (`appendRotatingJsonl`, `keep`). See docs/resource-queue.md.

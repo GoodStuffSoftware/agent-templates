@@ -145,7 +145,7 @@ export const REGISTRY = [
     saving: none('storage for code_index and lesson_recall'), benefit: null },
   // Safety: machine contention (out-of-memory and stalled runs); the benefit is heavy runs that waited for another one.
   { id: 'resource_gate', class: S, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'lease_tmp_*', 'stuck_holder_policy', 'live_capacity',
-      'capacity_per_agent_mb', 'capacity_headroom_gb', 'capacity_concurrency_threshold'],
+      'capacity_per_agent_mb', 'capacity_headroom_gb', 'capacity_concurrency_threshold', 'live_sessions', 'related_repos', 'overdue_worker_*'],
     hooks: [], guards: [], cost: 'inject', saving: null,
     benefit: src('heavy runs serialized behind another heavy run', 'grants.jsonl', 'resource_gate_serialized') },
   // 0.36.1: the line moved into the resource_gate session line (advisory-b); the option is a deprecated no-op.
@@ -155,8 +155,7 @@ export const REGISTRY = [
   { id: 'ladder_check', class: S, options: ['ladder_check'], hooks: ['ladder-check.mjs'], guards: [], cost: 'inject', saving: null,
     benefit: src('broken, missing or stale-copy ladders caught', 'telemetry/ladder-check.jsonl', 'ladder_caught') },
   // compact_window_drift_pct is read by the scout detector (scripts/detect.mjs) that signals a moved auto-compact window.
-  { id: 'scout_surface', class: T, options: ['scout_*', 'compact_window_drift_pct'], hooks: ['scout-surface.mjs'], guards: [], cost: 'inject', saving: none('findings surfaced'), benefit: null,
-    proposed: 'merge:session_signals' },
+  { id: 'scout_surface', class: T, options: ['scout_*', 'compact_window_drift_pct'], hooks: ['scout-surface.mjs'], guards: [], cost: 'inject', saving: none('findings surfaced'), benefit: null },
 
   // --- Safety: incidents prevented, never tokens -----------------------------------------------------------------
   { id: 'python_stdin_guard', class: S, options: ['python_stdin_guard'], hooks: [], guards: ['python-stdin'], cost: 'deny', saving: null, benefit: obs('blocked python-from-stdin runs') },
@@ -165,13 +164,13 @@ export const REGISTRY = [
   { id: 'push_delete_guard', class: S, options: [], hooks: [], guards: ['push-delete', 'plugin-uninstall'], cost: 'deny', saving: null, benefit: obs('blocked remote deletions') },
   { id: 'main_checkout_guard', class: S, options: ['main_checkout_*'], hooks: ['main-checkout-guard.mjs'], guards: ['main-checkout'], cost: 'inject+deny', saving: null,
     benefit: obs('blocked edits in the main checkout') },
-  { id: 'release_hold', class: S, options: ['release_watch*', 'catchup_note'], hooks: ['hold-message.mjs'], guards: ['release-hold'], cost: 'inject+deny', saving: null,
+  { id: 'release_hold', class: S, options: ['release_watch*'], hooks: ['hold-message.mjs'], guards: ['release-hold'], cost: 'inject+deny', saving: null,
     benefit: obs('release or install commands held') },
   { id: 'release_watch_flags_only', class: T, options: [], hooks: [], guards: [], cost: 'none', saving: null,
     benefit: obs('characters read per watch check (release-watch status: summary, --flags-only or --json instead of the full text), trending down') },
 
   // --- Telemetry (infrastructure: no prompt text, cost still reported) ------------------------------------------
-  { id: 'telemetry', class: T, options: ['telemetry_*', 'hook_timing_telemetry', 'hook_dispatch_mode', 'holdout_*'], hooks: ['telemetry-send.mjs', 'settings-journal.mjs', 'interrupt-event.mjs', 'dispatch.mjs'], guards: [],
+  { id: 'telemetry', class: T, options: ['telemetry_*', 'coverage_partial_ratio', 'cache_advisor_max_ms', 'hook_timing_telemetry', 'hook_dispatch_mode', 'holdout_*'], hooks: ['telemetry-send.mjs', 'settings-journal.mjs', 'interrupt-event.mjs', 'dispatch.mjs'], guards: [],
     cost: 'none', infrastructure: true, saving: none('measurement for the other features'), benefit: null },
 
   { id: 'feature_ledger', class: T, options: ['feature_ledger'], hooks: [], guards: [], cost: 'none', infrastructure: true, saving: none('measurement for the other features'), benefit: null },
@@ -180,10 +179,6 @@ export const REGISTRY = [
   // Safety: a stale plugin copy runs the wrong rules for days; the benefit is flagged stale sessions that then ran the installed version.
   { id: 'self_update', class: S, options: ['version_notice'], hooks: ['self-update.mjs'], guards: [], cost: 'inject', saving: null,
     benefit: src('stale-copy sessions flagged that then ran the installed version', 'telemetry/self-update.jsonl', 'self_update_recovered') },
-  // No holdout: the option named like the feature (session_signals) does not exist in the manifest, and holding out 'off' would
-  // flip live_sessions and overdue_worker_warning as well as the signals rows. It stays out of the default holdout_features list.
-  { id: 'session_signals', class: T, options: ['coverage_partial_ratio', 'cache_advisor_max_ms', 'live_sessions', 'related_repos', 'overdue_worker_*'], hooks: ['session-delta.mjs'], guards: [],
-    cost: 'inject', saving: hold('operator corrections per session and directive re-types, held-out vs control'), benefit: null },
   // Safety: the benefit is unpinned routine creates and updates that were denied.
   { id: 'routine_pins', class: S, options: ['routine_*', 'scheduled_task_worktree_guard', 'pinned_model_check'], hooks: ['cloud-routine-pin.mjs', 'routine-pin-check.mjs', 'routine-placement.mjs'], guards: [],
     cost: 'inject', saving: null, benefit: src('unpinned routine creates and updates denied', 'telemetry/denials.jsonl', 'routine_pin_denied') },
@@ -230,6 +225,7 @@ export const RETIRED_FEATURES = [
   { id: 'redo_alert', since: '0.36.22', hooks: [] }, // no hook of its own: its note is found by the 'third attempt at this task' text in feature-ledger-lib.mjs
   { id: 'writer_split', since: '0.36.22', hooks: [] }, // no hook of its own: its warning and line-range map are found by their text in feature-ledger-lib.mjs
   { id: 'memory_brief', since: '0.36.22', hooks: [] }, // no hook of its own: its spawn-brief memory line is found by the [agent-companion: memory text in feature-ledger-lib.mjs
+  { id: 'session_signals', since: '0.36.22', hooks: ['session-delta.mjs'] }, // the catch-up note: its 'added since this session' and 'New flags: ' lines are found by their text in feature-ledger-lib.mjs
   { id: 'code_graph', since: '0.36.21', hooks: [] }, // no hook of its own: its nudge text is found by the [code-graph] marker in feature-ledger-lib.mjs
 ];
 

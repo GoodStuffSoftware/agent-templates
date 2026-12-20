@@ -118,7 +118,7 @@ test('every default holdout_features id is a registry entry with a holdout whose
     assert.equal(e.class, 'token', `${id}: safety entries never carry a holdout`);
   }
   assert.deepEqual(registryProblems(REGISTRY, { defaults }), [], 'no holdout mode equals its option default');
-  for (const id of ['session_signals', 'plan_allowance']) assert.ok(!list.includes(id), `${id} has no holdout`);
+  for (const id of ['plan_allowance']) assert.ok(!list.includes(id), `${id} has no holdout`);
   assert.deepEqual(REGISTRY.filter((x) => x.holdout && !list.includes(x.id)).map((x) => x.id), [], 'every registry holdout is in the default list');
 });
 
