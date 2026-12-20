@@ -51,12 +51,13 @@ test('the retired writer-split warning and its line-range map are charged to wri
 
 test('the retired memory line in a spawn brief is charged to memory_brief', () => {
   assert.equal(attribute(null, '[agent-companion: memory] user 7 here, 1 elsewhere'), 'memory_brief');
-  assert.equal(attribute('spawn-guard.mjs', '[agent-companion: memory] user 7 here'), 'memory_brief');
+  // spawn-guard.mjs still owns a live feature, so its hook wins over the text marker (as on 0.36.21); only a hook-less line is charged to memory_brief
+  assert.equal(attribute('spawn-guard.mjs', '[agent-companion: memory] user 7 here'), 'spawn_guard');
 });
 
 test('the retired catch-up note in an old transcript is charged to session_signals', () => {
   assert.equal(attribute(null, 'Three standing rules added since this session started: a, b, c'), 'session_signals');
-  assert.equal(attribute('scout-surface.mjs', 'New flags: release-watch'), 'session_signals');
+  assert.equal(attribute('session-delta.mjs', 'New flags: release-watch'), 'session_signals');
 });
 
 test('the retired read-budget nudge and refusal text is charged to read_budget; the outline text stays read_dedupe', () => {
