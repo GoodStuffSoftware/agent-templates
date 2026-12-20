@@ -2,13 +2,20 @@
 // resumes the job's processes, keeps a small side file for the page, and notes the job's card use at the end.
 //
 //   createGpuRun({dir, leaseId, key, declared, needMb, readCard, ownProcesses, suspend, resume, freeRamMb, cfg, now,
-//                 setTimer, clearTimer, log, onUndeclared, excludePids, queuePids}) -> {start(), stop({ending}), state()}
+//                 setTimer, clearTimer, log, onUndeclared, excludePids, queuePids}) -> {start(), stop({ending}), thaw(), state()}
 //
 // Every outside contact is injected, so the whole thing runs on a fake clock in tests:
 //   readCard({maxAgeMs})  async -> the shared sample {cur, prev} (gpu-card.mjs takeSample), or null; may throw
 //   ownProcesses()        sync or async -> [{pid, start}] every process of the job now (the job object's list, else the tree)
 //   suspend(entries) / resume(entries)   async -> [{pid, result}] as win-proc.mjs gives (suspended | resumed | gone |
-//                         other_start | no_rights | failed | refused | bad_entry), or null when the helper did not answer
+//                         other_start | no_rights | failed | refused | bad_entry), or null when the helper did not answer.
+//                         resume may be a list of such functions, tried in order: the next one gets the entries the one
+//                         before did not answer for or failed on (the running helper, then a one-shot helper)
+// Time limits: a contact that does not answer counts as failed after cfg.callMs (10 s; cfg.pauseCallMs, 20 s, for suspend
+// and resume) and the next step runs, so stop() and thaw() always return. A suspend with no answer, or an entry without a
+// row, is treated as possibly frozen: it is listed and resumed. A late answer that says "suspended" is listed again.
+// thaw() resumes whatever this code froze and has not resumed yet, also after stop({ending: true}); never throws; says how many
+// are still frozen: {frozen, resumed}. Call it again when frozen is not 0.
 //   freeRamMb()           sync or async -> free RAM in MB, or null
 //   now()                 -> epoch ms;  setTimer(fn, ms) -> handle (unref'd here);  clearTimer(handle);  log(text)
 //   onUndeclared({memMb}) called once when the job holds 1 GB or more on the card without the gpu slot
@@ -29,13 +36,15 @@ export const GPU_RUN_DEFAULTS = Object.freeze({
   writeEveryMs: 60_000, // the side file is written on a change, and otherwise at most this often
   retryPauseMs: 60_000, // after a partly failed pause: the next try is this far away at the earliest
   rounds: 3, // listing rounds for a pause (a child may start while we suspend)
+  callMs: 10_000, // an outside contact (card, process list, free RAM, queue pids) that does not answer counts as failed after this
+  pauseCallMs: 20_000, // the same for suspend and resume
   usedMb: USED_CARD_MB,
 });
 
 export const sideFile = (dir, leaseId) => path.join(dir, `lease-${leaseId}.gpu`);
 
 const FAIL_SUSPEND = new Set(['no_rights', 'failed', 'bad_entry']);
-const GONE = new Set(['gone', 'other_start']);
+const RESUMED = new Set(['resumed', 'gone', 'other_start']); // a resume that is done: the process is going or gone
 const idOf = (e) => `${e.pid}:${e.start ?? ''}`;
 const startsAlike = (a, b) => a == null || b == null || Math.abs(a - b) <= 2000;
 
@@ -57,6 +66,8 @@ export function createGpuRun(opts = {}) {
   let timer = null;
   let started = false;
   let stopped = false;
+  let stopEnding = false;
+  const leave = new Set(); // entries refused by a suspend: paused by someone else, never ours to touch
   let chain = Promise.resolve();
   let paused = []; // entries we suspended and have not resumed, in the order suspended
   let frozenSince = null;
@@ -104,37 +115,84 @@ export function createGpuRun(opts = {}) {
 
   // ---- pausing and resuming ------------------------------------------------
 
+  /** One outside contact with a time limit: its value, or null when it threw, answered null or did not answer in time.
+   *  onLate(value) runs when an answer comes after the limit. */
+  function bounded(what, fn, ms, onLate) {
+    return new Promise((resolve) => {
+      let done = false;
+      let h = null;
+      const finish = (v) => { if (done) return false; done = true; try { if (h) clearTimer(h); } catch { /* gone */ } resolve(v); return true; };
+      try {
+        h = setTimer(() => { if (finish(null)) sayOnce(failText(`${what} (no answer within ${Math.round(ms / 1000)} s)`, null)); }, ms);
+        h?.unref?.();
+      } catch { h = null; }
+      let p;
+      try { p = Promise.resolve(fn()); } catch (err) { if (finish(null)) sayOnce(failText(what, err)); return; }
+      p.then(
+        (v) => { if (!finish(v ?? null) && onLate) { try { onLate(v); } catch { /* none */ } } },
+        (err) => { if (finish(null)) sayOnce(failText(what, err)); },
+      );
+    });
+  }
+
   async function listJob() {
-    let list;
-    try { list = await o.ownProcesses(); } catch (err) { sayOnce(failText('the job\'s processes could not be listed', err)); return null; }
+    if (typeof o.ownProcesses !== 'function') return null;
+    const list = await bounded('the job\'s processes could not be listed', () => o.ownProcesses(), c.callMs);
     if (!Array.isArray(list)) return null;
     return list.filter((e) => e && Number.isInteger(e.pid) && e.pid > 4 && !exclude.has(e.pid));
   }
 
   function markFrozen(t) { if (paused.length && frozenSince === null) frozenSince = t; }
   function markThawed(t) { if (!paused.length && frozenSince !== null) { frozenMs += Math.max(0, t - frozenSince); frozenSince = null; } }
+  function addPaused(e) { if (!paused.some((x) => idOf(x) === idOf(e))) paused.push(e); }
 
-  /** Suspend the job. True when nothing failed; on a failure what was paused is resumed and false is returned. */
+  // A suspend that answers after its limit: what it froze is listed again (an earlier resume may have found nothing to resume).
+  function lateSuspend(fresh, rows) {
+    if (!Array.isArray(rows)) return;
+    fresh.forEach((e, i) => { if (rows[i]?.result === 'suspended') addPaused(e); });
+    markFrozen(now());
+    if (stopped && !stopEnding && paused.length) chain = chain.then(() => resumeJob()).catch(() => {});
+  }
+
+  /**
+   * One suspend call for the entries. Every entry the answer does not cover is treated as possibly frozen: it is listed.
+   * Returns {failed, got, unanswered}: unanswered = the entries to resume right away (all of them when there was no answer).
+   */
+  async function suspendBatch(fresh) {
+    const rows = await bounded('the pause failed', () => o.suspend(fresh), c.pauseCallMs, (late) => lateSuspend(fresh, late));
+    if (!Array.isArray(rows)) {
+      fresh.forEach(addPaused);
+      markFrozen(now());
+      return { failed: true, got: 0, unanswered: fresh };
+    }
+    let failed = false;
+    let got = 0;
+    const unanswered = [];
+    fresh.forEach((e, i) => {
+      const r = rows[i]?.result;
+      if (r === 'suspended') { addPaused(e); got += 1; } else if (r === 'refused') leave.add(idOf(e)); // someone else's pause: not ours to resume
+      else if (!r) { addPaused(e); unanswered.push(e); failed = true; } else if (FAIL_SUSPEND.has(r)) failed = true;
+    });
+    markFrozen(now());
+    return { failed, got, unanswered };
+  }
+
+  /** Suspend the job. True when something was paused and nothing failed; otherwise what was paused is resumed and false is returned. */
   async function pauseJob() {
     const seen = new Set(paused.map(idOf));
     let failed = false;
+    let got = 0;
     for (let round = 0; round < c.rounds; round++) {
       const list = await listJob();
       if (list === null) { failed = true; break; }
-      const fresh = list.filter((e) => !seen.has(idOf(e)));
+      const fresh = list.filter((e) => !seen.has(idOf(e)) && !leave.has(idOf(e)));
       if (!fresh.length) break;
       for (const e of fresh) seen.add(idOf(e));
-      let rows = null;
-      try { rows = await o.suspend(fresh); } catch (err) { sayOnce(failText('the pause failed', err)); }
-      if (!Array.isArray(rows)) { failed = true; break; }
-      fresh.forEach((e, i) => {
-        const r = rows[i]?.result;
-        if (r === 'suspended') paused.push(e);
-        else if (!r || FAIL_SUSPEND.has(r)) failed = true; // refused: already suspended by someone else, not ours to resume
-      });
-      markFrozen(now());
-      if (failed) break;
+      const r = await suspendBatch(fresh);
+      got += r.got;
+      if (r.failed) { failed = true; break; }
     }
+    if (!failed && got === 0 && !paused.length) { failed = true; sayOnce(failText('a pause suspended nothing', null)); }
     if (failed) {
       await resumeJob();
       return false;
@@ -142,25 +200,53 @@ export function createGpuRun(opts = {}) {
     return true;
   }
 
-  /** Resume what is paused, last first. What cannot be resumed stays on the list and is tried again at the next reading. */
+  /** While paused: a process of the job that is new since the pause is suspended too. A failure leaves the job paused as it is. */
+  async function topUp(list) {
+    const fresh = list.filter((e) => !paused.some((x) => idOf(x) === idOf(e)) && !leave.has(idOf(e)));
+    if (!fresh.length) return;
+    const r = await suspendBatch(fresh);
+    if (r.unanswered.length) await resumeSome(r.unanswered);
+    if (r.failed) sayOnce(failText('a new process of the paused job could not be paused', null));
+  }
+
+  /** The results of resuming the entries, one per entry (null = no answer), trying each resume function for what the one before missed. */
+  async function resumeRows(entries) {
+    const fns = (Array.isArray(o.resume) ? o.resume : [o.resume]).filter((f) => typeof f === 'function');
+    const result = new Array(entries.length).fill(null);
+    let todo = entries.map((_, i) => i);
+    for (const fn of fns) {
+      if (!todo.length) break;
+      const sub = todo.map((i) => entries[i]);
+      const rows = await bounded('the resume failed', () => fn(sub), c.pauseCallMs);
+      const next = [];
+      todo.forEach((idx, j) => {
+        const r = Array.isArray(rows) ? rows[j]?.result : null;
+        if (r) result[idx] = r;
+        if (!RESUMED.has(r)) next.push(idx);
+      });
+      todo = next;
+    }
+    if (!fns.length) sayOnce(failText('there is no way to resume', null));
+    return result;
+  }
+
+  /** Resume these entries, last first. What cannot be resumed stays on the list and is tried again at the next reading. */
+  async function resumeSome(entries) {
+    const order = [...entries].reverse();
+    const rows = await resumeRows(order);
+    const done = new Set(order.filter((e, i) => RESUMED.has(rows[i])).map(idOf));
+    paused = paused.filter((e) => !done.has(idOf(e)));
+    markThawed(now());
+    return rows;
+  }
+
   async function resumeJob() {
     if (!paused.length) return true;
-    const order = [...paused].reverse();
-    let rows = null;
-    try { rows = await o.resume(order); } catch (err) { sayOnce(failText('the resume failed', err)); }
-    if (Array.isArray(rows)) {
-      const keep = new Set();
-      order.forEach((e, i) => {
-        const r = rows[i]?.result;
-        if (r === 'resumed' || GONE.has(r)) return;
-        keep.add(idOf(e));
-      });
-      paused = paused.filter((e) => keep.has(idOf(e)));
-    }
-    markThawed(now());
+    await resumeSome([...paused]);
     if (paused.length) sayOnce(failText('the job could not be resumed yet', null));
     return paused.length === 0;
   }
+
 
   // ---- one reading ----------------------------------------------------------
 
@@ -179,9 +265,10 @@ export function createGpuRun(opts = {}) {
     if (stopped) return;
     const t = now();
     let sample = null;
-    try { sample = await o.readCard({ maxAgeMs: fastPace() ? c.maxAgeMs : c.slowMs }); } catch (err) { sayOnce(failText('the graphics card could not be read', err)); }
+    if (typeof o.readCard === 'function') sample = await bounded('the graphics card could not be read', () => o.readCard({ maxAgeMs: fastPace() ? c.maxAgeMs : c.slowMs }), c.callMs);
     if (!sample?.cur) sample = null;
-    const entries = (await listJob()) ?? [];
+    const listed = await listJob();
+    const entries = listed ?? [];
     let outside = 'unknown';
     let fit = null;
     if (sample) {
@@ -190,18 +277,18 @@ export function createGpuRun(opts = {}) {
       memMb = ownMemoryMb(sample, entries);
       peakMb = Math.max(peakMb, memMb);
       let queue = [];
-      try { queue = typeof o.queuePids === 'function' ? (o.queuePids() || []) : []; } catch { queue = []; }
+      if (typeof o.queuePids === 'function') { const q = await bounded('the queue jobs could not be listed', () => o.queuePids(), c.callMs); queue = Array.isArray(q) ? q : []; }
       outside = outsideUser(sample, { ownPids: [...entries.map((e) => e.pid), ...queue], cfg: c, now: t });
       const need = Math.max(needMb, peakMb);
       const missing = need > 0 ? Math.max(1, need - memMb) : undefined; // memory the job still holds on the card is not missing
-      fit = fitsCard(sample, missing, c, t).fits;
+      fit = fitsCard(sample, missing, c, t, { ownPids: entries.map((e) => e.pid) }).fits;
     }
     if (!declared && !undeclared && memMb >= c.usedMb) {
       undeclared = true;
       try { if (typeof o.onUndeclared === 'function') o.onUndeclared({ memMb: Math.round(memMb) }); } catch (err) { sayOnce(failText('the undeclared-use note failed', err)); }
     }
     let ramFreeMb;
-    try { const v = typeof o.freeRamMb === 'function' ? await o.freeRamMb() : undefined; ramFreeMb = typeof v === 'number' ? v : undefined; } catch { ramFreeMb = undefined; }
+    if (typeof o.freeRamMb === 'function') { const v = await bounded('the free RAM could not be read', () => o.freeRamMb(), c.callMs); ramFreeMb = typeof v === 'number' ? v : undefined; }
 
     const res = yieldStep(ys, {
       now: t, outside, fits: fit, ramFreeMb, jobMemMb: ys.phase === 'paused' ? Math.max(peakMb, memMb) : memMb, jobEnded: false,
@@ -220,6 +307,8 @@ export function createGpuRun(opts = {}) {
       if (await resumeJob()) say(`gpu run: ${res.text}`);
     } else if (paused.length && ys.phase === 'running') {
       await resumeJob(); // an earlier resume failed: again at every reading
+    } else if (ys.phase === 'paused' && listed) {
+      await topUp(listed); // a process new since the pause is paused too
     }
     writeSide();
   }
@@ -259,6 +348,7 @@ export function createGpuRun(opts = {}) {
     async stop({ ending = false } = {}) {
       try {
         stopped = true;
+        stopEnding = !!ending;
         if (timer !== null) { try { clearTimer(timer); } catch { /* gone */ } timer = null; }
         await chain.catch(() => {});
         if (!ending && paused.length) { if (!(await resumeJob())) await resumeJob(); }
@@ -268,6 +358,16 @@ export function createGpuRun(opts = {}) {
         if (o.key && o.dir && readings > 0 && (declared || peakMb >= c.usedMb || onRecord)) noteGpuRun(o.dir, o.key, { memMb: Math.round(peakMb), at: now() });
       } catch (err) { sayOnce(failText('stop failed', err)); }
       return snapshot();
+    },
+    /** Resume whatever this code froze and has not resumed yet, also after stop({ending: true}). Never throws: {frozen, resumed}. */
+    thaw() {
+      const job = chain.then(async () => {
+        const before = paused.length;
+        try { await resumeJob(); writeSide(true); } catch (err) { sayOnce(failText('thaw failed', err)); }
+        return { frozen: paused.length, resumed: Math.max(0, before - paused.length) };
+      }).catch(() => ({ frozen: paused.length, resumed: 0 }));
+      chain = job.then(() => {});
+      return job;
     },
     state() {
       try { return snapshot(); } catch { return { phase: 'running', stopped }; }

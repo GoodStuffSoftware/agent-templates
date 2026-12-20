@@ -271,3 +271,46 @@ test('writeSample is atomic text: the file holds version 1, the newest and the o
   assert.equal(text.prev.at, pair.prev.at);
   assert.equal(writeSample(join(dir, GPU_SAMPLE_FILE, 'inside-a-file'), pair), false);
 });
+
+// ---- a job must not wait for memory that no waiting can free -------------------------------------------------------
+
+const cardOf = (procs, usedGb = 15.5) => ({ cur: reading({ at: NOW, totalGb: 16, usedGb, procs }), prev: null });
+const need155 = 15.5 * 1024;
+
+test('fit test: a job needing 15.5 GB of 16 GB, with only the desktop and its own processes on the card, starts tight', () => {
+  const s = cardOf([proc(300, 'dwm.exe', { memMb: 1500 }), proc(7001, 'job.exe', { memMb: 14000 })]);
+  assert.equal(fits(s, need155, undefined, NOW).fits, false, 'without ownPids the old rule holds');
+  const r = fits(s, need155, undefined, NOW, { ownPids: [7001] });
+  assert.equal(r.fits, true);
+  assert.equal(r.tight, true);
+  assert.match(r.reason, /no other program holds 1 GB or more/);
+  assert.equal(fits(s, need155, undefined, NOW, { ownPids: [] }).tight, true, 'the desktop never holds a job back');
+});
+
+test('fit test: an idle program that could go away and holds 1 GB or more still holds the job back; one under 1 GB does not', () => {
+  const idle = cardOf([proc(300, 'dwm.exe', { memMb: 1500 }), proc(7001, 'job.exe', { memMb: 4000 }), proc(8001, 'bigapp.exe', { memMb: 10000 })]);
+  const a = fits(idle, need155, undefined, NOW, { ownPids: [7001] });
+  assert.equal(a.fits, false);
+  assert.equal(a.tight, undefined);
+  assert.match(a.reason, /^only /);
+  const edge = (mb) => cardOf([proc(300, 'dwm.exe', { memMb: 1500 }), proc(7001, 'job.exe', { memMb: 13000 }), proc(8001, 'bigapp.exe', { memMb: mb })]);
+  assert.equal(fits(edge(1024), need155, undefined, NOW, { ownPids: [7001] }).fits, false, '1024 MB holds');
+  assert.equal(fits(edge(1023), need155, undefined, NOW, { ownPids: [7001] }).tight, true, 'under 1024 MB does not');
+  assert.equal(fits(edge(1024), need155, { holdMb: 2048 }, NOW, { ownPids: [7001] }).tight, true, 'the limit is a setting');
+});
+
+test('fit test: another queue job (not in ownPids) counts as holding the card; a program with no memory figure does not', () => {
+  const s = cardOf([proc(300, 'dwm.exe', { memMb: 1500 }), proc(7001, 'job.exe', { memMb: 9000 }), proc(7002, 'python.exe', { memMb: 5000 })]);
+  assert.equal(fits(s, need155, undefined, NOW, { ownPids: [7001] }).fits, false);
+  assert.equal(fits(s, need155, undefined, NOW, { ownPids: [7001, 7002] }).tight, true);
+  const odd = cardOf([proc(300, 'dwm.exe', { memMb: 1500 }), proc(7001, 'job.exe', { memMb: 14000 }), proc(8001, 'bigapp.exe', { memMb: null })]);
+  assert.equal(fits(odd, need155, undefined, NOW, { ownPids: [7001] }).tight, true);
+});
+
+test('fit test: when the memory is free, the result is plain true without tight; an unreadable card stays null', () => {
+  const free = cardOf([proc(300, 'dwm.exe', { memMb: 1500 })], 1.5);
+  const r = fits(free, 4096, undefined, NOW, { ownPids: [] });
+  assert.equal(r.fits, true);
+  assert.equal(r.tight, undefined);
+  assert.equal(fits({ cur: null }, 4096, undefined, NOW, { ownPids: [] }).fits, null);
+});

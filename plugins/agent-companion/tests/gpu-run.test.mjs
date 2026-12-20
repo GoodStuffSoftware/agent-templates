@@ -399,7 +399,7 @@ test('stop() waits for a reading in progress, which then does nothing', async ()
   let calls = 0;
   r.run = createGpuRun({ ...r.base, readCard: async (a) => { calls += 1; await gate; return inner(a); } });
   r.run.start();
-  await r.clock.advance(10 * MIN); // the first reading is stuck: no second step starts meanwhile
+  await r.clock.advance(25 * S); // the first reading is stuck, and still inside its time limit: no second step starts meanwhile
   assert.equal(calls, 1);
   let done = false;
   const stopping = r.run.stop().then(() => { done = true; });
@@ -589,4 +589,219 @@ test('side file: a folder that cannot be written is logged once and does not hur
   await r.clock.advance(2 * MIN);
   assert.equal(r.logs.filter((l) => /side file/.test(l)).length, 1);
   await r.run.stop();
+});
+
+// ---- time limits, unanswered contacts, new processes, thaw, several resume helpers (review fixes) ------------------------
+
+const hang = () => new Promise(() => {});
+// A run built from the rig with some of its contacts replaced, started and run to the third reading.
+async function custom(over, ms = 40 * S) {
+  const r = rig();
+  r.run = createGpuRun({ ...r.base, ...(typeof over === 'function' ? over(r) : over) });
+  r.run.start();
+  await r.clock.advance(ms);
+  return r;
+}
+
+test('time limit: a card reading that never answers counts as failed after 10 s, and the next reading runs', async () => {
+  let calls = 0;
+  const r = await custom({ readCard: () => { calls += 1; return hang(); } }, 65 * S);
+  assert.ok(calls >= 3, `readings tried: ${calls}`); // 20 s, 40 s, 60 s
+  assert.ok(r.logs.some((l) => /no answer within 10 s/.test(l)));
+  assert.equal(r.run.state().phase, 'running');
+});
+
+test('time limit: a process list, a queue list and a RAM reading that never answer do not stop the readings', async () => {
+  const r = await custom({ ownProcesses: hang, queuePids: hang, freeRamMb: hang }, 3 * MIN);
+  assert.ok(r.run.state().readings >= 3, `readings: ${r.run.state().readings}`);
+  const q = await custom({ queuePids: hang, freeRamMb: hang }, 3 * MIN);
+  assert.ok(q.run.state().readings >= 3, `readings: ${q.run.state().readings}`);
+});
+
+test('time limit: stop() returns even when the resume never answers, and says how many are still frozen', async () => {
+  const r = await custom({ resume: hang });
+  assert.equal(r.run.state().phase, 'paused');
+  let done = false;
+  const stopping = r.run.stop().then((st) => { done = true; return st; });
+  await r.clock.advance(60 * S); // two tries of 20 s each
+  assert.equal(done, true);
+  assert.equal((await stopping).suspended, 2);
+});
+
+test('time limit: stop() returns when the card reading in progress never answers', async () => {
+  const r = await custom({ readCard: hang }, 25 * S);
+  let done = false;
+  const stopping = r.run.stop().then(() => { done = true; });
+  await r.clock.advance(15 * S);
+  assert.equal(done, true);
+  await stopping;
+});
+
+test('a suspend with no answer in time: every entry counts as possibly frozen and is resumed; a late "suspended" is resumed too', async () => {
+  const r = await custom((x) => ({
+    suspend: (entries) => new Promise((res) => { x.clock.setTimer(() => res(x.w.suspend(entries)), 30 * S); }),
+  }), 41 * S);
+  r.w.others = []; // the game leaves, so no second pause starts
+  await r.clock.advance(19 * S + 1000); // 60 s: the limit of 20 s has passed
+  assert.deepEqual(r.w.calls.resume[0].pids, [101, 100]);
+  assert.equal(r.run.state().phase, 'running');
+  await r.clock.advance(3 * MIN); // the late answer at 70 s froze both after that resume
+  assert.equal(r.w.suspended.size, 0);
+  assert.equal(r.run.state().suspended, 0);
+  assert.ok(r.w.calls.resume.length >= 2);
+});
+
+test('a pause that suspended nothing (all gone) is a failed pause, not a paused job', async () => {
+  const r = rig();
+  r.w.suspendResult = () => 'gone';
+  r.run.start();
+  await r.clock.advance(40 * S);
+  assert.equal(r.w.calls.suspend.length, 1);
+  assert.equal(r.run.state().phase, 'running');
+  assert.equal(r.run.state().suspended, 0);
+  assert.match(r.run.state().text, /could not be paused/);
+  await r.clock.advance(40 * S);
+  assert.equal(r.w.calls.suspend.length, 1, 'the next try is 60 s away');
+});
+
+test('a pause that finds an empty list is a failed pause, not a paused job', async () => {
+  let lastReads = -1;
+  let n = 0;
+  const r = await custom((x) => ({
+    ownProcesses: async () => { // the third reading lists the job, and the pause then finds nobody left
+      const reads = x.w.calls.read.length;
+      if (reads !== lastReads) { lastReads = reads; n = 0; }
+      n += 1;
+      return reads >= 3 && n >= 2 ? [...x.w.wrapper] : [...x.w.job, ...x.w.wrapper];
+    },
+  }));
+  assert.equal(r.w.calls.suspend.length, 0);
+  assert.equal(r.run.state().phase, 'running');
+  assert.match(r.run.state().text, /could not be paused/);
+});
+
+test('while paused, a process new since the pause is suspended too at the next reading, once', async () => {
+  const r = await pausedRig();
+  r.w.job.push({ pid: 102, start: 1002 });
+  r.w.jobMb[102] = 300;
+  await r.clock.advance(10 * S);
+  assert.deepEqual(r.w.calls.suspend.at(-1).pids, [102]);
+  assert.equal(r.run.state().suspended, 3);
+  assert.equal(r.run.state().phase, 'paused');
+  const n = r.w.calls.suspend.length;
+  await r.clock.advance(20 * S);
+  assert.equal(r.w.calls.suspend.length, n);
+});
+
+test('while paused, a new process that cannot be suspended leaves the job paused as it is and is tried again', async () => {
+  const r = await pausedRig();
+  r.w.job.push({ pid: 103, start: 1003 });
+  r.w.suspendResult = (e) => (e.pid === 103 ? 'failed' : 'suspended');
+  const n = r.w.calls.suspend.length;
+  await r.clock.advance(30 * S);
+  assert.equal(r.w.calls.suspend.length, n + 3);
+  assert.deepEqual(r.w.calls.suspend.at(-1).pids, [103]);
+  assert.equal(r.w.calls.resume.length, 0);
+  assert.equal(r.run.state().phase, 'paused');
+  assert.equal(r.run.state().suspended, 2);
+  r.w.suspendResult = null;
+  await r.clock.advance(10 * S);
+  assert.equal(r.run.state().suspended, 3);
+});
+
+test('while paused, a new process whose suspend gets no answer is resumed alone; the rest stay paused', async () => {
+  const r = rig();
+  let silent = false;
+  r.run = createGpuRun({ ...r.base, suspend: (e) => (silent ? Promise.resolve(null) : r.w.suspend(e)) });
+  r.run.start();
+  await r.clock.advance(40 * S);
+  assert.equal(r.run.state().phase, 'paused');
+  silent = true;
+  r.w.job.push({ pid: 104, start: 1004 });
+  await r.clock.advance(10 * S);
+  assert.deepEqual(r.w.calls.resume.at(-1).pids, [104]);
+  assert.equal(r.run.state().phase, 'paused');
+  assert.equal(r.run.state().suspended, 2);
+  assert.deepEqual([...r.w.suspended].sort(), [100, 101]);
+});
+
+test('thaw(): resumes what is still frozen after stop({ending}), more than once, and says how many are left', async () => {
+  const r = await pausedRig();
+  await r.run.stop({ ending: true });
+  assert.equal(r.run.state().suspended, 2);
+  const a = await r.run.thaw();
+  assert.deepEqual(a, { frozen: 0, resumed: 2 });
+  assert.equal(r.w.suspended.size, 0);
+  assert.equal(r.side().phase, 'running');
+  assert.deepEqual(await r.run.thaw(), { frozen: 0, resumed: 0 });
+});
+
+test('thaw(): a resume that fails or never answers leaves them counted as frozen, and a later thaw finishes', async () => {
+  const r = await pausedRig();
+  await r.run.stop({ ending: true });
+  r.w.resumeResult = () => 'failed';
+  assert.deepEqual(await r.run.thaw(), { frozen: 2, resumed: 0 });
+  r.w.resumeResult = null;
+  assert.deepEqual(await r.run.thaw(), { frozen: 0, resumed: 2 });
+
+  const h = await custom({ resume: hang });
+  await h.run.stop({ ending: true });
+  let out = null;
+  const waiting = h.run.thaw().then((x) => { out = x; });
+  await h.clock.advance(25 * S);
+  await waiting;
+  assert.deepEqual(out, { frozen: 2, resumed: 0 });
+});
+
+test('thaw(): never throws, whatever the resume does, and works on a run that never paused', async () => {
+  const r = await custom({ resume: () => { throw new Error('boom'); } });
+  await r.run.stop({ ending: true });
+  assert.equal((await r.run.thaw()).frozen, 2);
+  const q = createGpuRun({});
+  assert.deepEqual(await q.thaw(), { frozen: 0, resumed: 0 });
+  const idle = rig();
+  assert.deepEqual(await idle.run.thaw(), { frozen: 0, resumed: 0 });
+});
+
+test('resume as a list: the next function gets what the one before did not answer for or failed on', async () => {
+  const first = [];
+  const second = [];
+  const r = await custom((x) => ({
+    resume: [
+      async (entries) => { first.push(entries.map((e) => e.pid)); return first.length === 1 ? null : entries.map((e) => ({ pid: e.pid, result: e.pid === 100 ? 'failed' : 'resumed' })); },
+      async (entries) => { second.push(entries.map((e) => e.pid)); return x.w.resume(entries); },
+    ],
+  }));
+  r.w.others = [];
+  r.w.evict();
+  await r.clock.advance(3 * MIN);
+  assert.equal(r.run.state().phase, 'running');
+  assert.deepEqual(first[0], [101, 100]);
+  assert.deepEqual(second[0], [101, 100], 'no answer: all go on to the next');
+  assert.equal(r.w.suspended.size, 0);
+
+  const a = [];
+  const b = [];
+  const q = await custom((x) => ({
+    resume: [
+      async (entries) => { a.push(entries.map((e) => e.pid)); return entries.map((e) => ({ pid: e.pid, result: e.pid === 100 ? 'failed' : 'resumed' })); },
+      async (entries) => { b.push(entries.map((e) => e.pid)); return x.w.resume(entries); },
+    ],
+  }));
+  q.w.others = [];
+  q.w.evict();
+  await q.clock.advance(3 * MIN);
+  assert.deepEqual(a[0], [101, 100]);
+  assert.deepEqual(b[0], [100], 'only the failed one goes on');
+  assert.equal(q.run.state().phase, 'running');
+});
+
+test('resume as a list: a first function that hangs costs 20 s and the second still runs', async () => {
+  const seen = [];
+  const r = await custom((x) => ({ resume: [hang, async (e) => { seen.push(e.length); return x.w.resume(e); }] }));
+  const stopping = r.run.stop();
+  await r.clock.advance(25 * S);
+  const st = await stopping;
+  assert.deepEqual(seen, [2]);
+  assert.equal(st.suspended, 0);
 });

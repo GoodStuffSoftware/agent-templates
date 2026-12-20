@@ -31,6 +31,7 @@ export const GPU_DEFAULTS = Object.freeze({
   minMemMb: 500, // an outside program must hold at least this much card memory ...
   minUsePct: 20, // ... and use the card at least this much (highest single engine, averaged)
   marginMb: 1024, // free card memory must exceed the job's need by this
+  holdMb: 1024, // a program that could go away counts as holding the card at this much memory (see fits, ownPids)
   needFraction: 0.5, // need when the caller has no figure: this part of the card
   quietMs: 120_000, // quiet time before a paused job continues
   graceMs: 20_000, // time a job gets to stop when asked
@@ -222,7 +223,7 @@ export function outsideReason(u) {
  * Returns {fits: true|false|null, freeMb, needMb, reason}; null = the card could not be read (or there is none, or the newest
  * reading is older than cfg.maxSpanMs at `now`).
  */
-export function fits(sample, needMb, cfg, now = Date.now()) {
+export function fits(sample, needMb, cfg, now = Date.now(), opts) {
   const c = gpuConfig(cfg);
   const cur = sample?.cur;
   if (!cur || !isFresh(cur, now, c)) return { fits: null, freeMb: null, needMb: null, reason: 'the graphics card could not be read' };
@@ -231,10 +232,25 @@ export function fits(sample, needMb, cfg, now = Date.now()) {
   const freeMb = Math.max(0, (cur.totalB - cur.usedB) / 1048576);
   const need = typeof needMb === 'number' && Number.isFinite(needMb) && needMb > 0 ? needMb : totalMb * c.needFraction;
   const ok = freeMb >= need + c.marginMb;
+  if (!ok && opts && typeof opts === 'object' && !holder(cur, opts.ownPids, c)) {
+    // No waiting can free more: what is left is the desktop and the job's own processes. The job starts, tight.
+    return {
+      fits: true, tight: true, freeMb, needMb: need,
+      reason: `only ${formatMb(freeMb)} of the graphics card is free, less than the job asks for, but no other program holds ${formatMb(c.holdMb)} or more, so waiting would not free more`,
+    };
+  }
   return {
     fits: ok, freeMb, needMb: need,
     reason: ok ? `${formatMb(freeMb)} of the graphics card is free` : fitsReason({ freeMb, needMb: need }, c),
   };
+}
+
+/** A program that could go away and holds cfg.holdMb or more: not the desktop, not one of ownPids (other queue jobs are not). */
+function holder(cur, ownPids, c) {
+  const own = new Set([...(Array.isArray(ownPids) ? ownPids : [])].map(Number));
+  const desktop = new Set(c.desktop);
+  return cur.procs.find((p) => p.pid > 4 && !own.has(p.pid) && !desktop.has(String(p.name).toLowerCase())
+    && p.memB !== null && p.memB !== undefined && p.memB / 1048576 >= c.holdMb) ?? null;
 }
 
 /** "only 2.5 GB of the graphics card is free; the job needs 4 GB and 1 GB to spare". */
