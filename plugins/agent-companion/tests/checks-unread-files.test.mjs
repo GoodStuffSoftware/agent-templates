@@ -261,3 +261,22 @@ test('coverage check: days left unknown by the time limit make the status warn, 
     assert.equal(r.status, 'warn');
   } finally { delete process.env.AGENT_COMPANION_TRANSCRIPTS_ROOT; cleanup(); }
 });
+
+test('model mismatch check: a spawns.jsonl that cannot be read warns and says so, never ok or a quiet skip', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const now = new Date();
+    const { root, day } = twoFiles(dir, now);
+    process.env.AGENT_COMPANION_TRANSCRIPTS_ROOT = root;
+    mkdirSync(telemetryDir(), { recursive: true });
+    appendFileSync(join(telemetryDir(), 'spawns.jsonl'), `${JSON.stringify({ v: 2, at: day(1).toISOString(), session_id: 's', model: 'sonnet' })}\n`);
+    const { CHECKS } = await import('../scripts/checks.mjs');
+    const check = CHECKS.find((c) => c.id === 'model-resolution-mismatch');
+    const restore = failOpenFor('spawns.jsonl');
+    try {
+      const r = await check.run({ days: 7 });
+      assert.equal(r.status, 'warn');
+      assert.ok(r.findings.some((f) => /spawn log: .*spawns\.jsonl/.test(f)), r.findings.join(' | '));
+    } finally { restore(); }
+  } finally { delete process.env.AGENT_COMPANION_TRANSCRIPTS_ROOT; cleanup(); }
+});
