@@ -137,7 +137,8 @@ export const TEXT_FEATURE = [
   [/\[agent-companion: standing rules\]/, 'standing_rules'], [/\[agent-companion: reporting contract\]/, 'brevity'], [/\[agent-companion: memory/, 'memory_brief'], // memory_brief retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it
   [/self-review protocol/, 'self_review_parity'], [/^\s*Git: /, 'git_brief'], [/\[agent-companion\] capacity:/, 'resource_gate'], [/Context at \d+K/, 'subagent_handoff_limits'],
   [/added since this session/, 'session_signals'], // session_signals retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it
-  [/read budget|distinct lines/, 'read_budget'], [/environment variable VALUES/, 'env_dump_guard'],
+  [/read budget|distinct lines/, 'read_budget'], // read_budget retired 0.36.22: only old transcripts carry it
+  [/environment variable VALUES/, 'env_dump_guard'],
   [/^New flags: /, 'session_signals'], // old catch-up note (retired 0.36.22; scout_surface flags were merged into it in 0.36.1)
   [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'], // kept for transcripts written before 0.36.1 (also the triage line)
   [/\[agent-companion\] subagent context:|\] subagent .* handed off: "DONE: partial/, 'subagent_handoff_limits'],
@@ -150,7 +151,7 @@ export const TEXT_FEATURE = [
   [/\[code-graph\]/, 'code_graph'], // retired 0.36.21 (RETIRED_FEATURES): only old transcripts carry it
   [/\[oss-watch\]/, 'oss_watch'],
   [/Notices held earlier, no action was needed at the time/, 'notice_hold'],
-  [/^\s*Keep-warm/m, 'keep_warm'], [/\[agent-companion\] outline of /, 'read_budget'], [/Artifact watches may have dropped/, 'artifact_watch'],
+  [/^\s*Keep-warm/m, 'keep_warm'], [/\[agent-companion\] outline of /, 'read_dedupe'], [/Artifact watches may have dropped/, 'artifact_watch'],
   [/^\s*Shared resources:|Heavy command \(|machine-wide resource queue/, 'resource_gate'],
 ];
 export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_index', 'code_graph', 'oss_watch', 'notice_hold', 'resource_gate', 'keep_warm', 'writer_split']);
@@ -205,7 +206,7 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 9; // 9: the lines after a held-notices header that carry no marker of their own belong to notice_hold (they were charged to the hook that delivers them). 8: the record carries the compaction times (compacts), for the moment a trial starts counting a session. 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
+export const SCAN_VERSION = 9; // 9: the outline-of text belongs to read_dedupe (read_budget is retired and keeps only its old nudge text). The lines after a held-notices header that carry no marker of their own belong to notice_hold (they were charged to the hook that delivers them). 8: the record carries the compaction times (compacts), for the moment a trial starts counting a session. 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
@@ -444,13 +445,11 @@ function savingEvents({ scan, denials, bashTail, readDedupe }) {
     else if (['fit', 'inherit', 'warrant'].includes(r.guard) && r.outcome === 'deny') ev('fit_guard', r.session_id, p, 0.26 * scan.meanSubFile);
   }
   for (const r of bashTail) if (r.event === 'result') ev('bash_tail', r.session_id || `day:${String(r.at).slice(0, 10)}`, r.project, keptOutUnits(Math.max(0, (r.bytes || 0) - (r.shown_chars || 0))));
-  // read_budget has no stream of its own: the hooks append its denials to read-dedupe.jsonl as outcome 'deny', reason 'budget',
-  // range 'a-b' (the lines refused), est_chars_avoided 0.
-  const rangeLines = (r) => { const m = /^(\d+)-(\d+)$/.exec(r.range || ''); return m ? Math.max(0, Number(m[2]) - Number(m[1]) + 1) : 0; };
+  // read_budget is retired (0.36.22): rows it left in read-dedupe.jsonl (outcome 'deny', reason 'budget', est_chars_avoided 0) still load and count for nothing.
   for (const r of readDedupe) {
     if (r.outcome !== 'deny') continue;
-    if (r.reason === 'budget') ev('read_budget', r.session_id, r.project, keptOutUnits(rangeLines(r) * 54.2));
-    else ev('read_dedupe', r.session_id, r.project, keptOutUnits(r.est_chars_avoided || 0));
+    if (r.reason === 'budget') continue;
+    ev('read_dedupe', r.session_id, r.project, keptOutUnits(r.est_chars_avoided || 0));
   }
   return out;
 }

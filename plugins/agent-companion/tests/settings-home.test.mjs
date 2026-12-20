@@ -218,7 +218,7 @@ test('settings home: an option of a removed feature is accepted without a proble
   try {
     const declared = new Set(declaredOptions().map((o) => o.key));
     for (const k of RETIRED_OPTIONS) assert.equal(declared.has(k), false, `${k} is retired, so plugin.json no longer declares it`);
-    for (const k of ['memory_budget', 'mcp_failure_hint', 'mcp_failure_cooldown_min', 'mcp_failure_ignore_servers', 'mcp_failure_extra_hints', 'main_compact_floor_tokens', 'publish_check', 'chip_check', 'code_graph', 'code_graph_projects', 'code_graph_excludes', 'code_graph_bin', 'code_graph_nudge_cap', 'redo_alert', 'writer_split', 'writer_split_max_deliverables', 'writer_split_window_tokens', 'writer_split_max_share', 'writer_split_map_budget_tokens', 'memory_search', 'memory_brief', 'memory_brief_mode', 'memory_brief_max_hits', 'memory_brief_min_score', 'catchup_note']) {
+    for (const k of ['memory_budget', 'mcp_failure_hint', 'mcp_failure_cooldown_min', 'mcp_failure_ignore_servers', 'mcp_failure_extra_hints', 'main_compact_floor_tokens', 'publish_check', 'chip_check', 'code_graph', 'code_graph_projects', 'code_graph_excludes', 'code_graph_bin', 'code_graph_nudge_cap', 'redo_alert', 'writer_split', 'writer_split_max_deliverables', 'writer_split_window_tokens', 'writer_split_max_share', 'writer_split_map_budget_tokens', 'memory_search', 'memory_brief', 'memory_brief_mode', 'memory_brief_max_hits', 'memory_brief_min_score', 'catchup_note', 'read_budget', 'read_budget_lines']) {
       assert.ok(RETIRED_OPTIONS.includes(k), `${k} is listed as removed`);
     }
     // a home file that still holds every removed option, next to a live one and a real typo
