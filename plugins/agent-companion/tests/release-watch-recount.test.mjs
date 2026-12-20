@@ -204,3 +204,13 @@ test('3c a real problem still raises the warning: many workers that end in plain
   for (let i = 0; i < 30; i++) put(`n${i}`, { blocks: [{ text: i < 10 ? 'Looked at it, the verdict is that it is fine.' : 'VERDICT: PASS' }] });
   const m = metric('no-final-status'); assert.equal(m.status, 'flag'); assert.equal(m.value, 33.3);
 });
+
+// 0.36.22: a command that went to the background has no exit; its row (background: true) is neither a pass nor a failure in the bash-exit count.
+test('4a bash-exit counts leave out rows of commands that went to the background', () => {
+  const row = (k, extra) => ({ at: iso(T + HOUR + k * 1000), session_id: 'S', caller_is_subagent: true, agent_id: 'w1', exit: 0, failed: false, ...extra });
+  const rows = [row(1), row(2), row(3, { exit: 1, failed: true }), row(4, { exit: null, background: true }), row(5, { exit: null, background: true })];
+  putRows('bash-exit.jsonl', rows);
+  const out = W.analyze({ T, nowMs: NOW, telDir: tel, outageGapMinutes: 0 });
+  assert.equal(out.bashExit.since.n, 3, 'the two background rows are not counted');
+  assert.equal(out.bashExit.since.failPct, 33.3);
+});

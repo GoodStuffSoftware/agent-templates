@@ -3,7 +3,7 @@
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { realTmpdir } from './helpers.mjs';
 import { spawnSyncHidden } from '../scripts/lib/proc.mjs';
@@ -174,3 +174,19 @@ test('sameFolder: the same folder in any spelling; empty is never the same', () 
 });
 
 test.after(() => { try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
+
+// 0.36.22: a network path is never stat'ed (a dead share can block the hook). A real repository spelled as a network path (\\localhost\C$\... on Windows,
+// a doubled leading slash elsewhere) would be found if it were stat'ed; the lookup must treat it as no folder.
+test('findWorkdir: a git -C path that is a network path is not stat\'ed, so not found', async () => {
+  const r = mkRepo();
+  const unc = process.platform === 'win32' ? r.dir.replace(/^([A-Za-z]):\//, '//localhost/$1$/') : `/${r.dir}`;
+  let reachable = true;
+  try { statSync(unc); } catch { reachable = false; }
+  if (!reachable) return; // this machine has no such spelling of its own folders (no admin share): nothing to prove here
+  const found = await findWorkdir({ brief: `run git -C ${unc} diff ${r.range}`, range: r.range, spawnerCwd: emptyDir() });
+  assert.equal(found, null);
+  const viaBackslash = await findWorkdir({ brief: `run git -C ${unc.replace(/\//g, '\\')} diff ${r.range}`, range: r.range, spawnerCwd: emptyDir() });
+  assert.equal(viaBackslash, null);
+  const line = await findWorkdir({ brief: `WORKTREE: ${unc}\nreview`, range: r.range });
+  assert.equal(line, null);
+});

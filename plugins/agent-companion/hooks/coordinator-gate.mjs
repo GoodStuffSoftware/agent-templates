@@ -1,8 +1,8 @@
 // Coordinator message gate: PreToolUse on SendMessage and mcp__ccd_session_mgmt__send_message.
 //
 // In a CHILD session (one another session started), a message to its COORDINATOR (the session that started
-// it) must open with QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING:, ANSWER: or CLOUD-TEST:. An untagged one is denied
-// (coordinator_message_gate: block, the default), allowed with a note (warn) or not looked at (off). Status
+// it) must open with QUESTION, BLOCKED, DONE, CHANGE, FINDING or ANSWER (colon optional) or CLOUD-TEST: <branch> <sha>. An untagged one
+// is sent with a note naming the tags (coordinator_message_gate: warn, the default), denied (block) or not looked at (off). Status
 // belongs on the card or task list: a status message wakes the coordinator for an expensive turn.
 //
 // Passes untouched, and never gated on a guess: a send from a coordinator or a top-level session, between
@@ -11,7 +11,7 @@
 // (telemetry/coordinator-messages.jsonl): the decision and the tag, never the message text.
 
 import { readStdin, opt, passthrough, deny, appendLog, callerIsSubagent } from './lib/context.mjs';
-import { modeFrom, tagOf, parentOf, resolveTargetSession, namesSession, DENY_REASON, WARN_NOTE } from './lib/coordinator-gate.mjs';
+import { DEFAULT_MODE, modeFrom, tagOf, parentOf, resolveTargetSession, namesSession, DENY_REASON, WARN_NOTE } from './lib/coordinator-gate.mjs';
 
 function row(p, mode, decision, tag, via) {
   appendLog('coordinator-messages.jsonl', {
@@ -26,7 +26,7 @@ function row(p, mode, decision, tag, via) {
 }
 
 try {
-  const mode = modeFrom(opt('coordinator_message_gate', 'block'));
+  const mode = modeFrom(opt('coordinator_message_gate', DEFAULT_MODE));
   if (mode === 'off') passthrough();
 
   const p = readStdin();

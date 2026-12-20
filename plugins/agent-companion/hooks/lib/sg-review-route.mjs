@@ -134,13 +134,20 @@ export function recentApiFailure(brief, range, file, now, reason = null) {
 }
 // 0.36.21: the range failures of the last hour for this range (rows the runner wrote with reason range_head): how many, and where the
 // last one ran. One failure is retried once (with the lines the failure message names); a second goes to the plan.
+// 0.36.22: the identity of a review across its one retry: the brief without its marker lines and without the lines the failure message tells the
+// agent to add or replace (WORKTREE, CWD, Diff). The failure row carries it as brief_hash_r; only the spawn that hashes the same is that retry.
+export function retryBriefHash(brief) {
+  const t = stripMarkerLines(brief).replace(/\r\n?/g, '\n').replace(/^[ \t>*_`-]*(?:WORKTREE|CWD|Diff)[ \t]*:[^\n]*(?:\n|$)/gim, '').replace(/\n{2,}/g, '\n').replace(/\s+$/, '');
+  return briefHash(t);
+}
 export function rangeFailures(range, file, now) {
-  const out = { count: 0, cwd: null };
+  const out = { count: 0, cwd: null, hashes: [] };
   try {
     if (!range) return out;
     for (const r of tailRecords(file, { bytes: 1024 * 1024, filter: (l) => l.includes('range_head') })) {
       if (r && r.source === 'api-review' && r.ok === false && r.reason === 'range_head' && r.diff_ref === range && now - Date.parse(r.at) <= FALLBACK_WINDOW_MS) {
         out.count += 1; out.cwd = r.cwd || out.cwd;
+        if (typeof r.brief_hash_r === 'string') out.hashes.push(r.brief_hash_r);
       }
     }
   } catch { /* none */ }
@@ -234,7 +241,9 @@ export async function routeReview({
     const tdir = deps.telemetryDir ? deps.telemetryDir() : telemetryDir();
     const vfile = join(tdir, 'review-verdicts.jsonl');
     const prior = rangeFailures(range, vfile, Date.now());
-    const withRetry = (r) => (prior.count === 1 ? { ...r, retry: true } : r); // the one retry after a range failure: the round guard lets it through
+    // The one retry after a range failure: the round guard lets THAT review through (the same brief but for the lines the failure message names), no other review of the range.
+    const isRetry = prior.count === 1 && prior.hashes.includes(retryBriefHash(brief));
+    const withRetry = (r) => (isRetry ? { ...r, retry: true } : r);
     const findDir = (verifyLine) => (deps.findWorkdir || findWorkdir)({ brief, range, spawnerCwd: (p && p.cwd) || null, verifyLine, deps: deps.rangeDeps || {} });
     let found = null;
     let searched = false;
@@ -281,7 +290,7 @@ export async function routeReview({
       ...(updatedInput || input),
       subagent_type: 'agent-companion:ac-haiku',
       model: 'haiku',
-      prompt: runnerPrompt({ briefFile, reviewFile, range, writer: writerOf(decls || {}), risk, cwd: (found && found.dir) || worktreeOf(brief, p && p.cwd), retry: prior.count === 1, sid: (p && p.session_id) || sid, tu: p && p.tool_use_id, reviewModel: marker === 'opus' ? 'opus' : 'sonnet', target: d.target || tgt || null, failover: d.failover || null }),
+      prompt: runnerPrompt({ briefFile, reviewFile, range, writer: writerOf(decls || {}), risk, cwd: (found && found.dir) || worktreeOf(brief, p && p.cwd), retry: isRetry, sid: (p && p.session_id) || sid, tu: p && p.tool_use_id, reviewModel: marker === 'opus' ? 'opus' : 'sonnet', target: d.target || tgt || null, failover: d.failover || null }),
     };
     delete out.effort;
     delete out.isolation; // a worktree for a command runner is wasted, and the runner must see the brief's own worktree path

@@ -89,8 +89,11 @@ export function worktreeLineValue(brief) {
 const slash = (p) => String(p).replace(/\\/g, '/');
 const canon = (p) => { const s = slash(p); return s.replace(/^\/([a-z])\//i, (_, d) => (WIN ? `${d.toUpperCase()}:/` : `/${d}/`)).replace(/\/+$/, ''); };
 const key = (p) => canon(p).toLowerCase();
-function isDir(p) { try { return statSync(p).isDirectory(); } catch { return false; } }
+// 0.36.22: a network path (\\server\share or //server/share) is never stat'ed: a dead share can block the hook (the same skip as handoff-file.mjs).
+const isNetworkPath = (p) => /^[\\/]{2}/.test(String(p));
+function isDir(p) { if (isNetworkPath(p)) return false; try { return statSync(p).isDirectory(); } catch { return false; } }
 function dirOf(p, fileToo) { // an existing folder for a named path (a file names its folder, only when asked), else null
+  if (isNetworkPath(p)) return null;
   try { const st = statSync(p); if (st.isDirectory()) return p; if (fileToo && st.isFile()) return dirname(p); } catch { /* not there */ }
   return null;
 }

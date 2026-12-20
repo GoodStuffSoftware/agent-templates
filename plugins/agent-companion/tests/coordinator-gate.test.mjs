@@ -8,7 +8,7 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, utimesSync } from '
 import { join } from 'node:path';
 import { makeFixture, runHook, decisionOf, readJsonl, PLUGIN_ROOT } from './helpers.mjs';
 import {
-  tagOf, TAGS, DENY_REASON, modeFrom, sessionRecord, parentOf, resolveTargetSession, sessionForAddress, STANDING_RULE_TEXT,
+  tagOf, TAGS, DENY_REASON, WARN_NOTE, modeFrom, sessionRecord, parentOf, resolveTargetSession, sessionForAddress, STANDING_RULE_TEXT,
   lookupRecord, recordFiles, LOOKUP_BUDGET,
 } from '../hooks/lib/coordinator-gate.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
@@ -23,13 +23,15 @@ const PIPE = 'uds:\\\\.\\pipe\\LOCAL\\cc-msg-orchard-coord';
 const PEER_PIPE = 'uds:\\\\.\\pipe\\LOCAL\\cc-msg-orchard-peer';
 const HOOK = 'hooks/coordinator-gate.mjs';
 
-function world(extraEnv = {}) {
+// The shipped default is warn; most tests here cover the refusing mode, so the world sets block unless `{ block: false }`.
+function world(extraEnv = {}, { block = true } = {}) {
   const fx = makeFixture();
   const sessions = join(fx.dir, 'code-sessions', 'acct', 'org');
   mkdirSync(sessions, { recursive: true });
   const env = {
     CLAUDE_PLUGIN_DATA: join(fx.dir, '.claude', 'plugins', 'data', 'agent-companion-x'),
     AGENT_COMPANION_CODE_SESSIONS_DIR: join(fx.dir, 'code-sessions'),
+    ...(block ? { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'block' } : {}),
     ...extraEnv,
   };
   const record = (local, cli, spawnedFrom, more = {}) => writeFileSync(join(sessions, `${local}.json`), JSON.stringify({
@@ -68,6 +70,23 @@ test('tagOf: each of the seven tags passes, whatever the case, leading space or 
   }
 });
 
+test('tagOf: a capitalised tag as a whole word passes with or without the colon, with a short qualifier', () => {
+  for (const [m, t] of [['ANSWER (item 4): yes', 'ANSWER'], ['DONE all merged', 'DONE'], ['FINDING - the queue stalls', 'FINDING'], ['**BLOCKED** on the token', 'BLOCKED'],
+    ['QUESTION', 'QUESTION'], ['CHANGE (scope): drop the ledger leg', 'CHANGE']]) assert.equal(tagOf(m), t, m);
+  for (const m of ['Answered your question', 'DONENESS', 'I am done', 'done all merged', 'DONE-ISH', 'The ANSWER is yes', 'CLOUD-TEST feat/x ' + 'a'.repeat(40), '']) assert.equal(tagOf(m), null, m);
+});
+
+test('hook: by default an untagged message is sent with a note naming the tags, and a loosely tagged one passes silently', () => {
+  const w = world({}, { block: false });
+  try {
+    const r = w.send({ tool_input: { to: COORD, message: 'Slice 2 is built, starting slice 3.' } });
+    assert.equal(decisionOf(r.json), 'proceed');
+    assert.equal(r.json.hookSpecificOutput.additionalContext, WARN_NOTE);
+    assert.equal(w.send({ tool_input: { to: COORD, message: 'ANSWER (item 4): yes' } }).stdout.trim(), '');
+    assert.deepEqual(w.rows().map((x) => [x.mode, x.decision, x.tag]), [['warn', 'warn', null], ['warn', 'allow', 'ANSWER']]);
+  } finally { w.fx.cleanup(); }
+});
+
 test('tagOf: CLOUD-TEST needs the shape <branch> <40-hex>[ <suite>]; anything else carries no tag', () => {
   const sha = 'a'.repeat(40);
   assert.equal(tagOf(`CLOUD-TEST: feat/x ${sha}`), 'CLOUD-TEST');
@@ -78,13 +97,13 @@ test('tagOf: CLOUD-TEST needs the shape <branch> <40-hex>[ <suite>]; anything el
   assert.match(DENY_REASON, /CLOUD-TEST: <branch> <40-hex sha> \[suite\]/);
 });
 
-test('tagOf: status, a tag mid-message, a tag without a colon and non-strings carry no tag', () => {
+test('tagOf: status, a tag mid-message, a tag in lower case without a colon and non-strings carry no tag', () => {
   for (const m of [
     'Slice 2 of the tile renderer is built and tests are green, starting slice 3.',
     'Got it, thanks.',
     'Still working on the atlas packer; about half done.',
     'I am DONE: with the build step but moving on',
-    'DONE with the atlas packer',
+    'done with the atlas packer',
     'DONEISH: nearly',
     'QUESTIONS: a plural is not a tag',
     '',
@@ -98,7 +117,7 @@ test('modeFrom: block, warn and off; anything else is the shipped default', () =
   assert.equal(modeFrom(' WARN '), 'warn');
   assert.equal(modeFrom('off'), 'off');
   for (const v of ['false', '0', 'No', false, 0]) assert.equal(modeFrom(v), 'off');
-  for (const v of ['', 'maybe', undefined, null, 1, true]) assert.equal(modeFrom(v), 'block');
+  for (const v of ['', 'maybe', undefined, null, 1, true]) assert.equal(modeFrom(v), 'warn');
 });
 
 // ---- the hook: the gate ---------------------------------------------------------------------------------
@@ -150,7 +169,7 @@ test('hook: the mcp send_message form is gated the same way (session_id is the t
   } finally { w.fx.cleanup(); }
 });
 
-test('hook: hooks.json registers it on both send tools, and the option is declared with default block', () => {
+test('hook: hooks.json registers it on both send tools, and the option is declared with default warn', () => {
   const hooks = hooksConfig().hooks.PreToolUse;
   const entry = hooks.find((h) => h.hooks.some((x) => x.args.some((a) => a.endsWith('hooks/coordinator-gate.mjs'))));
   assert.ok(entry, 'registered');
@@ -158,7 +177,7 @@ test('hook: hooks.json registers it on both send tools, and the option is declar
   assert.ok(re.test('SendMessage') && re.test('mcp__ccd_session_mgmt__send_message'));
   assert.ok(!re.test('Agent') && !re.test('mcp__ccd_session_mgmt__start_session'));
   const decl = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig.coordinator_message_gate;
-  assert.equal(decl.default, 'block');
+  assert.equal(decl.default, 'warn');
   assert.match(decl.description, /our environment's default/);
 });
 
@@ -293,23 +312,26 @@ function rmCache(w) {
 
 // ---- the option -----------------------------------------------------------------------------------------
 
-test('option: warn sends the message and tells the model to tag; off gates nothing; block is the default', () => {
-  const w = world();
+test('option: warn sends the message and tells the model to tag; off gates nothing; warn is the default; block refuses', () => {
+  const w = world({}, { block: false });
   try {
     const msg = { to: COORD, message: 'ack, continuing with the atlas packer' };
     const warn = w.send({ tool_input: msg }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'warn' });
     assert.equal(decisionOf(warn.json), 'proceed');
-    assert.match(warn.json.hookSpecificOutput.additionalContext, /QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING:, ANSWER: or CLOUD-TEST:/);
+    assert.match(warn.json.hookSpecificOutput.additionalContext, /QUESTION, BLOCKED, DONE, CHANGE, FINDING or ANSWER/);
     const warnTagged = w.send({ tool_input: { to: COORD, message: 'ANSWER: use the 2x atlas' } }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'warn' });
     assert.equal(warnTagged.stdout.trim(), '');
     const off = w.send({ tool_input: msg }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'off' });
     assert.equal(off.stdout.trim(), '');
     const junk = w.send({ tool_input: msg }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'sometimes' });
-    assert.equal(decisionOf(junk.json), 'deny');
+    assert.equal(decisionOf(junk.json), 'proceed', 'an unknown value is the default, warn');
     const dflt = w.send({ tool_input: msg });
-    assert.equal(decisionOf(dflt.json), 'deny');
+    assert.equal(decisionOf(dflt.json), 'proceed');
+    assert.match(dflt.json.hookSpecificOutput.additionalContext, /QUESTION, BLOCKED, DONE, CHANGE, FINDING or ANSWER/);
+    const blocked = w.send({ tool_input: msg }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'block' });
+    assert.equal(decisionOf(blocked.json), 'deny');
     assert.deepEqual(w.rows().map((x) => [x.mode, x.decision, x.tag]), [
-      ['warn', 'warn', null], ['warn', 'allow', 'ANSWER'], ['block', 'deny', null], ['block', 'deny', null],
+      ['warn', 'warn', null], ['warn', 'allow', 'ANSWER'], ['warn', 'warn', null], ['warn', 'warn', null], ['block', 'deny', null],
     ]);
   } finally { w.fx.cleanup(); }
 });
