@@ -9,7 +9,7 @@ import { opt, recordDenial } from './context.mjs';
 import { pythonStdinCheck, pythonStdinRewriteFor, PY_MSG } from './python-stdin.mjs';
 import { permissionHit } from './worker-wait-rewrite.mjs';
 
-const PY_WORD = /(?:^|[^A-Za-z0-9_.])(?:python|pythonw|py|pyw)\d*(?:\.\d+)?(?:-(?:32|64|arm64))?(?:\.exe)?(?![A-Za-z0-9_])/i; // same test as dispatch-run.mjs (0.36.22)
+export const PY_WORD = /(?:^|[^A-Za-z0-9_.])(?:python|pythonw|py|pyw)\d*(?:\.\d+)?(?:-(?:32|64|arm64))?(?:\.exe)?(?![A-Za-z0-9_])/i; // same test as dispatch-run.mjs (0.36.22)
 
 /** Cheap test on the caller's payload, before this module is even imported. */
 export function netCandidate(payload) {

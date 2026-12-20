@@ -296,7 +296,7 @@ test('net: refuses when the final command still holds the original text, bare or
 });
 
 // 0.36.22: the cheap gate before the module loads looks for a python launcher as a word, not the letters "py" (copy, happy).
-import { netCandidate } from '../hooks/lib/python-stdin-net.mjs';
+import { netCandidate, PY_WORD as NET_PY_WORD } from '../hooks/lib/python-stdin-net.mjs';
 import { PY_WORD } from '../hooks/lib/dispatch-run.mjs';
 test('cheap gate: a heredoc that only contains the letters py is not a candidate; a real launcher still is', () => {
   const cmd = (c) => ({ tool_name: 'Bash', tool_input: { command: c } });
@@ -308,4 +308,8 @@ test('cheap gate: a heredoc that only contains the letters py is not a candidate
     assert.equal(netCandidate(cmd(c)), true, c);
     assert.equal(PY_WORD.test(c), true, c);
   }
+});
+test('cheap gate: the dispatcher and the net module use the same word test', () => {
+  assert.equal(PY_WORD.source, NET_PY_WORD.source);
+  assert.equal(PY_WORD.flags, NET_PY_WORD.flags);
 });
