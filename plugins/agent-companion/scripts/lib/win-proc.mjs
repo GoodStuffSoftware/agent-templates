@@ -511,9 +511,341 @@ static class AcProc
         return sb.ToString();
     }
 
+    // ---- suspend / resume: same entry format and checks as end (pid:start, one handle, start time must match). Never the
+    // helper itself, its parent (the wrapper) or pid 4 and below. r = suspended | resumed | gone | other_start | no_rights | failed | refused | bad_entry.
+    [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr h);
+    [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr h);
+    const int PROCESS_SUSPEND_RESUME = 0x0800;
+
+    static long ParentPid()
+    {
+        IntPtr buf = Marshal.AllocHGlobal(64);
+        try
+        {
+            int ret;
+            if (NtQueryInformationProcess(new IntPtr(-1), 0, buf, IntPtr.Size == 8 ? 48 : 24, out ret) != 0) return -1;
+            return Marshal.ReadIntPtr(buf, IntPtr.Size == 8 ? 40 : 20).ToInt64();
+        }
+        finally { Marshal.FreeHGlobal(buf); }
+    }
+
+    // True when the process has threads and every one is suspended (ThreadState 5 = waiting, WaitReason 5 = suspended), read from
+    // the process list: SYSTEM_PROCESS_INFORMATION has NumberOfThreads at +4 and the thread rows (80 bytes each, 64-bit) at +256.
+    // A suspend of such a process is refused, so a pause never stacks and one resume always brings the process back.
+    static bool AllSuspended(long pid)
+    {
+        if (IntPtr.Size != 8) return false;
+        int size = 1 << 20;
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                int ret;
+                int st = NtQuerySystemInformation(5, buf, size, out ret);
+                if (st == unchecked((int)0xC0000004)) { size = Math.Max(size * 2, ret + (1 << 16)); continue; }
+                if (st != 0) return false;
+                int off = 0;
+                while (true)
+                {
+                    int next = Marshal.ReadInt32(buf, off);
+                    if (Marshal.ReadIntPtr(buf, off + 80).ToInt64() == pid)
+                    {
+                        int n = Marshal.ReadInt32(buf, off + 4);
+                        if (n <= 0) return false;
+                        for (int i = 0; i < n; i++)
+                        {
+                            int t = off + 256 + i * 80;
+                            if (Marshal.ReadInt32(buf, t + 68) != 5 || Marshal.ReadInt32(buf, t + 72) != 5) return false;
+                        }
+                        return true;
+                    }
+                    if (next == 0) return false;
+                    off += next;
+                }
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+        return false;
+    }
+
+    static string PauseOne(string entry, bool suspend, long self, long parent)
+    {
+        string[] f = entry.Split(':');
+        long pid, start;
+        if (f.Length != 2 || !long.TryParse(f[0], out pid) || !long.TryParse(f[1], out start)) return EndRow(0, "bad_entry", 0, 0);
+        if (pid <= 4 || pid > int.MaxValue || pid == self || pid == parent) return EndRow(pid, "refused", 0, 0);
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SUSPEND_RESUME, false, (int)pid);
+        if (h == IntPtr.Zero)
+        {
+            int oe = Marshal.GetLastWin32Error();
+            return oe == 87 ? EndRow(pid, "gone", 0, 0) : EndRow(pid, "no_rights", oe, 0);
+        }
+        try
+        {
+            if (!StillRunning(h)) return EndRow(pid, "gone", 0, 0);
+            long create, exit, kernel, user;
+            if (!GetProcessTimes(h, out create, out exit, out kernel, out user)) return EndRow(pid, "no_rights", Marshal.GetLastWin32Error(), 0);
+            long seen = create / 10000 - EPOCH_DIFF_MS;
+            if (Math.Abs(seen - start) > 1) return EndRow(pid, "other_start", 0, seen);
+            if (suspend && AllSuspended(pid)) return EndRow(pid, "refused", 0, 0);
+            int st = suspend ? NtSuspendProcess(h) : NtResumeProcess(h);
+            if (st == 0) return EndRow(pid, suspend ? "suspended" : "resumed", 0, 0);
+            return EndRow(pid, st == unchecked((int)0xC0000022) ? "no_rights" : "failed", st, 0);
+        }
+        finally { CloseHandle(h); }
+    }
+
+    static string Pause(string[] a, bool suspend)
+    {
+        long self = Process.GetCurrentProcess().Id;
+        long parent = ParentPid();
+        StringBuilder sb = new StringBuilder();
+        sb.Append('[');
+        for (int i = 1; i < a.Length; i++)
+        {
+            if (i > 1) sb.Append(',');
+            string row;
+            try { row = PauseOne(a[i], suspend, self, parent); } catch (Exception) { row = EndRow(0, "bad_entry", 0, 0); }
+            sb.Append(row);
+        }
+        sb.Append(']');
+        return sb.ToString();
+    }
+
+    // ---- gpu: read the card through PDH (English counter names, raw values, no elevation, no PowerShell). The card is the
+    // adapter with the most dedicated memory in use; one counter row exists per (pid, adapter), so only that adapter's rows are
+    // kept. A per-process memory figure above the card's total is a known counter bug: it is dropped (m = -1), not clamped.
+    // Reply: {card:false, why} or {card:true, t (epoch ms), total, used (bytes), procs:[{p, n, s, m, e:{engine: running time, 100 ns}}]}.
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)] static extern int PdhOpenQueryW(string src, IntPtr user, out IntPtr q);
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)] static extern int PdhAddEnglishCounterW(IntPtr q, string path, IntPtr user, out IntPtr c);
+    [DllImport("pdh.dll")] static extern int PdhCollectQueryData(IntPtr q);
+    [DllImport("pdh.dll")] static extern int PdhGetRawCounterArrayW(IntPtr c, ref int size, out int count, IntPtr buf);
+    [DllImport("pdh.dll")] static extern int PdhCloseQuery(IntPtr q);
+
+    class GpuItem { public string name; public long v; public long ts; }
+    class GpuProc { public long pid; public long mem = 0; public System.Collections.Generic.Dictionary<string, long> eng = new System.Collections.Generic.Dictionary<string, long>(); }
+
+    static string NoCard(string why)
+    {
+        StringBuilder sb = new StringBuilder("{\"card\":false,\"why\":");
+        Esc(sb, why);
+        return sb.Append('}').ToString();
+    }
+
+    static System.Collections.Generic.List<GpuItem> RawItems(IntPtr counter)
+    {
+        System.Collections.Generic.List<GpuItem> list = new System.Collections.Generic.List<GpuItem>();
+        int size = 0, count;
+        int st = PdhGetRawCounterArrayW(counter, ref size, out count, IntPtr.Zero);
+        for (int attempt = 0; attempt < 4 && st == unchecked((int)0x800007D2); attempt++)
+        {
+            size += 4096;
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                int sz = size;
+                st = PdhGetRawCounterArrayW(counter, ref sz, out count, buf);
+                if (st == 0)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        int o = i * 48; // PDH_RAW_COUNTER_ITEM_W: name pointer, then a raw counter at +8 (status, time stamp, value)
+                        int cs = Marshal.ReadInt32(buf, o + 8);
+                        if (cs != 0 && cs != 1) continue;
+                        IntPtr np = Marshal.ReadIntPtr(buf, o);
+                        if (np == IntPtr.Zero) continue;
+                        GpuItem it = new GpuItem();
+                        it.name = Marshal.PtrToStringUni(np);
+                        it.ts = Marshal.ReadInt64(buf, o + 12);
+                        it.v = Marshal.ReadInt64(buf, o + 24);
+                        list.Add(it);
+                    }
+                    return list;
+                }
+                size = sz;
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+        return list;
+    }
+
+    static string LuidOf(string name)
+    {
+        int i = name.IndexOf("luid_");
+        if (i < 0) return null;
+        int j = name.IndexOf("_phys", i);
+        return j < 0 ? name.Substring(i + 5) : name.Substring(i + 5, j - i - 5);
+    }
+
+    static long PidOf(string name)
+    {
+        if (!name.StartsWith("pid_")) return -1;
+        int j = name.IndexOf('_', 4);
+        long p;
+        return j > 4 && long.TryParse(name.Substring(4, j - 4), out p) ? p : -1;
+    }
+
+    static long CardTotal()
+    {
+        long best = 0;
+        try
+        {
+            using (Microsoft.Win32.RegistryKey cls = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SYSTEM\\CurrentControlSet\\Control\\Class\\{" + string.Join("-", new string[] { "4d36" + "e968", "e325", "11ce", "bfc1", "0800" + "2be1" + "0318" }) + "}"))
+            {
+                if (cls == null) return 0;
+                foreach (string sub in cls.GetSubKeyNames())
+                {
+                    try
+                    {
+                        using (Microsoft.Win32.RegistryKey k = cls.OpenSubKey(sub))
+                        {
+                            object v = k == null ? null : k.GetValue("HardwareInformation.qwMemorySize");
+                            long n = 0;
+                            if (v is long) n = (long)v;
+                            else if (v is int) n = (int)v & 0xFFFFFFFFL;
+                            else if (v is byte[] && ((byte[])v).Length >= 8) n = BitConverter.ToInt64((byte[])v, 0);
+                            if (n > best) best = n;
+                        }
+                    }
+                    catch (Exception) { }
+                }
+            }
+        }
+        catch (Exception) { }
+        return best;
+    }
+
+    // Name and start time (epoch ms) per pid from the process list: one call, no handle on any process.
+    static System.Collections.Generic.Dictionary<long, string[]> NamesOf(System.Collections.Generic.HashSet<long> want)
+    {
+        System.Collections.Generic.Dictionary<long, string[]> res = new System.Collections.Generic.Dictionary<long, string[]>();
+        int size = 1 << 20;
+        IntPtr buf = IntPtr.Zero;
+        try
+        {
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                buf = Marshal.AllocHGlobal(size);
+                int ret;
+                int st = NtQuerySystemInformation(5, buf, size, out ret);
+                if (st == 0) break;
+                Marshal.FreeHGlobal(buf); buf = IntPtr.Zero;
+                if (st == unchecked((int)0xC0000004)) size = Math.Max(size * 2, ret + (1 << 16));
+                else return res;
+            }
+            if (buf == IntPtr.Zero) return res;
+            int off = 0;
+            while (true)
+            {
+                int next = Marshal.ReadInt32(buf, off);
+                long pid = Marshal.ReadIntPtr(buf, off + 80).ToInt64();
+                if (want.Contains(pid))
+                {
+                    long create = Marshal.ReadInt64(buf, off + 32);
+                    int nameLen = Marshal.ReadInt16(buf, off + 56) & 0xFFFF;
+                    IntPtr namePtr = Marshal.ReadIntPtr(buf, off + 64);
+                    string name = pid == 0 ? "System Idle Process" : (namePtr == IntPtr.Zero || nameLen == 0 ? "" : Marshal.PtrToStringUni(namePtr, nameLen / 2));
+                    res[pid] = new string[] { name, create > 0 ? (create / 10000 - EPOCH_DIFF_MS).ToString() : "null" };
+                }
+                if (next == 0) break;
+                off += next;
+            }
+        }
+        finally { if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf); }
+        return res;
+    }
+
+    static long ToUtcFileTime(long local)
+    {
+        try
+        {
+            DateTime d = DateTime.SpecifyKind(DateTime.FromFileTimeUtc(local), DateTimeKind.Unspecified);
+            return TimeZoneInfo.ConvertTimeToUtc(d, TimeZoneInfo.Local).ToFileTimeUtc();
+        }
+        catch (Exception) { return DateTime.UtcNow.ToFileTimeUtc(); }
+    }
+
+    static string Gpu()
+    {
+        if (IntPtr.Size != 8) return NoCard("raw counter layouts are known for 64-bit only");
+        IntPtr q = IntPtr.Zero;
+        try
+        {
+            if (PdhOpenQueryW(null, IntPtr.Zero, out q) != 0) return NoCard("the performance counters could not be opened");
+            IntPtr ca, cm, ce;
+            if (PdhAddEnglishCounterW(q, "\\GPU Adapter Memory(*)\\Dedicated Usage", IntPtr.Zero, out ca) != 0
+                || PdhAddEnglishCounterW(q, "\\GPU Process Memory(*)\\Dedicated Usage", IntPtr.Zero, out cm) != 0
+                || PdhAddEnglishCounterW(q, "\\GPU Engine(*)\\Running Time", IntPtr.Zero, out ce) != 0)
+                return NoCard("this machine has no graphics card counters");
+            if (PdhCollectQueryData(q) != 0) return NoCard("the graphics card counters gave no data");
+            System.Collections.Generic.List<GpuItem> ads = RawItems(ca);
+            string card = null; long used = -1;
+            foreach (GpuItem it in ads)
+            {
+                string l = LuidOf(it.name);
+                if (l != null && it.v > used) { used = it.v; card = l; }
+            }
+            if (card == null) return NoCard("no graphics adapter is listed");
+            long total = CardTotal();
+            if (total <= 0) return NoCard("the card's memory size is not known");
+            System.Collections.Generic.Dictionary<long, GpuProc> procs = new System.Collections.Generic.Dictionary<long, GpuProc>();
+            foreach (GpuItem it in RawItems(cm))
+            {
+                if (LuidOf(it.name) != card) continue;
+                long pid = PidOf(it.name);
+                if (pid < 0) continue;
+                GpuProc p; if (!procs.TryGetValue(pid, out p)) { p = new GpuProc(); p.pid = pid; procs[pid] = p; }
+                p.mem = (it.v < 0 || it.v > total) ? -1 : it.v; // bogus: dropped, never clamped
+            }
+            long now = 0;
+            foreach (GpuItem it in RawItems(ce))
+            {
+                if (LuidOf(it.name) != card || it.v <= 0) continue;
+                long pid = PidOf(it.name);
+                int e = it.name.IndexOf("_eng_");
+                if (pid < 0 || e < 0) continue;
+                GpuProc p; if (!procs.TryGetValue(pid, out p)) { p = new GpuProc(); p.pid = pid; procs[pid] = p; }
+                p.eng[it.name.Substring(e + 5)] = it.v;
+                if (it.ts > now) now = it.ts;
+            }
+            if (now == 0) now = DateTime.UtcNow.ToFileTimeUtc();
+            else now = ToUtcFileTime(now); // PDH time stamps are local time
+            System.Collections.Generic.HashSet<long> want = new System.Collections.Generic.HashSet<long>(procs.Keys);
+            System.Collections.Generic.Dictionary<long, string[]> names = NamesOf(want);
+            StringBuilder sb = new StringBuilder(1 << 12);
+            sb.Append("{\"card\":true,\"t\":").Append(now / 10000 - EPOCH_DIFF_MS).Append(",\"total\":").Append(total).Append(",\"used\":").Append(used).Append(",\"procs\":[");
+            bool first = true;
+            foreach (GpuProc p in procs.Values)
+            {
+                if (p.mem == 0 && p.eng.Count == 0) continue;
+                string[] nm; if (!names.TryGetValue(p.pid, out nm)) nm = new string[] { "", "null" };
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append("{\"p\":").Append(p.pid).Append(",\"n\":"); Esc(sb, nm[0]);
+                sb.Append(",\"s\":").Append(nm[1]).Append(",\"m\":").Append(p.mem).Append(",\"e\":{");
+                bool fe = true;
+                foreach (System.Collections.Generic.KeyValuePair<string, long> kv in p.eng)
+                {
+                    if (!fe) sb.Append(',');
+                    fe = false;
+                    Esc(sb, kv.Key); sb.Append(':').Append(kv.Value);
+                }
+                sb.Append("}}");
+            }
+            return sb.Append("]}").ToString();
+        }
+        catch (DllNotFoundException) { return NoCard("this machine has no performance counter library"); }
+        catch (EntryPointNotFoundException) { return NoCard("this machine has no performance counter library"); }
+        finally { if (q != IntPtr.Zero) PdhCloseQuery(q); }
+    }
+
     static string Handle(string cmd)
     {
         string[] a = cmd.Split(' ');
+        if (a[0] == "gpu") return Gpu();
+        if (a[0] == "suspend") return Pause(a, true);
+        if (a[0] == "resume") return Pause(a, false);
         if (a[0] == "end") return End(a);
         if (a[0] == "snap") return Snap();
         if (a[0] == "ports") return Ports();
@@ -761,6 +1093,7 @@ export function jobPidsOnce(name, opts = {}) {
 }
 
 const END_RESULTS = new Set(['ended', 'gone', 'other_start', 'not_in_job', 'no_rights', 'failed', 'refused', 'bad_entry']);
+const PAUSE_RESULTS = new Set(['suspended', 'resumed', 'gone', 'other_start', 'no_rights', 'failed', 'refused', 'bad_entry']);
 const END_TIMEOUT_MS = 15_000;
 const MAX_END_ARG_CHARS = 30_000; // the Windows command line limit is 32767
 let compileKicked = false;
@@ -785,7 +1118,13 @@ function kickCompile(env) {
  * compiled yet, crash, timeout, unreadable reply): then the caller uses its fallback. Never ends anything it was not given.
  * A helper that is not compiled yet is compiled in the background and null is returned for this call.
  */
-export async function endProcessesOnce(entries, {
+export const endProcessesOnce = (entries, opts = {}) => entryVerbOnce('end', END_RESULTS, entries, opts);
+
+/** Suspend / resume vetted processes ({pid, start} entries as for end, no job). Rows: suspended | resumed | gone | other_start | no_rights | failed | refused | bad_entry. */
+export const suspendProcessesOnce = (entries, opts = {}) => entryVerbOnce('suspend', PAUSE_RESULTS, entries, opts);
+export const resumeProcessesOnce = (entries, opts = {}) => entryVerbOnce('resume', PAUSE_RESULTS, entries, opts);
+
+async function entryVerbOnce(verb, results, entries, {
   env = process.env, spawn = nodeSpawn, platform = process.platform, src, exists = existsSync, timeoutMs = END_TIMEOUT_MS,
 } = {}) {
   if (platform !== 'win32' || !Array.isArray(entries) || entries.length === 0) return null;
@@ -793,6 +1132,7 @@ export async function endProcessesOnce(entries, {
   for (const e of entries) {
     const pid = e?.pid; const start = Math.round(Number(e?.start));
     if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(start)) return null;
+    if (e.job != null && verb !== 'end') return null;
     if (e.job != null && !JOB_NAME_RE.test(String(e.job))) return null;
     args.push(e.job != null ? `${pid}:${start}:${e.job}` : `${pid}:${start}`);
   }
@@ -805,25 +1145,50 @@ export async function endProcessesOnce(entries, {
     let out = ''; let done = false; let child = null; let timer = null;
     const finish = (v, why) => {
       if (done) return; done = true; clearTimeout(timer);
-      if (v) { noteOk(exe); nativeWhy = null; } else { noteFail(exe); nativeWhy = why ?? 'ac-proc end failed'; }
+      if (v) { noteOk(exe); nativeWhy = null; } else { noteFail(exe); nativeWhy = why ?? `ac-proc ${verb} failed`; }
       resolve(v);
     };
-    try { child = spawn(exe, ['end', ...args], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { finish(null, 'ac-proc could not be started'); return; }
-    timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } finish(null, 'ac-proc end timed out'); }, timeoutMs);
+    try { child = spawn(exe, [verb, ...args], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { finish(null, 'ac-proc could not be started'); return; }
+    timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } finish(null, `ac-proc ${verb} timed out`); }, timeoutMs);
     child.stdout?.on('data', (d) => { out += d; });
     child.on('error', () => finish(null, 'ac-proc could not run'));
     child.on('close', (code) => {
-      if (code !== 0 || !out) { finish(null, `ac-proc end failed (exit ${code ?? 'none'})`); return; }
+      if (code !== 0 || !out) { finish(null, `ac-proc ${verb} failed (exit ${code ?? 'none'})`); return; }
       try {
         const rows = JSON.parse(out);
         if (!Array.isArray(rows) || rows.length !== entries.length) throw new Error('shape');
         finish(rows.map((r, i) => ({
-          pid: entries[i].pid, result: END_RESULTS.has(r?.r) ? r.r : 'failed',
+          pid: entries[i].pid, result: results.has(r?.r) ? r.r : 'failed',
           ...(Number.isInteger(r?.err) ? { err: r.err } : {}), ...(Number.isFinite(r?.s) ? { seen: r.s } : {}),
         })));
-      } catch { finish(null, 'ac-proc end returned unreadable output'); }
+      } catch { finish(null, `ac-proc ${verb} returned unreadable output`); }
     });
   });
+}
+
+function pauseArgs(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const args = [];
+  for (const e of entries) {
+    const pid = e?.pid; const start = Math.round(Number(e?.start));
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(start)) return null;
+    args.push(`${pid}:${start}`);
+  }
+  return args.join(' ').length > MAX_END_ARG_CHARS ? null : args;
+}
+const pauseReq = async (verb, entries, request) => { const a = pauseArgs(entries); return a ? request(`${verb} ${a.join(' ')}`) : null; };
+function pauseRows(entries, rows) {
+  if (!Array.isArray(rows) || rows.length !== entries.length) return null;
+  return rows.map((r, i) => ({
+    pid: entries[i].pid, result: PAUSE_RESULTS.has(r?.r) ? r.r : 'failed',
+    ...(Number.isInteger(r?.err) ? { err: r.err } : {}), ...(Number.isFinite(r?.s) ? { seen: r.s } : {}),
+  }));
+}
+
+/** One reading of the graphics card in a one-shot helper call, or null (no helper, crash, unreadable). {card:false, why} means no such card. */
+export function gpuOnce(opts = {}) {
+  const v = oneShot('gpu', opts);
+  return v && typeof v.card === 'boolean' ? v : null;
 }
 
 function jobReply(v) {
@@ -883,6 +1248,11 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
     },
     ports: async () => { const v = await request('ports'); return Array.isArray(v) ? v : null; },
     self: async () => request('self'),
+    // The graphics card: raw reply {card:false, why} or {card:true, t, total, used, procs}; null when the helper did not answer.
+    gpu: async () => { const v = await request('gpu'); return v && typeof v.card === 'boolean' ? v : null; },
+    // Suspend / resume vetted {pid, start} entries on one handle each. Rows as for suspendProcessesOnce, or null.
+    suspend: async (entries) => pauseRows(entries, await pauseReq('suspend', entries, request)),
+    resume: async (entries) => pauseRows(entries, await pauseReq('resume', entries, request)),
     // Leg B: the lease job. Replies are values, never errors: {ok:false, reason} says why the job is not in use.
     jobCreate: async ({ name, pid }) => (JOB_NAME_RE.test(String(name)) && Number.isInteger(pid) && pid > 0 ? request(`jobcreate ${name} ${pid}`) : null),
     jobQuery: async () => request('jobquery'),
