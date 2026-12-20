@@ -88,11 +88,13 @@ test('record: a run that reached 1024 MB used the card; 1023 did not', () => {
 
 test('record: need is the highest of the last 3 runs that used the card', () => {
   const d = tmp();
-  for (const [i, m] of [9000, 2000, 3000, 4000].entries()) noteGpuRun(d, 'a', { memMb: m, at: T0 + i });
-  assert.equal(gpuRecord(d, 'a').needMb, 4000); // 9000 fell out of the last 3
+  for (const [i, m] of [9000, 5000, 3000, 4000].entries()) noteGpuRun(d, 'a', { memMb: m, at: T0 + i });
+  assert.equal(gpuRecord(d, 'a').needMb, 5000); // 9000 fell out of the last 3; not just the last run
+  noteGpuRun(d, 'a', { memMb: 2000, at: T0 + 5 });
+  assert.equal(gpuRecord(d, 'a').needMb, 4000); // 5000 fell out too
   noteGpuRun(d, 'a', { memMb: 0, at: T0 + 10 }); // a run without the card is not one of them
   assert.equal(gpuRecord(d, 'a').needMb, 4000);
-  assert.equal(gpuRecord(d, 'a').runs, 5);
+  assert.equal(gpuRecord(d, 'a').runs, 6);
 });
 
 test('record: one run without the card keeps usedCard, two in a row clear it', () => {
