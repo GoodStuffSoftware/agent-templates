@@ -473,7 +473,7 @@ export function endGuardText(variant = 'writer', auto = null, deliverable = null
   const head = '[agent-companion] Your context is past the handoff line and you have not handed off. Before you end: ';
   if (rec) {
     const readonly = variant === 'readonly';
-    return `${head}the record is at ${rec}; Read it, then Edit it to add at most 10 lines of ${del ? (readonly ? 'what is left' : 'next steps') : (readonly ? 'findings and what is left' : 'next steps and findings')} under its heading${readonly ? '' : ', push anything safe'}${del ? `. ${deliverableNote(del)} End` : ', then end'} with "${HANDOFF_RETURN.replace('<path>', rec)}".`;
+    return `${head}the record is at ${rec}; Read it, then Edit it to add at most 10 lines of ${del ? (readonly ? 'what is left' : 'next steps') : (readonly ? 'findings and what is left' : 'next steps and findings')} under its heading${readonly ? '' : (del ? ' and push anything safe' : ', push anything safe')}${del ? `. ${deliverableNote(del)} End` : ', then end'} with "${HANDOFF_RETURN.replace('<path>', rec)}".`;
   }
   if (variant === 'readonly') {
     return `${head}write what you have (findings so far, what is left, the exact next step) to a file with "handoff" in its name next to your detail file (<task>-handoff.md), then end with "${HANDOFF_RETURN}".${dnote}`;

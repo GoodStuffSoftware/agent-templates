@@ -2,6 +2,18 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.23 — 2026-12-20
+
+**Changed: a worker stopped at its context limit finishes its handoff and the one file its task names, at the first try.**
+
+### Worker handoff
+
+- **Stopped workers finish the handoff at the first try.** The messages now name the tool to use and the record to add to, so the worker no longer has to guess.
+- **Past the limit a worker can also write, edit and read the one file its task names.** Plain shell appends to and reads of that file and of the worker's own record pass too, and everything else stays blocked.
+- **The warning below the handoff line now says how much room is left.** It tells the worker to write the file its task names now and to take one call at a time.
+- **A stopped worker leaves one log row saying whether its named file exists at the end.** The row holds no path and no task text.
+- **A task that names its file relative to the worker's folder is found.** The same file is named in the warning, the notice, the refusal and the end row.
+
 ## 0.36.22 — 2026-12-19
 
 **Changed: five features are removed, the coordinator gate warns instead of refusing, graphics-card commands wait in the resource queue, and the queue copes better with unreadable files.** Options of the removed features are still accepted and ignored.
