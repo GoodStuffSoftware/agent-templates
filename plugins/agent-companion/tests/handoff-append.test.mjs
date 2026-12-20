@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import './isolate.mjs';
 import { briefDeliverable, pathKey, samePath, shellHandoffCheck } from '../hooks/lib/handoff-append.mjs';
 
 const R = 'C:/work/rec/ab12-auto-handoff.md';
