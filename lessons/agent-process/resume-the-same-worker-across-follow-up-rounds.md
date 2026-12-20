@@ -1,6 +1,6 @@
 ---
 id: resume-the-same-worker-across-follow-up-rounds
-title: Resume the same worker across follow-up rounds, because a report is a checkpoint and not the end of the task,
+title: Resume the same worker for short follow-ups while its cache is warm; a report is a checkpoint, not the end of the task
 scope: [agent-process]
 requires: {}
 status: active
