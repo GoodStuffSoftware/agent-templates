@@ -346,9 +346,13 @@ function checkSegment(words) {
 // null when the whole command is plain git add, commit, push, status, diff or log (a leading `cd <path>` is a no-op and passes), joined by &&, ||, ; or
 // newlines, with only the options allowed per verb (FLAGS above); otherwise the reason it was refused. Any pipe, redirect, background &, command
 // substitution or backtick is refused; a commit message is one quoted literal, a quoted-delimiter heredoc in the one anchored shape, or -F <handoff .md>.
-export function gitCheck(command) {
+// 0.36.24: `shell` is 'powershell' for the PowerShell tool. Windows PowerShell 5.1 ends a '...' string at U+2018 to U+201B and a "..." string at U+201C to U+201E,
+// which scan() (ASCII quotes only) cannot see, so any of them in a PowerShell command is refused. Bash is unchanged.
+export const PS_CURLY_QUOTE = /[\u2018-\u201E]/;
+export function gitCheck(command, shell = 'bash') {
   if (typeof command !== 'string' || !command.trim()) return 'empty command';
   if (command.length > 20000) return 'the command is too long';
+  if (shell === 'powershell' && PS_CURLY_QUOTE.test(command)) return 'PowerShell treats curly quotes as quotes; use straight quotes';
   let s = command;
   const h = HEREDOC.exec(command);
   if (h) {
@@ -368,7 +372,7 @@ export function refusal(p) {
   const name = String((p && p.tool_name) || '');
   const input = (p && p.tool_input && typeof p.tool_input === 'object') ? p.tool_input : {};
   if (name === 'Write' || name === 'Edit' || name === 'MultiEdit' || name === 'Read') return isHandoffPath(input.file_path) ? null : 'not a handoff .md file';
-  if (name === 'Bash' || name === 'PowerShell') return gitCheck(input.command);
+  if (name === 'Bash' || name === 'PowerShell') return gitCheck(input.command, name === 'PowerShell' ? 'powershell' : 'bash');
   return 'not allowed';
 }
 export const allowedAtHard = (p) => refusal(p) === null;

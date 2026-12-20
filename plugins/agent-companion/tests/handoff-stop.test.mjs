@@ -446,3 +446,16 @@ test('handoffExtra: the deliverable a brief names as /c/... is passed back as C:
   assert.equal(handoffExtra({ tool_name: 'Write', tool_input: { file_path: 'C:/work/out/other-detail.md' } }, find), null);
   assert.equal(handoffExtra({ tool_name: 'Bash', tool_input: { command: "cat >> /c/work/out/gadget-detail.md <<'E'\nmore\nE" } }, find), true, 'the shell takes either spelling');
 });
+
+test('0.36.24 past the hard limit: a PowerShell command with curly quotes is denied, the same text in Bash is allowed', () => {
+  const fx = makeFixture();
+  try {
+    const w = worker(fx, WRITER);
+    const curly = `git commit -m 'a${String.fromCharCode(0x2019)}; Set-Content x y; ${String.fromCharCode(0x2018)}b'`;
+    const ps = w.call('PowerShell', { command: curly });
+    assert.equal(denied(ps), true);
+    assert.match(reason(ps), /curly quotes/);
+    assert.equal(denied(w.call('Bash', { command: curly })), false);
+    assert.equal(denied(w.call('PowerShell', { command: "git commit -m 'wip'" })), false);
+  } finally { fx.cleanup(); }
+});

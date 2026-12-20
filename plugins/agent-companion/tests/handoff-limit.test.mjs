@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 import { telemetryDir, stateDir } from '../hooks/lib/context.mjs';
-import { gitOnly, gitCheck, isHandoffPath, handoffReturnPath, finalIsComplete, handoffFileWritten, limitRowFor, nearLimit } from '../hooks/lib/handoff-limit.mjs';
+import { gitOnly, gitCheck, refusal, isHandoffPath, handoffReturnPath, finalIsComplete, handoffFileWritten, limitRowFor, nearLimit } from '../hooks/lib/handoff-limit.mjs';
 
 const SID = 'sess-handoff';
 const AGENT = 'worker-handoff-test-1';
@@ -750,4 +750,50 @@ test('0.36.20 limitRowFor and nearLimit: a warn, soft or hard row of the worker\
     assert.equal(nearLimit(p, 109000), false); assert.equal(nearLimit(p, 110000), true); assert.equal(nearLimit(p, undefined), false); assert.equal(nearLimit(p, null), false);
     put([row('warn', 'notice')]); assert.equal(nearLimit(p, 10), true, 'a row alone is enough');
   } finally { fx.cleanup(); }
+});
+
+// 0.36.24: PowerShell 5.1 ends a '...' string at U+2018 to U+201B and a "..." string at U+201C to U+201E; scan() sees ASCII quotes only.
+// The curly characters are built here (a literal one trips the push leak scan).
+const Q = (n) => String.fromCharCode(n);
+const [L1, R1, L2, R2, LOW1, HIGH1, LOW2] = [0x2018, 0x2019, 0x201C, 0x201D, 0x201A, 0x201B, 0x201E].map(Q);
+const PS_EXPLOITS = {
+  c03: `git commit -m 'a${R1}; Set-Content x y; ${L1}b'`,
+  c04: `git commit -m "a${R2}; Set-Content x y; ${L2}b"`,
+  c05: `git add ${L1}a'; Set-Content x y; ${L1}b'`,
+  c06: `git commit -m 'a\`${R1}; Set-Content x y; ${L1}b'`,
+  c13: `git log ${L1}--output=f${R1}`,
+  c14: `git diff ${L1}--output=f${R1}`,
+  c18: `git commit -m 'a${LOW1}; Set-Content x y; ${HIGH1}b'`,
+  c19: `git commit -m "a${LOW2}; Set-Content x y; ${L2}b"`,
+  c20: `git commit -m 'a${R1} $(Set-Content x y) ${L1}b'`,
+  c22: `git diff ${L1}--no-index${R1} ${L1}C:/a${R1} ${L1}C:/b${R1}`,
+};
+
+test('gitCheck(command, powershell): any curly quote U+2018..U+201E is refused with a short reason', () => {
+  for (const [id, c] of Object.entries(PS_EXPLOITS)) {
+    const why = gitCheck(c, 'powershell');
+    assert.match(String(why), /curly quotes.*straight quotes/, id);
+  }
+  for (const n of [0x2018, 0x2019, 0x201A, 0x201B, 0x201C, 0x201D, 0x201E]) assert.notEqual(gitCheck(`git status ${Q(n)}`, 'powershell'), null, n.toString(16));
+  for (const n of [0x2017, 0x201F, 0x00A0, 0x2028]) assert.equal(gitCheck(`git status ${Q(n)}`, 'powershell'), gitCheck(`git status ${Q(n)}`), n.toString(16));
+  assert.equal(refusal({ tool_name: 'PowerShell', tool_input: { command: PS_EXPLOITS.c03 } })?.includes('curly'), true);
+});
+
+test('gitCheck(command, powershell): ASCII-only commands that pass today still pass', () => {
+  for (const c of ['git status', 'git add -A && git commit -m "wip"', "git commit -m 'wip: the fix'", 'git diff --stat', 'git log -5', 'git push', 'git add src/a.js; git status']) {
+    assert.equal(gitCheck(c, 'powershell'), null, c);
+    assert.equal(gitCheck(c, 'powershell'), gitCheck(c), c);
+  }
+  assert.equal(gitCheck('git status', 'powershell'), gitCheck('git status', 'bash'));
+});
+
+test('gitCheck(command) in Bash is unchanged by 0.36.24: the same curly strings give the 0.36.23 result', () => {
+  // 0.36.23 accepted every one of these in Bash (a curly quote is a plain character there); a non-null result before stays refused.
+  for (const [id, c] of Object.entries(PS_EXPLOITS)) {
+    assert.equal(gitCheck(c), null, id);
+    assert.equal(gitCheck(c, 'bash'), null, id);
+    assert.equal(refusal({ tool_name: 'Bash', tool_input: { command: c } }), null, id);
+  }
+  assert.notEqual(gitCheck(`git commit -m ${L1}hello${R1}`), null, 'a curly -m is not a quoted literal: refused as before');
+  assert.notEqual(gitCheck(`git status | cat`), null);
 });
