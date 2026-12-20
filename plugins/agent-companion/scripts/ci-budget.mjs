@@ -2896,7 +2896,8 @@ export function orderFreeExtra(ctx, state, now, free, need, ramOf, cpuOf) {
  * what the head will not need at its shadow time; or (shadow) its expected run time (history, x1.25) ends before the shadow time.
  * A request with no history gets room and extra only. A head waiting past the aging limit is not passed at all (its cpu need is
  * capped instead, so it can start). A head waiting for a full named slot the request does not use is judged by the lane-room formula
- * alone (below): none of the other passes apply to it.
+ * alone (below): none of the other passes apply to it. In that formula the cpu kept for the head is its capped need, aged or not: the head
+ * cannot start before the slot frees, and keeping all its expected cores idle until then held small jobs for minutes.
  * A request that shares a named lane with the head stays strict FIFO.
  *
  * Safe extra (0.36.4): past a box-short head that the passes above do not let it pass (aged, or at the pass cap), a request still
@@ -3023,6 +3024,9 @@ export function evaluateFit(ctx, state, req, id, external, load = null) {
     // Lane room (0.36.19): the head waits for a full named slot (app-e2e) this request does not use. It cannot start before a holder of
     // that slot ends, and the holder gives back its own units then. The request may go ahead when, for box, RAM and cpu:
     //   free now + what the holder gives back - the request's charge - needs of the jobs ahead of the head >= the head's need.
+    // The cpu part keeps only the capped need (capCpu, as for an aged head), for the head and for jobs ahead that wait for a full slot:
+    // the head cannot start before the slot frees, and keeping all its expected cores idle until then held small jobs for minutes
+    // (worst measured delay of a head about 1.6 min). Box and RAM keep the full need.
     // No pass cap, no aging stop, not counted as a pass on the head. It is the only test for such a head: no other pass applies.
     // Off with shadowBackfill: false or headAgeMinutes: 0.
     if (backfillOn && ageMs > 0 && shared.length === 1 && shared[0] === BOX) {
@@ -3045,14 +3049,14 @@ export function evaluateFit(ctx, state, req, id, external, load = null) {
         for (const p of ahead.slice(0, ahead.indexOf(e))) {
           if (passedOver(state, p, now) || !usesBox(p)) continue;
           if (fullSlotsOf(p).some((n) => slots.includes(n) && capacityOf(ctx.rules, ctx.env, n) <= 1)) continue; // waits for the same one-at-a-time slot: they run one after another (a larger slot lets them run side by side: they count)
-          const nd = headNeed(p); aBox += nd.box; aRam += nd.ram; aCpu += nd.cpu;
+          const nd = headNeed(p); aBox += nd.box; aRam += nd.ram; aCpu += fullSlotsOf(p).length ? capCpu(nd.cpu) : nd.cpu;
         }
         const boxOk = boxLimit - t.held - countedExt + give.box - chargeReq - aBox >= headBox;
         const ramOk2 = !(headRam > 0) || ramFree + give.ram - ramReq - aRam >= headRam;
         // With no box held cpuRoom is null; the cpu room is then the overload threshold less the busy cores.
         const slotCpuRoom = cpuRoom !== null ? cpuRoom
           : live && load && Number.isFinite(load.busy) && external !== null ? overloadThreshold(ctx) - load.busy : null;
-        const cpuOk2 = slotCpuRoom === null || slotCpuRoom + give.cpu - cpuReq - aCpu >= headCpu;
+        const cpuOk2 = slotCpuRoom === null || slotCpuRoom + give.cpu - cpuReq - aCpu >= capCpu(headCpuRaw);
         if (boxOk && ramOk2 && cpuOk2) {
           passed.push(e.id); passes.push({ id: e.id, kind: 'lane-room', shadowAt: 0 });
           reservedBox += headBox; reservedRam += headRam || 0;
