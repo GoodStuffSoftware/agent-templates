@@ -224,7 +224,10 @@ test('verdict rule: 20 percent, symbol reads, the 20-successor floor, partial ru
   assert.equal(f.status, 'fail'); assert.match(f.follows[0], /subagent_handoff_trial off/);
   assert.equal(verdictOf(base, fig(20, 500, 0)).status, 'fail');
   const few = verdictOf(base, fig(19, 100)); assert.equal(few.status, 'no-verdict'); assert.match(few.reason, /19 successors.*check again a week later/);
-  assert.equal(verdictOf(base, fig(40, 100, 1, true)).status, 'no-verdict');
+  const part = verdictOf(base, fig(40, 100, 1, true)); // a partial run with 20 or more successors counts, and says it was partial
+  assert.equal(part.status, 'pass'); assert.match(part.reason, /partial/);
+  assert.equal(verdictOf(base, fig(19, 100, 1, true)).status, 'no-verdict');
+  assert.equal(verdictOf(fig(30, 1000, 1, true), fig(40, 100)).status, 'pass'); assert.equal(baselineQualified(fig(30, 1000, 1, true)), true);
   assert.equal(verdictOf(fig(0, 0), fig(40, 100)).status, 'no-verdict');
   const thin = verdictOf(fig(MIN_SUCCESSORS - 1, 1000), fig(40, 100)); // a thin baseline is no baseline
   assert.equal(thin.status, 'no-verdict'); assert.match(thin.reason, /No baseline yet/);
@@ -240,6 +243,20 @@ test('a no-verdict check is repeated a week later over the longer window', async
   assert.equal(r.trial.verdict.status, 'no-verdict');
   assert.equal(checkDue(r.trial, NOW + 1 * 864e5), false);
   assert.equal(checkDue(r.trial, NOW + 7 * 864e5), true);
+  rmSync(w.root, { recursive: true, force: true });
+});
+
+test('a trial with no verdict after 3 checks ends as inconclusive and is not checked again', async () => {
+  const w = world({ pairs: 3, daysAgo: 2 });
+  const state = join(w.root, 'state');
+  await runBaseline({ state, telemetry: w.telemetry, projects: w.projects, now: NOW - 30 * 864e5 });
+  let r;
+  for (const k of [1, 2, 3]) {
+    r = await runCheck({ state, telemetry: w.telemetry, projects: w.projects, now: NOW + k * 864e5 });
+    assert.equal(r.trial.verdict.status, k < 3 ? 'no-verdict' : 'inconclusive', String(k));
+  }
+  assert.match(r.trial.verdict.reason, /Inconclusive after 3 checks/);
+  assert.equal(checkDue(r.trial, NOW + 60 * 864e5), false);
   rmSync(w.root, { recursive: true, force: true });
 });
 

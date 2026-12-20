@@ -26,7 +26,8 @@
 // VERDICT: A passes at 20% or more fewer mean re-viewed tokens per successor than the baseline; B passes when symbol reads are above zero.
 // A failing: switch the trial option subagent_handoff_trial off and take the record change out. B failing: take the outline text out of the
 // injected line. Both weeks need at least MIN_SUCCESSORS successors. A baseline under that records "no baseline yet", and `check` measures the
-// baseline week again until it qualifies; a check week under it gives no verdict (check again a week later, over the longer window).
+// baseline week again until it qualifies; a check week under it gives no verdict (check again a week later, over the longer window); after 3
+// checks with no verdict the trial ends as "inconclusive". A run the time limit stopped still counts when it has at least MIN_SUCCESSORS successors (the verdict says it was partial).
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync, renameSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { spawnSync } from 'node:child_process';
@@ -309,11 +310,12 @@ export async function measure({ telemetry, projects, from, to, limitMs = DEFAULT
 }
 
 // ---------- verdict ----------
-/** A baseline counts only with at least MIN_SUCCESSORS successors and a complete run; otherwise it is "no baseline yet". */
-export const baselineQualified = (b) => !!b && !b.partial && !!b.A && b.A.n >= MIN_SUCCESSORS && b.A.meanTokens > 0;
+/** A baseline counts with at least MIN_SUCCESSORS successors, also when the time limit stopped the run (the figures are then partial); otherwise it is "no baseline yet". */
+export const baselineQualified = (b) => !!b && !!b.A && b.A.n >= MIN_SUCCESSORS && b.A.meanTokens > 0;
 export function verdictOf(baseline, check) {
   const out = { at: check.measuredAt, status: 'no-verdict', A: null, B: null, follows: [] };
-  if (check.partial) { out.reason = 'The time limit stopped the run, so the figures are partial. Check again a week later.'; return out; }
+  const partialNote = check.partial || baseline?.partial ? ' The time limit stopped a run, so a figure is partial.' : '';
+  if (check.partial && !(check.A && check.A.n >= MIN_SUCCESSORS)) { out.reason = 'The time limit stopped the run, so the figures are partial. Check again a week later.'; return out; }
   if (!baselineQualified(baseline)) { out.reason = `No baseline yet: the week before the trial had ${baseline && baseline.A ? baseline.A.n : 0} successors${baseline && baseline.partial ? ' (partial run)' : ''}, and ${MIN_SUCCESSORS} are needed. No verdict: check again a week later.`; return out; }
   if (check.A.n < MIN_SUCCESSORS) { out.reason = `Only ${check.A.n} successors in the window, fewer than ${MIN_SUCCESSORS}. No verdict: check again a week later.`; return out; }
   const change = (check.A.meanTokens - baseline.A.meanTokens) / baseline.A.meanTokens;
@@ -323,7 +325,7 @@ export function verdictOf(baseline, check) {
   out.status = aPass && bPass ? 'pass' : 'fail';
   out.follows.push(aPass ? 'A passed: keep the trial option subagent_handoff_trial and the record change.' : 'A failed: switch the trial option subagent_handoff_trial off and take the record change out.');
   out.follows.push(bPass ? 'B passed: keep the outline text in the injected line.' : 'B failed: take the outline text out of the injected line.');
-  out.reason = `Mean re-viewed tokens per successor went from ${baseline.A.meanTokens} to ${check.A.meanTokens} (${(change * 100).toFixed(1)}%); symbol reads ${check.B.symbolReads}.`;
+  out.reason = `Mean re-viewed tokens per successor went from ${baseline.A.meanTokens} to ${check.A.meanTokens} (${(change * 100).toFixed(1)}%); symbol reads ${check.B.symbolReads}.${partialNote}`;
   return out;
 }
 
@@ -342,6 +344,7 @@ export function checkDue(trial, now = Date.now()) {
   return true;
 }
 
+const MAX_CHECKS = 3; // a trial that still has no verdict after this many checks ends as "inconclusive"
 export async function runBaseline(o) {
   const now = o.now ?? Date.now(); const existing = readTrial(o.state);
   if (existing && existing.baseline && !o.force) return { ok: false, message: 'A baseline already exists; use --force to replace it.', trial: existing };
@@ -360,6 +363,10 @@ export async function runCheck(o) {
   }
   const check = await measure({ ...o, from: start, to: Math.min(now, start + 7 * DAY_MS * (trial.check ? 2 : 1)) + 1, now });
   trial.check = check; trial.verdict = verdictOf(trial.baseline, check);
+  trial.checks = (trial.checks || 0) + 1;
+  if (trial.verdict.status === 'no-verdict' && trial.checks >= MAX_CHECKS) { // stop re-measuring the same data for ever
+    trial.verdict.status = 'inconclusive'; trial.verdict.reason += ` Inconclusive after ${trial.checks} checks: the trial stops here.`;
+  }
   writeTrial(o.state, trial); return { ok: true, trial };
 }
 
