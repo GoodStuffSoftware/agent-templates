@@ -21,7 +21,7 @@ import { createHash } from 'node:crypto';
 import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
 import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, breakStale, viewTokenizerStale, LOCK_STALE_MS } from './db.mjs';
-import { reindexView, prepareViewListing, startBuildingView, PassStopped, filesMissingContent, prepareContentJobs, storePreparedContent, reindexPaths, reindexRoots, refillPrepare, refillWrite, refillNeedsWrite, refillCounts, isStaleRow, REFILL_BATCH } from './indexer.mjs';
+import { reindexView, prepareViewListing, startBuildingView, PassStopped, filesMissingContent, prepareContentJobs, storePreparedContent, reindexPaths, reindexRoots, refillPrepare, refillWrite, refillNeedsWrite, refillCounts, workLanguages, isStaleRow, REFILL_BATCH } from './indexer.mjs';
 import { ensureGrammarsBackoff, grammarStatus, noNet, writeParseFailures } from './grammars.mjs';
 import { removeLegacyCodeGraph } from './sweep.mjs';
 import { normPath, readHead } from './repos.mjs';
@@ -266,9 +266,7 @@ export async function grammarStep(opts = {}) {
 
 // Rows a refill can take: files without symbols, plus rows read again because their language's queries changed (indexer.mjs isStaleRow).
 const workOf = (c) => c.pending + c.reread;
-// Languages the refill works. .vue is listed ready by grammarStatus only with the TypeScript grammar too, but a plain JavaScript .vue file parses with
-// the JavaScript grammar alone, so the refill takes .vue files then as well (a lang="ts" block waits, as an environment fault, until TypeScript is there).
-export const workLanguages = (st) => (st.languages.includes('javascript') && !st.languages.includes('vue') ? [...st.languages, 'vue'] : [...st.languages]);
+export { workLanguages };
 
 /** Rows of symbol work a refill could take right now (0 when no grammar is installed). Read-only; never throws. */
 export function refillPending(opts = {}) {

@@ -80,7 +80,7 @@ export function spaceRanges(brief) {
 // ---- the folder -------------------------------------------------------------------------------------------------------------
 const WIN = process.platform === 'win32';
 // A leading // is a network path (isNetworkPath): the lookbehind keeps its tail (//host/share/x -> /share/x, //tmp/x -> /tmp/x, //localhost/C$/x -> /x) from being read as a local path.
-const PATH_RE = /(?<![\w.~/$-])(?:[A-Za-z]:[\\/]|\/[a-z]\/(?=[\w.-])|\/(?=[\w.-]+\/))[^\s`'",;()<>|*?[\]]*[^\s`'",;()<>|*?[\].:]/g;
+const PATH_RE = /(?:(?<![\w.~-])[A-Za-z]:[\\/]|(?<![\w.~/$-])(?:\/[a-z]\/(?=[\w.-])|\/(?=[\w.-]+\/)))[^\s`'",;()<>|*?[\]]*[^\s`'",;()<>|*?[\].:]/g;
 
 // The raw value of the brief's own `WORKTREE:` (or `CWD:`) line, or null.
 export function worktreeLineValue(brief) {

@@ -844,6 +844,10 @@ function staleSql(lang) {
   return `(parse = 'ok' AND (${any.join(' OR ')}))`;
 }
 
+// Languages the refill works. .vue is listed ready by grammarStatus only with the TypeScript grammar too, but a plain JavaScript .vue file parses with
+// the JavaScript grammar alone, so the refill takes .vue files then as well (a lang="ts" block waits, as an environment fault, until TypeScript is there).
+export const workLanguages = (st) => (st.languages.includes('javascript') && !st.languages.includes('vue') ? [...st.languages, 'vue'] : [...st.languages]);
+
 /**
  * How much symbol work is left. languages: the languages the parser can use now (grammar and runtime installed).
  * Returns { pending: n, waiting: n, tried: n, byLanguage: {lang: n}, waitingLanguages: [lang], reread: n }:

@@ -103,11 +103,11 @@ export function retryReason(res, transcriptsRoot, stateOf = fileStateOf, locate 
     if (alt) now = stateOf(alt);
     if (now !== u.state) return `transcript ${String(u.sid).slice(0, 8)} is now ${now === 'missing' ? 'missing' : alt ? 'found under another project folder' : 'present or changed'}`;
   }
-  // the mark lists only some of the unread files: a change to one it does not list shows in the fingerprint of all the day's transcripts
+  // the mark lists only some of the unread files: one it does not list turning up or going missing shows in the fingerprint of which of the day's transcripts exist
   const unlisted = (m.unread || []).length < m.files - (m.inputs || []).length;
   if (unlisted && m.statesDigest && typeof statesDigestNow === 'function') {
     const now = statesDigestNow();
-    if (now && now !== m.statesDigest) return 'a transcript the mark does not list now looks different';
+    if (now && now !== m.statesDigest) return 'a transcript the mark does not list is now present or missing';
   }
   return '';
 }
