@@ -40,7 +40,7 @@ import { isCloudSession } from './context.mjs';
 import { APPROVED_CLASS, approvedPushClass, entryName, fileKey, lightPushDir, repoKey, submoduleSign, vouch } from './push-approval.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
 import { vitestOwnLimit, commandLineLimit } from './vitest-config.mjs';
-import { gpuCommand, gpuOffInText } from '../../scripts/lib/gpu-command.mjs';
+import { gpuCommand, gpuOffInText, queueStateDir, savedDriveKinds } from '../../scripts/lib/gpu-command.mjs';
 export const HEAVY_DENY_PREFIX = 'Heavy command ('; // the deny text starts with it; designed-denies.mjs lists it
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts');
@@ -879,7 +879,7 @@ export function classifyWords(rawWords, ctx, depth = 0) {
   let g = null;
   try {
     const { words, optOut } = stripPrefix(rawWords);
-    if (!optOut && words.length) g = gpuCommand(words, { rawWords, cwd: ctx.cwd, read: ctx.read, stat: ctx.stat, textOff: ctx.gpuOff === true });
+    if (!optOut && words.length) g = gpuCommand(words, { rawWords, cwd: ctx.cwd, read: ctx.read, stat: ctx.stat, textOff: ctx.gpuOff === true, platform: ctx.platform, driveKind: ctx.driveKind });
   } catch { g = null; }
   if (!g || !g.gpu) return r;
   return r ? { ...r, gpu: true, gpuWhy: g.why } : { class: 'gpu', gpu: true, gpuWhy: g.why };
@@ -1034,6 +1034,23 @@ function resolveTestScript(script, after, ctx, depth) {
 }
 
 /**
+ * True when the segment `segs[k]` runs in the background of the line: a lone `&` ends it, or ends a `|`, `&&` or `||` list it belongs to
+ * (also behind a closing `)`). The shell returns at once for such a step, so a lease taken around the line would end at once too.
+ * Not when a later step of the line is `wait`: the line then holds until the job ends, so `python train.py & wait` is a foreground job
+ * (the queue wrapper goes in front of the `&`, and `wait` waits for the wrapper).
+ */
+export function backgrounded(command, segs, k) {
+  const s = String(command ?? '');
+  for (let i = k; i < segs.length; i += 1) {
+    let rest = s.slice(segs[i].end);
+    if (rest[0] === ')') rest = rest.replace(/^\)\s*/, '');
+    if (/^&(?!&)/.test(rest)) return !segs.slice(i + 1).some((g) => /^wait(?:\s|$)/.test(g.text.trimStart()));
+    if (!/^(?:\|&?|&&|\|\|)/.test(rest)) return false;
+  }
+  return false;
+}
+
+/**
  * Classify a whole command. Returns { heavy: [{ class, start, end }], passed: [reason], flags }.
  * `start`/`end` index the original command string.
  */
@@ -1043,7 +1060,7 @@ export function classifyText(command, ctx, depth = 0) {
   try { scanned = scanCommand(command); } catch { return out; }
   out.flags = scanned.flags;
   if (depth === 0 && ctx.gpuOff === undefined) ctx = { ...ctx, gpuOff: gpuOffInText(command) };
-  for (const seg of scanned.segments) {
+  for (const [k, seg] of scanned.segments.entries()) {
     let r = null;
     // After a lone leading `cd <dir> &&` the segment runs in <dir>: judge it there (a start folder that is no repository must not hide it).
     const dir = depth === 0 ? segmentDir(command, seg.start, ctx.cwd, 'bash', ctx.exists) : ctx.cwd;
@@ -1051,14 +1068,18 @@ export function classifyText(command, ctx, depth = 0) {
     try { r = classifyWords(wordsOf(seg.text), here, depth); } catch { r = null; }
     if (!r) continue;
     if (r.pass) { out.passed.push(r.pass); continue; }
+    // A card job sent to the background inside the command would end its lease at once while it runs on: the graphics card is not asked for.
+    if (r.gpu && backgrounded(command, scanned.segments, k)) { if (r.class === 'gpu') continue; const { gpu: _g, gpuWhy: _w, ...rest } = r; r = rest; }
     if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.alts ? { alts: r.alts } : {}), ...(r.selfLeasing ? { selfLeasing: true } : {}), ...(r.push ? { push: r.push } : {}), ...(r.gpu ? { gpu: true, gpuWhy: r.gpuWhy } : {}) });
   }
   return out;
 }
 
 /** Classify with the real file system. */
-export function classifyCommand(command, { cwd, exists, read, stat, shell = 'bash' } = {}) {
+export function classifyCommand(command, { cwd, exists, read, stat, shell = 'bash', env = process.env, platform, driveKind } = {}) {
   const ctx = defaultCtx(cwd);
+  ctx.platform = platform;
+  ctx.driveKind = driveKind ?? savedDriveKinds(queueStateDir(env)); // Windows: only a drive the queue saved as a fixed disk is read; the file is read on the first question
   if (exists) ctx.exists = exists;
   if (read) { ctx.read = read; ctx.stat = stat; } // a pretend read has no real file to stat
   return classifyText(shell === 'powershell' ? psScanText(command) : command, ctx, 0);
@@ -1683,7 +1704,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     if (banned) return { action: 'deny', classes: [banned.rule], command: null, text: banned.text, banned: banned.rule };
     if (gateDisabledByEnv(env)) return none;
     if (shell === 'powershell' && /\$env:RESOURCE_QUEUE\s*=\s*['"]?0['"]?/i.test(command)) return none;
-    const found = classifyCommand(command, { cwd, exists, read, shell });
+    const found = classifyCommand(command, { cwd, exists, read, shell, env });
     if (!found.heavy.length) {
       // A command that already runs through the queue wrapper passes untouched; say so, so the hook can write a `queued` row
       // (in deny mode this is the only trace that a denial was followed by a queue-wrapped retry).

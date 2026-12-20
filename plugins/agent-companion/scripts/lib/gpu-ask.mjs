@@ -1,22 +1,49 @@
 // gpu-ask.mjs: before `resource-queue.mjs run` queues a command, find out whether the command will load the graphics card, so the
 // run can ask for the `gpu` slot by itself. Two sources: the command (gpu-command.mjs reads its words and, for a Python script, the
-// script and the modules it imports) and the job's own past runs (gpu-jobs.mjs, keyed by repository, program and first script).
-// Never throws and never waits for long: the command is read within about 100 ms, whatever it names.
+// script and the modules it imports) and the job's own past runs (gpu-jobs.mjs, keyed by repository, program and first script, plus the first arguments for a launcher such as npm or pytest).
+// Never throws and never waits for long: the command is read within about 100 ms, whatever it names (after that no key is made and nothing is remembered).
 
-import { existsSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { gpuCommand, gpuOffInText, winPath, RUN_LIMITS, SERVER_OFF } from './gpu-command.mjs';
+import { gpuCommand, gpuOffInText, offDisk, savedDriveKinds, winPath, DRIVE_KINDS_FILE, RUN_LIMITS, SERVER_OFF } from './gpu-command.mjs';
+import { parseDriveList } from './queue-app/outside.mjs';
 import { gpuJobKey, gpuRecord } from './gpu-jobs.mjs';
-import { scanCommand, wordsOf, stripPrefix, psScanText } from '../../hooks/lib/resource-gate.mjs';
+import { scanCommand, wordsOf, stripPrefix, psScanText, backgrounded } from '../../hooks/lib/resource-gate.mjs';
 import { projectLabel } from '../ci-budget.mjs';
 
 export const ASK_MS = 100;
+const DRIVE_REFRESH_MS = 30 * 60_000;
 const MAX_DEPTH = 3;
 const baseName = (w) => String(w ?? '').replace(/\\/g, '/').split('/').pop().replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();
 const OFF_VALUE = /^\s*(?:-1)?\s*$/;
 
+const realDriveList = () => new Promise((done) => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+  "Get-CimInstance Win32_LogicalDisk -Property DeviceID,DriveType | ForEach-Object { $_.DeviceID + '=' + $_.DriveType }"],
+{ windowsHide: true, timeout: 8000 }, (e, out) => done(e ? null : parseDriveList(out))));
+const savingNow = new Map();
+/**
+ * Windows: save which drives are fixed disks, in the queue's state folder, for the hook (it cannot ask Windows itself: that is a slow call).
+ * Started in the background, never awaited by `run`; not started when the saved file is under 30 minutes old. Returns the promise or null.
+ */
+export function saveDriveKinds(dir, { platform = process.platform, now = Date.now, list = realDriveList } = {}) {
+  if (platform !== 'win32' || !dir) return null;
+  if (savingNow.has(dir)) return savingNow.get(dir);
+  const file = join(dir, DRIVE_KINDS_FILE);
+  try { if (Math.abs(now() - Number(JSON.parse(readFileSync(file, 'utf8')).at)) < DRIVE_REFRESH_MS) return null; } catch { /* none yet */ }
+  const p = Promise.resolve().then(list).then((m) => {
+    if (!(m instanceof Map) || !m.size) return;
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ at: now(), fixed: [...m].filter(([, k]) => k === 'fixed').map(([l]) => l) }));
+    renameSync(tmp, file);
+  }).catch(() => {}).finally(() => savingNow.delete(dir));
+  savingNow.set(dir, p);
+  return p;
+}
+
 /** The checkout's top folder: the nearest folder at or above `cwd` that holds `.git` (a folder, or a file in a linked worktree). */
-export function checkoutRoot(cwd, exists = existsSync) {
+export function checkoutRoot(cwd, exists = existsSync, platform = process.platform, driveKind = null) {
+  if (offDisk(cwd, { platform, driveKind })) return resolve(cwd); // a share or a drive that is not a fixed disk: no file call (a dead one stalls it)
   let d = resolve(cwd);
   for (let i = 0; i < 40; i += 1) {
     if (exists(join(d, '.git'))) return d;
@@ -57,9 +84,12 @@ function innerText(w) {
  * Every plain command inside the text: segments split as the gate splits them, shell wrappers opened up to MAX_DEPTH.
  * A leading `cd <dir>` moves the folder for what follows. Returns [{ raw, words, cwd }].
  */
-function leaves(text, cwd, depth, out, platform) {
+function leaves(text, cwd, depth, out, platform, bgOuter = false, clock = { over: () => false, cut: false }) {
   let here = cwd;
-  for (const seg of scanCommand(text).segments) {
+  const scanned = scanCommand(text).segments;
+  for (const [k, seg] of scanned.entries()) {
+    if (clock.cut || clock.over()) { clock.cut = true; return out; } // out of time: the caller gives the answer it gives for a line it cannot read
+    const bg = bgOuter || backgrounded(text, scanned, k);
     const raw = wordsOf(seg.text);
     if (!raw.length) continue;
     const { words } = stripPrefix(raw);
@@ -67,8 +97,8 @@ function leaves(text, cwd, depth, out, platform) {
     const head = baseName(words[0]);
     if ((head === 'cd' || head === 'pushd') && words[1] && !words[1].startsWith('-')) { here = resolve(here, winPath(words[1], platform)); continue; }
     const inner = depth < MAX_DEPTH ? innerText(words) : null;
-    if (inner !== null) leaves(inner, here, depth + 1, out, platform);
-    else out.push({ raw, words: words.map((x) => winPath(x, platform)), cwd: here }); // Git Bash writes C:/x as /c/x
+    if (inner !== null) leaves(inner, here, depth + 1, out, platform, bg, clock);
+    else out.push({ raw, words: words.map((x) => winPath(x, platform)), cwd: here, bg }); // Git Bash writes C:/x as /c/x
   }
   return out;
 }
@@ -83,11 +113,23 @@ const HOUSEKEEPING = new Set([
  * The key a command line is remembered under: the first command that names a script, else the first one that is not housekeeping,
  * else none. It depends on the line only, so the same line gives the same key on every run.
  */
-function jobKey(found, exists) {
+function jobKey(found, exists, platform, driveKind, expired = () => false) {
   let second = null;
+  const folders = new Map(); // each folder is looked up once per call: the repository label and checkout root read the disk
+  const look = (cwd) => {
+    if (!folders.has(cwd)) {
+      let r = { off: offDisk(cwd, { platform, driveKind }) };
+      if (!r.off) { try { r = { off: false, repo: projectLabel(cwd), root: checkoutRoot(cwd, exists, platform, driveKind) }; } catch { r = { off: true }; } }
+      folders.set(cwd, r);
+    }
+    return folders.get(cwd);
+  };
   for (const lf of found) {
+    if (expired()) return null; // out of time: the answer the hook gives, nothing remembered
     let key = null;
-    try { key = gpuJobKey({ repo: projectLabel(lf.cwd), words: lf.words, cwd: lf.cwd, root: checkoutRoot(lf.cwd, exists) }) ?? null; } catch { key = null; }
+    const f = look(lf.cwd);
+    if (f.off) continue; // the repository label and checkout root look at the disk: not for a share, so no key
+    try { key = gpuJobKey({ repo: f.repo, words: lf.words, cwd: lf.cwd, root: f.root }) ?? null; } catch { key = null; }
     if (!key) continue;
     if (key.split('|')[2]) return key;
     if (second === null && !HOUSEKEEPING.has(baseName(lf.words[0]))) second = key;
@@ -104,17 +146,25 @@ const mbText =(mb) => `${(mb / 1024).toFixed(1)} GB`;
  *   ask   - add the `gpu` slot (the command uses the card, or its record says it did); false when declared or a server
  *   key   - the job's key for the ledger of past runs, or null
  *   needMb - the card memory to wait for: the record's, else 0 (the caller puts --gpu-mem in front)
- *   source - 'command' (the guess; --no-gpu turns it off) or 'record' (past runs; --no-gpu does not)
+ *   source - 'command' (the guess) or 'record' (past runs); --no-gpu turns both off and leaves the run out of the history
+ *   saveDrives - true only from the queue's own run command: starts the background lookup of drive types (a hidden PowerShell on Windows)
  *   why   - one plain line saying why `ask` is true
  */
-export function askGpu({ command, shell = '', cwd = process.cwd(), env = process.env, dir = '', noGpu = false, declared = false, now = Date.now, deps = {} } = {}) {
+export function askGpu({ command, shell = '', cwd = process.cwd(), env = process.env, dir = '', noGpu = false, declared = false, saveDrives = false, now = Date.now, deps = {} } = {}) {
   const out = { ask: false, key: null, needMb: 0, why: '', server: false, record: null, source: '' };
   if (!Array.isArray(command) || !command.length) return out;
   const t0 = now();
   const text0 = commandText(command, shell);
   const text = shell === 'powershell' ? psScanText(text0) : text0;
-  const found = leaves(text, cwd, 0, [], deps.platform ?? process.platform);
-  if (!found.length) return out;
+  // A step sent to the background inside the command returns at once, so a slot taken for it would end at once while it runs on: such a
+  // step is not asked about (the command is left as it is), and neither is its record.
+  const platform = deps.platform ?? process.platform;
+  // Drives the queue saved as fixed disks may be read (the system drive always); the file is read on the first question.
+  const driveKind = deps.driveKind ?? (dir ? savedDriveKinds(dir) : null);
+  if (saveDrives && dir && !deps.read && platform === process.platform) { try { saveDriveKinds(dir, { platform, list: deps.listDrives }); } catch { /* the next run tries again */ } }
+  const clock = { over: () => now() - t0 > ASK_MS, cut: false };
+  const found = leaves(text, cwd, 0, [], platform, false, clock).filter((lf) => !lf.bg);
+  if (clock.cut || !found.length) return out; // out of time: not asked, nothing remembered, as the hook answers
   const envOff = Object.prototype.hasOwnProperty.call(env, 'CUDA_VISIBLE_DEVICES') && OFF_VALUE.test(String(env.CUDA_VISIBLE_DEVICES ?? ''));
   const textOff = envOff || gpuOffInText(text0);
 
@@ -124,14 +174,15 @@ export function askGpu({ command, shell = '', cwd = process.cwd(), env = process
     for (const lf of found) {
       const left = ASK_MS - (now() - t0);
       if (left <= 0) break;
-      const g = gpuCommand(lf.words, { rawWords: lf.raw, cwd: lf.cwd, textOff, limits: { ...RUN_LIMITS, ms: Math.max(5, left) }, ...(deps.read ? { read: deps.read, stat: deps.stat } : {}) });
+      const g = gpuCommand(lf.words, { rawWords: lf.raw, cwd: lf.cwd, textOff, limits: { ...RUN_LIMITS, ms: Math.max(5, left) }, platform: deps.platform, driveKind, ...(deps.read ? { read: deps.read, stat: deps.stat } : {}) });
       if (g.gpu) { if (!noGpu) { hit = { lf, why: g.why }; break; } } else if (g.off === SERVER_OFF) out.server = true;
       else if (g.off) offBy = g.off;
     }
   }
   if (hit) out.server = false;
 
-  out.key = jobKey(found, deps.exists);
+  // --no-gpu: the run is not asked about, and it is not added to the history of card use either
+  out.key = noGpu ? null : jobKey(found, deps.exists, platform, driveKind, () => now() - t0 > ASK_MS);
 
   if (out.key && dir) {
     try { out.record = (deps.record ?? gpuRecord)(dir, out.key); } catch { out.record = null; }
@@ -139,7 +190,7 @@ export function askGpu({ command, shell = '', cwd = process.cwd(), env = process
   out.needMb = out.record?.usedCard ? out.record.needMb : 0;
 
   if (out.server) return out; // a server is left alone, whatever the record says
-  const recordYes = Boolean(out.record?.usedCard) && !offBy;
+  const recordYes = Boolean(out.record?.usedCard) && !offBy && !noGpu;
   if (declared) return out;
   if (hit) {
     out.ask = true; out.source = 'command';

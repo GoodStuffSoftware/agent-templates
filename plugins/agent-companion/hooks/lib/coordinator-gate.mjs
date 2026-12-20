@@ -36,7 +36,7 @@ export function modeFrom(value) {
 const CLOUD_TEST_SHAPE = /^\s*(?:\*\*|__)?\s*[A-Za-z0-9._/-]{1,200} [0-9a-f]{40}(?: [A-Za-z0-9._-]{1,60})?\s*$/;
 // A tag in capitals as a whole word at the start, with or without the colon and with anything short after it:
 // "ANSWER (item 4): yes", "DONE all merged", "FINDING - the queue stalls". Not CLOUD-TEST: it carries a request and needs its exact shape.
-const LOOSE_TAG_RE = new RegExp(`^(?:\\*\\*|__)?\\s{0,3}(${TAGS.filter((t) => t !== 'CLOUD-TEST').join('|')})(?![\\w-])`);
+const LOOSE_TAG_RE = new RegExp(`^(?:\\*\\*|__)?\\s{0,3}(${TAGS.filter((t) => t !== 'CLOUD-TEST').join('|')})(?![\\p{L}\\p{N}_-])`, 'u');
 const TAG_RE = new RegExp(`^(?:\\*\\*|__)?\\s{0,3}(${TAGS.join('|')})\\s{0,3}(?:\\*\\*|__)?\\s{0,3}:`, 'i');
 
 // The tag a message opens with (upper case), or null. With the colon right after the tag, case, leading whitespace and

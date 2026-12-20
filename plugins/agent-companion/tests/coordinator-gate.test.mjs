@@ -565,3 +565,9 @@ test('send gate: an untagged message of a child whose record is among the newest
     assert.equal(ok.stdout.trim(), '');
   } finally { w.fx.cleanup(); }
 });
+
+test('tagOf: a tag followed by a non-ASCII letter is not a tag', () => {
+  assert.equal(tagOf('DONE' + String.fromCharCode(233) + ' all merged'), null);
+  assert.equal(tagOf('DONE' + String.fromCharCode(233)), null);
+  assert.equal(tagOf('DONE all merged'), 'DONE');
+});

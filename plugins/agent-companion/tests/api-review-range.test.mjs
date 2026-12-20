@@ -201,3 +201,8 @@ test('pathsIn: a path with a doubled leading slash yields no path at all, not it
   assert.deepEqual(pathsIn('see //localhost/C$/Users/x/repo1 now'), []);
   assert.deepEqual(pathsIn('see C:/Users/x/repo1 and //tmp/y/z'), ['C:/Users/x/repo1']);
 });
+
+test('pathsIn: a drive path after file:/// is still read', () => {
+  assert.deepEqual(pathsIn('open file:///C:/Users/me/repo/a.js now'), ['C:/Users/me/repo/a.js']);
+  assert.deepEqual(pathsIn('see //host/C:/x/y'), ['C:/x/y']);
+});

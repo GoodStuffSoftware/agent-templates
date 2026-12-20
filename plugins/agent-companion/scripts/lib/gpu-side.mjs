@@ -9,6 +9,7 @@
  */
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { FUTURE_SKEW_MS } from './gpu-card.mjs';
 
 export const GPU_STALE_MS = 5 * 60_000; // a running controller writes at least every 60 s
 export const gpuSideFile = (dir, id) => join(dir, `lease-${id}.gpu`);
@@ -41,7 +42,7 @@ export function gpuEntries(raw) {
 export function gpuView(raw, now) {
   if (!raw) return null;
   const at = fin(raw.at);
-  const fresh = at !== null && now - at <= GPU_STALE_MS;
+  const fresh = at !== null && now - at <= GPU_STALE_MS && at - now <= FUTURE_SKEW_MS; // a file dated ahead of the clock says nothing about now
   const paused = fresh && raw.phase === 'paused';
   const written = Math.max(0, fin(raw.pausedMs) ?? 0);
   return {

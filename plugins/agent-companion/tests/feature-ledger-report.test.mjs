@@ -210,3 +210,15 @@ test('weekly run: due without a ledger or when the newest is older than 7 days; 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('candidateSignal: a newest ledger that left files out lists no candidates', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ac-cand-'));
+  try {
+    const feats = [{ id: 'resume_guard', deprecation: { candidate: true, reason: 'costs more than it saves' } }];
+    writeFileSync(join(dir, 'ledger-a.json'), JSON.stringify({ window: { until: '2026-12-01' }, features: feats, totals: {} }));
+    assert.match(candidateSignal(dir) || '', /resume_guard/);
+    writeFileSync(join(dir, 'ledger-b.json'), JSON.stringify({ window: { until: '2026-12-08' }, features: feats, totals: { incomplete: true, unread_files: 2 } }));
+    utimesSync(join(dir, 'ledger-b.json'), new Date(Date.now() + 5000), new Date(Date.now() + 5000));
+    assert.equal(candidateSignal(dir), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

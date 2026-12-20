@@ -273,7 +273,7 @@ function leadSessionsOf(rows) {
 }
 
 /**
- * A short fingerprint of how every lead transcript of the day looks now ('missing' or size:mtime, a stat per file, no read). A mark that lists
+ * A short fingerprint of which lead transcripts of the day exist now ('present' or 'missing', a stat per file, no read; a file that grows keeps it). A mark that lists
  * only the first MAX_UNREAD_LISTED unread files keeps it, so a later run can tell that one of the files it does not list has changed.
  */
 export function leadStatesDigest({ rows, transcriptsRoot, locate = null }) {
@@ -282,7 +282,7 @@ export function leadStatesDigest({ rows, transcriptsRoot, locate = null }) {
     let st = null;
     try { st = e.proj && transcriptsRoot ? statSync(join(transcriptsRoot, e.proj, `${e.sid}.jsonl`)) : null; } catch { st = null; }
     if (!st && typeof locate === 'function') { const alt = locate(String(e.sid)); try { st = alt ? statSync(alt) : null; } catch { st = null; } }
-    parts.push(`${e.sid}:${st ? `${st.size}:${Math.floor(st.mtimeMs)}` : 'missing'}`);
+    parts.push(`${e.sid}:${st ? 'present' : 'missing'}`);
   }
   return createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 12);
 }
