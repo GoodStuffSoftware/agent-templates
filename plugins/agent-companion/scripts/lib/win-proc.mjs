@@ -529,6 +529,46 @@ static class AcProc
         finally { Marshal.FreeHGlobal(buf); }
     }
 
+    // True when the process has threads and every one is suspended (ThreadState 5 = waiting, WaitReason 5 = suspended), read from
+    // the process list: SYSTEM_PROCESS_INFORMATION has NumberOfThreads at +4 and the thread rows (80 bytes each, 64-bit) at +256.
+    // A suspend of such a process is refused, so a pause never stacks and one resume always brings the process back.
+    static bool AllSuspended(long pid)
+    {
+        if (IntPtr.Size != 8) return false;
+        int size = 1 << 20;
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                int ret;
+                int st = NtQuerySystemInformation(5, buf, size, out ret);
+                if (st == unchecked((int)0xC0000004)) { size = Math.Max(size * 2, ret + (1 << 16)); continue; }
+                if (st != 0) return false;
+                int off = 0;
+                while (true)
+                {
+                    int next = Marshal.ReadInt32(buf, off);
+                    if (Marshal.ReadIntPtr(buf, off + 80).ToInt64() == pid)
+                    {
+                        int n = Marshal.ReadInt32(buf, off + 4);
+                        if (n <= 0) return false;
+                        for (int i = 0; i < n; i++)
+                        {
+                            int t = off + 256 + i * 80;
+                            if (Marshal.ReadInt32(buf, t + 68) != 5 || Marshal.ReadInt32(buf, t + 72) != 5) return false;
+                        }
+                        return true;
+                    }
+                    if (next == 0) return false;
+                    off += next;
+                }
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+        return false;
+    }
+
     static string PauseOne(string entry, bool suspend, long self, long parent)
     {
         string[] f = entry.Split(':');
@@ -548,6 +588,7 @@ static class AcProc
             if (!GetProcessTimes(h, out create, out exit, out kernel, out user)) return EndRow(pid, "no_rights", Marshal.GetLastWin32Error(), 0);
             long seen = create / 10000 - EPOCH_DIFF_MS;
             if (Math.Abs(seen - start) > 1) return EndRow(pid, "other_start", 0, seen);
+            if (suspend && AllSuspended(pid)) return EndRow(pid, "refused", 0, 0);
             int st = suspend ? NtSuspendProcess(h) : NtResumeProcess(h);
             if (st == 0) return EndRow(pid, suspend ? "suspended" : "resumed", 0, 0);
             return EndRow(pid, st == unchecked((int)0xC0000022) ? "no_rights" : "failed", st, 0);

@@ -19,7 +19,7 @@ export const DESKTOP_PROGRAMS = [
   'chrome.exe', 'msedge.exe', 'firefox.exe', 'opera.exe', 'brave.exe', 'vivaldi.exe', 'iexplore.exe', 'msedgewebview2.exe',
   'dwm.exe', 'explorer.exe', 'csrss.exe', 'winlogon.exe', 'system', 'registry', 'taskmgr.exe', 'searchhost.exe',
   'startmenuexperiencehost.exe', 'shellexperiencehost.exe', 'textinputhost.exe', 'applicationframehost.exe', 'lockapp.exe',
-  'claude.exe',
+  'claude.exe', 'code.exe',
   'nvidia overlay.exe', 'nvidia share.exe', 'nvcontainer.exe', 'gamebar.exe', 'gamebarftserver.exe',
   'discord.exe', 'slack.exe', 'teams.exe', 'ms-teams.exe', 'signal.exe', 'whatsapp.exe', 'telegram.exe', 'zoom.exe',
   'spotify.exe',
@@ -77,13 +77,20 @@ export function parseReading(raw, at = Date.now()) {
 
 // ---------------------------------------------------------------- the shared sample file
 
-/** The shared sample as {cur, prev}, or null (no file, unreadable, wrong shape). */
+/** True when r has the shape of a reading (a card reading needs its numbers and process list). */
+function validReading(r) {
+  if (!r || typeof r !== 'object' || typeof r.card !== 'boolean' || !Number.isFinite(r.at)) return false;
+  if (!r.card) return true;
+  return Number.isFinite(r.t) && Number.isFinite(r.totalB) && r.totalB > 0 && Number.isFinite(r.usedB) && r.usedB >= 0
+    && Array.isArray(r.procs) && r.procs.every((p) => p && Number.isInteger(p.pid) && p.eng && typeof p.eng === 'object');
+}
+
+/** The shared sample as {cur, prev}, or null (no file, unreadable, half written, wrong shape). */
 export function readSample(dir) {
   try {
     const s = JSON.parse(readFileSync(join(dir, GPU_SAMPLE_FILE), 'utf8'));
-    if (!s || s.v !== 1 || !s.cur || typeof s.cur.card !== 'boolean' || typeof s.cur.at !== 'number') return null;
-    const prev = s.prev && typeof s.prev.card === 'boolean' && typeof s.prev.at === 'number' ? s.prev : null;
-    return { cur: s.cur, prev };
+    if (!s || s.v !== 1 || !validReading(s.cur)) return null;
+    return { cur: s.cur, prev: validReading(s.prev) ? s.prev : null };
   } catch { return null; }
 }
 
@@ -99,10 +106,17 @@ export function writeSample(dir, sample) {
   } catch { try { unlinkSync(tmp); } catch { /* none */ } return false; }
 }
 
+/** True when the reading was taken no further back than cfg.maxSpanMs (and not in the future). */
+function isFresh(reading, now, c) {
+  const age = now - reading.at;
+  return age >= 0 && age <= c.maxSpanMs;
+}
+
 /**
  * The sample to decide on. A fresh reading is taken (read() resolves the helper's raw reply) only when the shared one is older
  * than cfg.maxAgeMs; the previous reading is kept as the older half of the pair unless it is too close in time to be useful.
- * Returns {cur, prev} or null (nothing shared and nothing readable): "unknown".
+ * Returns {cur, prev} or null (nothing shared and nothing readable, or the shared reading is older than cfg.maxSpanMs and a
+ * new one failed): "unknown". An old pair never decides anything.
  */
 export async function takeSample({ dir, read, now = Date.now(), cfg } = {}) {
   const c = gpuConfig(cfg);
@@ -110,7 +124,7 @@ export async function takeSample({ dir, read, now = Date.now(), cfg } = {}) {
   if (shared && now - shared.cur.at <= c.maxAgeMs && now - shared.cur.at >= 0) return shared;
   let cur = null;
   try { cur = typeof read === 'function' ? parseReading(await read(), now) : null; } catch { cur = null; }
-  if (!cur) return shared;
+  if (!cur) return shared && isFresh(shared.cur, now, c) ? shared : null;
   let prev = null;
   if (shared) prev = now - shared.cur.at >= c.minGapMs ? shared.cur : shared.prev;
   const next = { cur, prev };
@@ -171,13 +185,15 @@ export const programName = (name) => String(name || 'a program').replace(/\.exe$
 // ---------------------------------------------------------------- rules 2 and 3
 
 /**
- * Rule 2: the program outside the queue that counts, or null (none, or no card), or "unknown" (no usable pair of readings yet).
+ * Rule 2: the program outside the queue that counts, or null (none, or no card), or "unknown" (no usable pair of readings yet,
+ * or the newest reading is older than cfg.maxSpanMs at `now`).
  * It counts when it is not one of ownPids, not on the desktop list, holds at least cfg.minMemMb of card memory and averages at
- * least cfg.minUsePct. The busiest such program is returned as {pid, name, memMb, usePct, reason}.
+ * least cfg.minUsePct. A program whose memory figure is unreadable (null: a bogus counter value) counts on its use alone.
+ * The busiest such program is returned as {pid, name, memMb (null when unreadable), usePct, reason}.
  */
-export function outsideUser(sample, { ownPids = [], cfg } = {}) {
+export function outsideUser(sample, { ownPids = [], cfg, now = Date.now() } = {}) {
   const c = gpuConfig(cfg);
-  if (!sample?.cur) return 'unknown';
+  if (!sample?.cur || !isFresh(sample.cur, now, c)) return 'unknown';
   if (!sample.cur.card) return null;
   const use = averageUse(sample, c);
   if (!use) return 'unknown';
@@ -185,10 +201,10 @@ export function outsideUser(sample, { ownPids = [], cfg } = {}) {
   const desktop = new Set(c.desktop);
   let top = null;
   for (const u of use.values()) {
-    if (own.has(u.pid) || u.pid <= 4 || u.memB === null) continue;
+    if (own.has(u.pid) || u.pid <= 4) continue;
     if (desktop.has(String(u.name).toLowerCase())) continue;
-    const memMb = u.memB / 1048576;
-    if (memMb < c.minMemMb || u.usePct < c.minUsePct) continue;
+    const memMb = u.memB === null ? null : u.memB / 1048576;
+    if (u.usePct < c.minUsePct || (memMb !== null && memMb < c.minMemMb)) continue;
     if (!top || u.usePct > top.usePct) top = { pid: u.pid, name: programName(u.name), memMb, usePct: u.usePct };
   }
   if (!top) return null;
@@ -197,17 +213,19 @@ export function outsideUser(sample, { ownPids = [], cfg } = {}) {
 
 /** "the game is using the graphics card: 87% busy, 7.5 GB". */
 export function outsideReason(u) {
-  return `${programName(u.name)} is using the graphics card (${Math.round(u.usePct)}% busy, ${formatMb(u.memMb)})`;
+  const mem = typeof u.memMb === 'number' ? `, ${formatMb(u.memMb)}` : '';
+  return `${programName(u.name)} is using the graphics card (${Math.round(u.usePct)}% busy${mem})`;
 }
 
 /**
  * Rule 3 (memory part): free card memory (total minus used) must be at least need + margin. need = needMb, else half the card.
- * Returns {fits: true|false|null, freeMb, needMb, reason}; null = the card could not be read (or there is none).
+ * Returns {fits: true|false|null, freeMb, needMb, reason}; null = the card could not be read (or there is none, or the newest
+ * reading is older than cfg.maxSpanMs at `now`).
  */
-export function fits(sample, needMb, cfg) {
+export function fits(sample, needMb, cfg, now = Date.now()) {
   const c = gpuConfig(cfg);
   const cur = sample?.cur;
-  if (!cur) return { fits: null, freeMb: null, needMb: null, reason: 'the graphics card could not be read' };
+  if (!cur || !isFresh(cur, now, c)) return { fits: null, freeMb: null, needMb: null, reason: 'the graphics card could not be read' };
   if (!cur.card) return { fits: null, freeMb: null, needMb: null, reason: 'this machine has no graphics card to read' };
   const totalMb = cur.totalB / 1048576;
   const freeMb = Math.max(0, (cur.totalB - cur.usedB) / 1048576);
