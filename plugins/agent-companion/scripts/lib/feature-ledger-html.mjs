@@ -70,6 +70,7 @@ export function renderHtml(ledger) {
   const out = [];
   out.push(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Feature ledger ${esc(w.since.slice(0, 10))} to ${esc(w.until.slice(0, 10))}</title><style>${CSS}</style></head><body>`);
   out.push(`<h1>Feature ledger</h1><p class="dim">${esc(w.since.slice(0, 10))} to ${esc(w.until.slice(0, 10))} (${esc(w.days)} days). Report only: nothing is switched off by this page. All figures are percent of usage.</p>`);
+  if (t.incomplete) out.push(`<p><strong>Incomplete:</strong> ${esc(t.unread_files)} file(s) could not be read, so these figures leave them out${t.unread_note ? ` (${esc(t.unread_note)})` : ''}. This ledger is not used as earlier history.</p>`);
 
   out.push('<div class="cards">');
   out.push(`<div class="card"><b>${p2(t.feature_cost_pct)}</b>total feature cost</div>`);

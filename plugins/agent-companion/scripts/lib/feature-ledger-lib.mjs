@@ -1035,7 +1035,12 @@ export function benefitRows(source, telemetry) {
 }
 
 // windowKind: 'default' (the 28 days ending now, no flags) or 'custom' (--since or --until). projectPrefix: '' = every project.
-export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY, history = {}, projectPrefix = '', windowKind = 'default' }) {
+// A ledger built while files could not be read says so: totals.incomplete and totals.unread_files (a count), plus the one-line note. A complete ledger carries neither (ledgers stored before 0.36.22 never had them and still load).
+export function incompleteMark(unread) {
+  const n = Array.isArray(unread) ? unread.length : 0;
+  return n ? { incomplete: true, unread_files: n, unread_note: unreadNote(unread) } : {};
+}
+export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY, history = {}, projectPrefix = '', windowKind = 'default', unread = [] }) {
   const total = scan.totalUnits;
   const projOf = (sid) => scan.sessions.get(sid)?.proj || '(unmapped)';
   const tag = (rows) => rows.map((r) => ({ ...r, project: r.project || projOf(r.session_id) }));
@@ -1170,7 +1175,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     v: LEDGER_VERSION, generated_at: new Date().toISOString(),
     window: { since: new Date(since).toISOString(), until: new Date(until).toISOString(), days: Math.round((until - since) / 864e5), kind: windowKind },
     projectPrefix: projectPrefix || '',
-    totals: { feature_cost_pct: pct(totalCost, total), unattributed_pct: pct(unattributed.units, total), unattributed_injections: unattributed.n, sessions: scan.sessions.size, transcript_files: scan.files },
+    totals: { feature_cost_pct: pct(totalCost, total), unattributed_pct: pct(unattributed.units, total), unattributed_injections: unattributed.n, sessions: scan.sessions.size, transcript_files: scan.files, ...incompleteMark([...(scan.unread || []), ...unread]) },
     // beside the features (not netted against plan usage): API review dollars, and high-risk writer spawns with no reviewer (must be 0)
     apiBudget: apiBudgetDollars(telemetry), projectTierGuardrail: projectTierGuardrail(telemetry),
     holdout: hold.length ? { rows: telemetry.holdout.length, features: hold.map((h) => h.feature) } : { rows: telemetry.holdout.length },
@@ -1231,7 +1236,8 @@ export async function collectTelemetry(dir, since, until, { grantsDir = dir, unr
 const DAY_MS = 864e5;
 const CHAIN_TOLERANCE_MS = 3.5 * DAY_MS; // half the weekly cadence: a run lands 7 days plus drift after the last one, and weeklies 7 days apart never both fit
 // A ledger that may sit in the history chain: the default 28-day window (+/- 1 day), every project.
-const chainable = (d) => d && d.v === LEDGER_VERSION && d.window?.kind === 'default' && !d.projectPrefix
+const chainable = (d) => d && d.v === LEDGER_VERSION && !d.totals?.incomplete && // an incomplete ledger is no earlier history
+  d.window?.kind === 'default' && !d.projectPrefix
   && Number.isFinite(Date.parse(d.window.since)) && Number.isFinite(Date.parse(d.window.until))
   && Math.abs((Date.parse(d.window.until) - Date.parse(d.window.since)) / DAY_MS - 28) <= 1;
 
