@@ -551,7 +551,7 @@ if (typeof document !== 'undefined') (() => {
     if (hadAsk && !asking) (cancelling ? li.querySelector('summary') : btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true });
     const why = on ? [...new Set(acts.filter(([, a]) => !a.ok).map(([, a]) => a.why))] : [app.controls.why || 'View only.'];
     setText(li.querySelector('.ctl-note'), why.join(' '));
-    const msg = app.msgs.get(job.id);
+    const msg = app.msgs.get(job.id) ?? (job.tid ? app.msgs.get(job.tid) : undefined); // a refused cancel is kept under the ticket id; the running row is keyed by the lease id
     // A pause says itself through the mark and the reason; its "done" message would be a fourth saying. A cancel's line names the job.
     const live = msg && Date.now() - msg.at < MSG_MS && !(msg.ok && msg.act === 'pause') ? msg : null;
     const ctlMsg = li.querySelector('.ctl-msg');
@@ -638,7 +638,7 @@ if (typeof document !== 'undefined') (() => {
     else if (!cancelling) for (const t of [why.cancel, why.slow]) if (typeof t === 'string' && t && !says.includes(t)) says.push(t);
     for (const t of Array.isArray(c.notes) ? c.notes : []) if (typeof t === 'string' && t && !says.includes(t)) says.push(t);
     setText(li.querySelector('.ctl-note'), says.join(' '));
-    let msg = app.msgs.get(job.id);
+    let msg = app.msgs.get(job.id) ?? (job.tid ? app.msgs.get(job.tid) : undefined);
     // "It shows here in a moment" goes once the row shows it.
     if (msg && msg.ok && ((msg.act === 'slow-run' && c.slowed === true) || (msg.act === 'normal-run' && c.slowed === false))) { app.msgs.delete(job.id); msg = null; }
     const live = msg && Date.now() - msg.at < MSG_MS ? msg : null;

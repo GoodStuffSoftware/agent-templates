@@ -27,6 +27,22 @@ export function winPath(p, platform = process.platform) {
   return platform === 'win32' && /^\/[a-zA-Z](?:\/|$)/.test(s) ? `${s[1].toUpperCase()}:${s.slice(2) || '/'}` : s;
 }
 
+/**
+ * Windows only: a network share (`//host/share`, `\\host\share`) or a drive that is not a local fixed disk is never touched by a file call:
+ * a dead share stalls a synchronous call for about 20 s and a hook cannot cut it short. The same rule as the queue page's project finder
+ * (queue-app/outside.mjs). A drive whose type is not known is left alone too, except the system drive; `driveKind(letter)` ('fixed' | 'other' |
+ * undefined) lets a caller that knows the types allow more drives. Nothing here can wait for the answer: a hook starts fresh every time.
+ */
+export function offDisk(p, { platform = process.platform, driveKind = null, systemDrive = process.env.SystemDrive || 'C:' } = {}) {
+  if (platform !== 'win32') return false;
+  const s = String(p ?? '').replace(/\\/g, '/');
+  if (s.startsWith('//')) return true;
+  const d = /^([A-Za-z]):/.exec(s)?.[1]?.toLowerCase();
+  if (!d) return false;
+  const k = typeof driveKind === 'function' ? driveKind(d) : undefined;
+  return k === 'fixed' ? false : !(k === undefined && d === String(systemDrive).slice(0, 1).toLowerCase());
+}
+
 const baseName = (w) => String(w ?? '').replace(/\\/g, '/').split('/').pop().replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();
 const isFlag = (w) => /^-/.test(String(w));
 const ASSIGN = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
@@ -62,7 +78,7 @@ const SERVER_TOOLS = new Map([
 const SERVER_MODULES = [/(?:^|\.)api_server$/, /^llama_cpp\.server$/, /^vllm\.entrypoints\./];
 // A Python script whose own text starts a web server.
 const SERVER_TEXT = [
-  /\buvicorn\.(?:run|Server)\(/, /\b\w*(?:demo|interface|iface|blocks|app|ui)\w*\s*(?:\.queue\([^)]*\))?\.launch\(/i, /\bapp\.run\(/, /\bserve_forever\(/, /\bweb\.run_app\(/, /\bwebsockets\.(?:\w+\.)*serve\(/, /\bhypercorn\b[^\n]*\bserve\(/, /\bwaitress\.serve\(/,
+  /\buvicorn\.(?:run|Server)\(/, /(?:demo|interface|iface|blocks|app|ui)\w{0,60}\s*(?:\.queue\([^)]{0,400}\))?\.launch\(/i, /\bapp\.run\(/, /\bserve_forever\(/, /\bweb\.run_app\(/, /\bwebsockets\.(?:\w+\.)*serve\(/, /\bhypercorn\b[^\n]*\bserve\(/, /\bwaitress\.serve\(/,
 ];
 const SERVER = '\u0000server';
 // `python -m <module>`: modules that load the card by default (a prefix match on the dotted name).
@@ -160,8 +176,18 @@ const CPU_ARG = /\bdevice\s*=\s*['"]?(?:cpu|-1)['"]?\b/i;
 const DEVICE_ARG = /\bdevice\s*=/;
 function callsOf(src, name) {
   const out = [];
-  const re = new RegExp(`(?:${name})\\(([^)]*(?:\\([^)]*\\)[^)]*)*)\\)`, 'g');
-  for (const m of src.matchAll(re)) out.push(m[1]);
+  // The argument text of each `name(...)` call, read by hand with a bound (a 100 KB run of "(" with no ")" stays cheap); nested brackets are counted.
+  for (const m of src.matchAll(new RegExp(`(?:${name})\\(`, 'g'))) {
+    if (out.length >= 50) break;
+    const from = m.index + m[0].length;
+    const end = Math.min(src.length, from + 4000);
+    let depth = 0;
+    for (let i = from; i < end; i += 1) {
+      const c = src.charCodeAt(i);
+      if (c === 40) depth += 1;
+      else if (c === 41) { if (depth === 0) { out.push(src.slice(from, i)); break; } depth -= 1; }
+    }
+  }
   return out;
 }
 function defaultCardLibrary(src) {
@@ -182,7 +208,7 @@ function defaultCardLibrary(src) {
 
 /** Does Python source text move a model or tensors to the card? Asking only whether a card exists does not count. */
 export function textUsesCard(text) {
-  const src = String(text ?? '').split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  const src = stripComments(text ?? '');
   if (SCRIPT_OFF.test(src)) return '';
   if (defaultCardLibrary(src)) return 'loads a library that takes the card by default';
   if (!/cuda|gpu|CUDA/i.test(src)) return '';
@@ -323,6 +349,7 @@ function inspectScript(scriptPath, cwd, deps, limits = LIMITS, st = {}) {
   const text = load(main);
   if (text === null) return '';
   if (SERVER_TEXT.some((re) => re.test(stripComments(text)))) return SERVER;
+  if (over()) { st.cut = true; return ''; } // the bound is checked between the steps, not only in the loops
   const mainDir = dirname(scriptPath);
   const work = cwd ? resolve(cwd) : null;
   const ancestors = (d) => {
@@ -395,8 +422,12 @@ function inspectScript(scriptPath, cwd, deps, limits = LIMITS, st = {}) {
     if (vis.has(vk)) return false;
     vis.add(vk);
     if (SERVER_TEXT.some((re) => re.test(body))) return true;
-    for (const d of ent.f.bodies.keys()) {
-      if (d !== fn && new RegExp(`(?<![\\w.])(?:self\\.|cls\\.)?${d}\\s*\\(`).test(body) && serves(ent, d, depth, vis)) return true;
+    // The names this body calls, found in one pass (not one pattern per def: that is defs times text size); the time bound is checked per name.
+    const called = new Set();
+    for (const m of body.matchAll(/(?<![\w.])(?:self\.|cls\.)?(\w+)\s*\(/g)) if (m[1] !== fn && ent.f.bodies.has(m[1])) called.add(m[1]);
+    for (const d of called) {
+      if (over()) { st.cut = true; return false; }
+      if (serves(ent, d, depth, vis)) return true;
     }
     if (depth >= 2) return false;
     const via = (level, mod, name) => {
@@ -418,6 +449,7 @@ function inspectScript(scriptPath, cwd, deps, limits = LIMITS, st = {}) {
     return false;
   };
   if (serves(prep(main, scriptPath, text), null, 0, new Set())) return SERVER;
+  if (over()) { st.cut = true; return ''; }
   const mainWhy = textUsesCard(text);
   if (mainWhy) return `${shortName(scriptPath)} ${mainWhy}`;
 
@@ -462,7 +494,13 @@ export function scriptUsesCard(scriptPath, cwd, deps, limits, info = {}) {
   return r === SERVER ? '' : r;
 }
 
-const stripComments = (t) => String(t).split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+// The text without its comment lines. The same text is stripped several times in one walk, so the last answer is kept.
+let lastStripIn = null; let lastStripOut = '';
+function stripComments(t) {
+  const src = String(t);
+  if (src !== lastStripIn) { lastStripOut = src.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n'); lastStripIn = src; }
+  return lastStripOut;
+}
 const shortName = (p) => String(p).replace(/\\/g, '/').split('/').pop();
 
 // ---------------------------------------------------------------- the command
@@ -512,8 +550,16 @@ export function gpuCommand(words, opts = {}) {
 
 function findWhy(cmd, w, args, raw, opts, viaRunner, st = {}) {
   const lim = { ...LIMITS, ...(opts.limits || {}) };
-  const deps = { ...(opts.read ? { read: opts.read, stat: opts.stat } : realDeps()) };
+  const dopts = { platform: opts.platform, driveKind: opts.driveKind };
+  const off = (p) => offDisk(p, dopts);
+  // Every file call goes through here, so a path on a share or a drive that is not a fixed disk is never read, whichever step built it.
+  const raw0 = opts.read ? { read: opts.read, stat: opts.stat } : realDeps();
+  const deps = {
+    read: (p) => { if (off(p)) throw new Error('not read: off disk'); return raw0.read(p); },
+    ...(typeof raw0.stat === 'function' ? { stat: (p) => { if (off(p)) throw new Error('not read: off disk'); return raw0.stat(p); } } : {}),
+  };
   const cwd = opts.cwd || process.cwd();
+  const cwdOff = off(cwd); // a working folder on a share: relative paths and the folder's own searches are left alone
   // Python in any form.
   if (isPython(cmd) || (viaRunner && /\.pyw?$/i.test(w[0]))) {
     const py = isPython(cmd) ? args : w;
@@ -529,8 +575,9 @@ function findWhy(cmd, w, args, raw, opts, viaRunner, st = {}) {
         if (fromFlag) return fromFlag;
         const rel = mod.split('.').join('/');
         for (const cand of [`${rel}.py`, `${rel}/__main__.py`]) {
+          if (cwdOff && !isAbsolute(cand)) continue;
           const p = isAbsolute(cand) ? cand : join(cwd, cand);
-          const r = inspectScript(p, cwd, deps, lim, st);
+          const r = inspectScript(p, cwdOff ? null : cwd, deps, lim, st);
           if (r) return r;
         }
         return '';
@@ -539,7 +586,8 @@ function findWhy(cmd, w, args, raw, opts, viaRunner, st = {}) {
       if (fromFlag) return fromFlag;
       if (!/\.pyw?$/i.test(a)) return '';
       const sp = winPath(a);
-      return inspectScript(isAbsolute(sp) ? sp : resolve(cwd, sp), cwd, deps, lim, st);
+      if (off(sp) || (cwdOff && !isAbsolute(sp))) return ''; // a share, or a path that would start from one: not read, not known
+      return inspectScript(isAbsolute(sp) ? sp : resolve(cwd, sp), cwdOff ? null : cwd, deps, lim, st);
     }
     return fromFlag;
   }

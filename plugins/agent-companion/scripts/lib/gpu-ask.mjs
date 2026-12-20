@@ -5,9 +5,9 @@
 
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { gpuCommand, gpuOffInText, winPath, RUN_LIMITS, SERVER_OFF } from './gpu-command.mjs';
+import { gpuCommand, gpuOffInText, offDisk, winPath, RUN_LIMITS, SERVER_OFF } from './gpu-command.mjs';
 import { gpuJobKey, gpuRecord } from './gpu-jobs.mjs';
-import { scanCommand, wordsOf, stripPrefix, psScanText } from '../../hooks/lib/resource-gate.mjs';
+import { scanCommand, wordsOf, stripPrefix, psScanText, backgrounded } from '../../hooks/lib/resource-gate.mjs';
 import { projectLabel } from '../ci-budget.mjs';
 
 export const ASK_MS = 100;
@@ -16,7 +16,8 @@ const baseName = (w) => String(w ?? '').replace(/\\/g, '/').split('/').pop().rep
 const OFF_VALUE = /^\s*(?:-1)?\s*$/;
 
 /** The checkout's top folder: the nearest folder at or above `cwd` that holds `.git` (a folder, or a file in a linked worktree). */
-export function checkoutRoot(cwd, exists = existsSync) {
+export function checkoutRoot(cwd, exists = existsSync, platform = process.platform) {
+  if (offDisk(cwd, { platform })) return resolve(cwd); // a share or a drive that is not a fixed disk: no file call (a dead one stalls it)
   let d = resolve(cwd);
   for (let i = 0; i < 40; i += 1) {
     if (exists(join(d, '.git'))) return d;
@@ -57,9 +58,11 @@ function innerText(w) {
  * Every plain command inside the text: segments split as the gate splits them, shell wrappers opened up to MAX_DEPTH.
  * A leading `cd <dir>` moves the folder for what follows. Returns [{ raw, words, cwd }].
  */
-function leaves(text, cwd, depth, out, platform) {
+function leaves(text, cwd, depth, out, platform, bgOuter = false) {
   let here = cwd;
-  for (const seg of scanCommand(text).segments) {
+  const scanned = scanCommand(text).segments;
+  for (const [k, seg] of scanned.entries()) {
+    const bg = bgOuter || backgrounded(text, scanned, k);
     const raw = wordsOf(seg.text);
     if (!raw.length) continue;
     const { words } = stripPrefix(raw);
@@ -67,8 +70,8 @@ function leaves(text, cwd, depth, out, platform) {
     const head = baseName(words[0]);
     if ((head === 'cd' || head === 'pushd') && words[1] && !words[1].startsWith('-')) { here = resolve(here, winPath(words[1], platform)); continue; }
     const inner = depth < MAX_DEPTH ? innerText(words) : null;
-    if (inner !== null) leaves(inner, here, depth + 1, out, platform);
-    else out.push({ raw, words: words.map((x) => winPath(x, platform)), cwd: here }); // Git Bash writes C:/x as /c/x
+    if (inner !== null) leaves(inner, here, depth + 1, out, platform, bg);
+    else out.push({ raw, words: words.map((x) => winPath(x, platform)), cwd: here, bg }); // Git Bash writes C:/x as /c/x
   }
   return out;
 }
@@ -83,11 +86,12 @@ const HOUSEKEEPING = new Set([
  * The key a command line is remembered under: the first command that names a script, else the first one that is not housekeeping,
  * else none. It depends on the line only, so the same line gives the same key on every run.
  */
-function jobKey(found, exists) {
+function jobKey(found, exists, platform) {
   let second = null;
   for (const lf of found) {
     let key = null;
-    try { key = gpuJobKey({ repo: projectLabel(lf.cwd), words: lf.words, cwd: lf.cwd, root: checkoutRoot(lf.cwd, exists) }) ?? null; } catch { key = null; }
+    if (offDisk(lf.cwd, { platform })) continue; // the repository label and checkout root look at the disk: not for a share, so no key
+    try { key = gpuJobKey({ repo: projectLabel(lf.cwd), words: lf.words, cwd: lf.cwd, root: checkoutRoot(lf.cwd, exists, platform) }) ?? null; } catch { key = null; }
     if (!key) continue;
     if (key.split('|')[2]) return key;
     if (second === null && !HOUSEKEEPING.has(baseName(lf.words[0]))) second = key;
@@ -113,7 +117,9 @@ export function askGpu({ command, shell = '', cwd = process.cwd(), env = process
   const t0 = now();
   const text0 = commandText(command, shell);
   const text = shell === 'powershell' ? psScanText(text0) : text0;
-  const found = leaves(text, cwd, 0, [], deps.platform ?? process.platform);
+  // A step sent to the background inside the command returns at once, so a slot taken for it would end at once while it runs on: such a
+  // step is not asked about (the command is left as it is), and neither is its record.
+  const found = leaves(text, cwd, 0, [], deps.platform ?? process.platform).filter((lf) => !lf.bg);
   if (!found.length) return out;
   const envOff = Object.prototype.hasOwnProperty.call(env, 'CUDA_VISIBLE_DEVICES') && OFF_VALUE.test(String(env.CUDA_VISIBLE_DEVICES ?? ''));
   const textOff = envOff || gpuOffInText(text0);
@@ -124,14 +130,14 @@ export function askGpu({ command, shell = '', cwd = process.cwd(), env = process
     for (const lf of found) {
       const left = ASK_MS - (now() - t0);
       if (left <= 0) break;
-      const g = gpuCommand(lf.words, { rawWords: lf.raw, cwd: lf.cwd, textOff, limits: { ...RUN_LIMITS, ms: Math.max(5, left) }, ...(deps.read ? { read: deps.read, stat: deps.stat } : {}) });
+      const g = gpuCommand(lf.words, { rawWords: lf.raw, cwd: lf.cwd, textOff, limits: { ...RUN_LIMITS, ms: Math.max(5, left) }, platform: deps.platform, driveKind: deps.driveKind, ...(deps.read ? { read: deps.read, stat: deps.stat } : {}) });
       if (g.gpu) { if (!noGpu) { hit = { lf, why: g.why }; break; } } else if (g.off === SERVER_OFF) out.server = true;
       else if (g.off) offBy = g.off;
     }
   }
   if (hit) out.server = false;
 
-  out.key = jobKey(found, deps.exists);
+  out.key = jobKey(found, deps.exists, deps.platform ?? process.platform);
 
   if (out.key && dir) {
     try { out.record = (deps.record ?? gpuRecord)(dir, out.key); } catch { out.record = null; }
