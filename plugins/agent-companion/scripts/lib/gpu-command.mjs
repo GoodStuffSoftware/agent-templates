@@ -16,7 +16,10 @@
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
-export const LIMITS = Object.freeze({ files: 6, fileBytes: 256 * 1024, totalBytes: 768 * 1024, ms: 25 });
+// The bound on reading a script and its modules: files (the script counts), bytes per file and together, milliseconds. LIMITS is for the
+// hook (about 25 ms to spare); RUN_LIMITS is for the queue's own `run` command, which has more room. Pass `opts.limits` to change any of them.
+export const LIMITS = Object.freeze({ files: 12, fileBytes: 256 * 1024, totalBytes: 1024 * 1024, ms: 25 });
+export const RUN_LIMITS = Object.freeze({ files: 60, fileBytes: 512 * 1024, totalBytes: 4 * 1024 * 1024, ms: 400 });
 
 const baseName = (w) => String(w ?? '').replace(/\\/g, '/').split('/').pop().replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();
 const isFlag = (w) => /^-/.test(String(w));
@@ -145,89 +148,223 @@ const DEVICE_IDIOM = /(?:\bdevice\w*\s*=\s*|torch\.device\()\s*\(?\s*['"]cuda(?:
 const MOVE_TO_VAR = /\.to\(\s*(?:device\s*=\s*)?[A-Za-z_][\w.]*\s*[,)]|\.cuda\(|device\s*=\s*[A-Za-z_]*device\b/;
 const SCRIPT_OFF = /CUDA_VISIBLE_DEVICES['"\]\s]*(?:=|,)\s*['"](?:-1)?['"]/;
 
+// Libraries that take the card by default without naming it. Each counts only with its own import in the same file, and not when the call
+// itself picks the CPU (device="cpu") or a device the script chooses by variable (not known, so not a match).
+const CPU_ARG = /\bdevice\s*=\s*['"]?(?:cpu|-1)['"]?\b/i;
+const DEVICE_ARG = /\bdevice\s*=/;
+function callsOf(src, name) {
+  const out = [];
+  const re = new RegExp(`(?:${name})\\(([^)]*(?:\\([^)]*\\)[^)]*)*)\\)`, 'g');
+  for (const m of src.matchAll(re)) out.push(m[1]);
+  return out;
+}
+function defaultCardLibrary(src) {
+  if (/\bimport\s+(?:[\w, \t]*,\s*)?whisper\b|\bfrom\s+whisper\s+import\b/.test(src)) {
+    if (callsOf(src, '\\bload_model').some((a) => !DEVICE_ARG.test(a) || /device\s*=\s*['"](?:auto|cuda[^'"]*)['"]/.test(a))) return true;
+  }
+  if (/\bfrom\s+faster_whisper\s+import\b|\bimport\s+faster_whisper\b/.test(src)) {
+    if (callsOf(src, '\\bWhisperModel').some((a) => !DEVICE_ARG.test(a) || /device\s*=\s*['"](?:auto|cuda[^'"]*)['"]/.test(a))) return true;
+  }
+  if (/\bfrom\s+ultralytics\s+import\b|\bimport\s+ultralytics\b/.test(src) && /\bYOLO\(|\bRTDETR\(|\bSAM\(/.test(src) && !CPU_ARG.test(src)) {
+    if (/\.(?:train|predict|track|val)\(/.test(src)) return true;
+  }
+  if (/\bfrom\s+transformers\s+import\b[^\n]*\bpipeline\b|\btransformers\.pipeline\(/.test(src)) {
+    if (callsOf(src, '\\bpipeline').some((a) => /\bdevice\s*=\s*(?:[1-9]\d*|0)\b/.test(a))) return true;
+  }
+  return false;
+}
+
 /** Does Python source text move a model or tensors to the card? Asking only whether a card exists does not count. */
 export function textUsesCard(text) {
   const src = String(text ?? '').split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
-  if (!/cuda|gpu|CUDA/i.test(src)) return '';
   if (SCRIPT_OFF.test(src)) return '';
+  if (defaultCardLibrary(src)) return 'loads a library that takes the card by default';
+  if (!/cuda|gpu|CUDA/i.test(src)) return '';
   for (const re of MOVE_DIRECT) if (re.test(src)) return 'moves a model or tensors to the card';
   if (DEVICE_IDIOM.test(src) && MOVE_TO_VAR.test(src)) return 'moves a model or tensors to the card';
   return '';
 }
 
-function localImports(text) {
-  const mods = [];
-  const seen = new Set();
-  const add = (m) => { if (m && !seen.has(m) && mods.length < 24) { seen.add(m); mods.push(m); } };
-  for (const m of String(text).matchAll(/^[ \t]*import[ \t]+([\w.]+(?:[ \t]*,[ \t]*[\w.]+)*)/gm)) for (const p of m[1].split(',')) add(p.trim());
-  for (const m of String(text).matchAll(/^[ \t]*from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+([\w, \t]+)/gm)) {
-    const base = m[1];
-    if (base && !/^\.*$/.test(base)) add(base);
-    for (const n of m[2].split(',')) { const name = n.trim().split(/\s+/)[0]; if (/^\w+$/.test(name)) add(`${base.endsWith('.') || base === '' ? base : `${base}.`}${name}`); }
+// ---------------------------------------------------------------- following a script's own modules
+
+// Names that are never a local file worth reading (the standard library and the usual third-party packages): skipped without a probe.
+const SKIP_MODULES = new Set(('os sys re json math time random hashlib argparse subprocess shutil tempfile pathlib typing collections itertools functools ' +
+  'dataclasses logging warnings traceback glob io csv sqlite3 threading multiprocessing concurrent asyncio socket http urllib uuid datetime copy pickle struct ' +
+  'statistics difflib string textwrap signal platform ctypes contextlib abc enum unittest numpy scipy pandas matplotlib torch torchaudio torchvision ' +
+  'transformers soundfile librosa PIL cv2 requests yaml tqdm onnxruntime sklearn numba').split(' '));
+
+/** Imports of a Python text: [{ level, mod, names }] for `import a.b as c, d` and `from .x import (y as z, w)`, also indented ones. */
+function importStatements(text) {
+  const out = [];
+  const src = stripComments(text);
+  for (const m of src.matchAll(/^[ \t]*(?:try:[ \t]*|else:[ \t]*)?import[ \t]+([^\n;#]+)/gm)) {
+    for (const p of m[1].split(',')) { const n = p.trim().split(/\s+/)[0]; if (/^[\w.]+$/.test(n)) out.push({ level: 0, mod: n, names: [] }); }
   }
-  return mods;
+  for (const m of src.matchAll(/^[ \t]*(?:try:[ \t]*|else:[ \t]*)?from[ \t]+(\.*)([\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n;#]+)/gm)) {
+    const names = m[3].replace(/[()]/g, ' ').split(',').map((p) => p.trim().split(/\s+/)[0]).filter((n) => /^\w+$/.test(n));
+    if (m[1].length || m[2]) out.push({ level: m[1].length, mod: m[2], names });
+  }
+  return out;
+}
+
+/** The string parts of the folder a `sys.path.insert(0, ...)` or `.append(...)` adds: ["rebuild", "voices"] for os.path.join(ROOT, "rebuild", "voices"). */
+function sysPathParts(text) {
+  const src = stripComments(text);
+  const out = [];
+  for (const m of src.matchAll(/\bsys\.path\.(?:insert|append)\(\s*(?:-?\d+\s*,\s*)?([^\n;]*)/g)) {
+    let expr = m[1].replace(/;.*$/, '');
+    const id = /^\s*([A-Za-z_]\w*)\s*\)?\s*(?:;.*)?$/.exec(expr);
+    if (id) { const a = new RegExp(`^\\s*${id[1]}\\s*=\\s*([^\\n]*)`, 'm').exec(src); if (a) expr = a[1]; }
+    const lits = [...expr.matchAll(/(['"])((?:(?!\1)[^\\\n])*)\1/g)].map((x) => x[2]).filter((s) => s !== '' && !/[*{}]/.test(s));
+    if (lits.length) out.push(lits);
+  }
+  return out.slice(0, 8);
 }
 
 function realDeps() {
   return {
     read: (p) => readFileSync(p, 'utf8'),
-    stat: (p) => { const s = statSync(p); return { isFile: s.isFile(), size: s.size }; },
+    stat: (p) => { const s = statSync(p); return { isFile: s.isFile(), isDir: s.isDirectory(), size: s.size }; },
   };
 }
 
-/** The text of a file when it is a regular file under the byte limit, else null. Never throws. */
-function readLimited(path, deps, budget) {
-  try {
-    let size = null;
-    if (typeof deps.stat === 'function') {
-      const st = deps.stat(path);
-      if (!st || !st.isFile) return null;
-      size = st.size;
-      if (size > LIMITS.fileBytes || budget.bytes + size > LIMITS.totalBytes) return null;
-    }
-    const text = deps.read(path);
-    if (typeof text !== 'string' || text.length > LIMITS.fileBytes || budget.bytes + text.length > LIMITS.totalBytes) return null;
-    budget.bytes += text.length;
-    return text;
-  } catch { return null; }
-}
+const slash = (p) => String(p).replace(/\\/g, '/');
 
 /**
- * Read a Python script and the local modules it imports directly. Returns a reason or ''. Limits: LIMITS.files files, LIMITS.fileBytes
- * each, LIMITS.totalBytes together, LIMITS.ms of time; anything over, missing or unreadable is skipped (not known).
+ * A walk over a script and the local modules it imports, breadth first (direct imports before deeper ones), the way Python finds them:
+ * the script's folder, folders added with sys.path.insert/append (tried against the script's folder, its parents up to the repository root
+ * and the working directory), and the working directory. Packages (a folder with __init__.py) and `from . import x` are followed.
+ * `limits` bounds files, bytes and time; `st.cut` is set when the bound stopped the walk with something left unread.
  */
-export function scriptUsesCard(scriptPath, cwd, deps) {
-  const r = inspectScript(scriptPath, cwd, deps);
-  return r === SERVER ? '' : r;
-}
-
-function inspectScript(scriptPath, cwd, deps) {
+function inspectScript(scriptPath, cwd, deps, limits = LIMITS, st = {}) {
   const started = Date.now();
-  const budget = { bytes: 0 };
-  const text = readLimited(scriptPath, deps, budget);
+  const over = () => Date.now() - started > limits.ms;
+  const probes = new Map();
+  const probe = (p) => {
+    const key = slash(p);
+    if (probes.has(key)) return probes.get(key);
+    let r = null;
+    try {
+      if (typeof deps.stat === 'function') {
+        const s = deps.stat(p);
+        if (s && s.isFile) r = { path: p, size: s.size, text: null };
+      } else {
+        const t = deps.read(p);
+        if (typeof t === 'string') r = { path: p, size: t.length, text: t };
+      }
+    } catch { r = null; }
+    probes.set(key, r);
+    return r;
+  };
+  const dirOk = (d) => {
+    if (typeof deps.stat !== 'function') return true;
+    try { const s = deps.stat(d); return !!s && s.isDir !== false && !s.isFile; } catch { return false; }
+  };
+  const bytes = { n: 0 };
+  const load = (f) => {
+    if (f.size > limits.fileBytes || bytes.n + f.size > limits.totalBytes) { st.cut = true; return null; }
+    if (f.text === null) {
+      try { const t = deps.read(f.path); if (typeof t !== 'string') return null; f.text = t; } catch { return null; }
+    }
+    if (f.text.length > limits.fileBytes || bytes.n + f.text.length > limits.totalBytes) { st.cut = true; return null; }
+    bytes.n += f.text.length;
+    return f.text;
+  };
+
+  const main = probe(scriptPath);
+  if (!main) return '';
+  const text = load(main);
   if (text === null) return '';
   if (SERVER_TEXT.some((re) => re.test(stripComments(text)))) return SERVER;
-  if (textUsesCard(text)) return `${shortName(scriptPath)} ${textUsesCard(text)}`;
-  const dirs = [dirname(scriptPath)];
-  if (cwd && resolve(cwd) !== resolve(dirs[0])) dirs.push(resolve(cwd));
-  let files = 1;
-  for (const mod of localImports(text)) {
-    if (files >= LIMITS.files || Date.now() - started > LIMITS.ms) break;
-    const rel = mod.replace(/^\.+/, '').split('.').join('/');
-    if (!rel) continue;
-    for (const d of dirs) {
-      let hit = null;
-      for (const cand of [`${rel}.py`, `${rel}/__init__.py`]) {
-        const t = readLimited(join(d, cand), deps, budget);
-        if (t !== null) { hit = { cand, t }; break; }
+  const mainWhy = textUsesCard(text);
+  if (mainWhy) return `${shortName(scriptPath)} ${mainWhy}`;
+
+  const mainDir = dirname(scriptPath);
+  const work = cwd ? resolve(cwd) : null;
+  const ancestors = (d) => {
+    const out = [];
+    let cur = resolve(d);
+    for (let i = 0; i < 6; i += 1) {
+      out.push(cur);
+      let isRoot = false;
+      try { const s = typeof deps.stat === 'function' ? deps.stat(join(cur, '.git')) : null; isRoot = !!s; } catch { isRoot = false; }
+      const up = dirname(cur);
+      if (isRoot || up === cur) break;
+      cur = up;
+    }
+    return out;
+  };
+  const roots = [];
+  const rootSeen = new Set();
+  const addRoot = (d) => { const k = slash(d); if (rootSeen.has(k) || roots.length >= 24 || !dirOk(d)) return; rootSeen.add(k); roots.push(d); };
+  addRoot(mainDir);
+  const addPathParts = (fileText, fileDir) => {
+    const bases = [...new Set([fileDir, mainDir, ...(work ? [work] : []), ...ancestors(fileDir)].map((d) => resolve(d)))];
+    for (const lits of sysPathParts(fileText)) {
+      // the whole join, then each literal alone (a folder found by a search expression names it among other strings)
+      const sets = [lits, ...(lits.length > 1 ? [...new Set(lits)].filter((x) => !/\.\w+$/.test(x)).map((x) => [x]) : [])];
+      for (const parts of sets) {
+        for (const b of bases) { const abs = isAbsolute(parts[0]) ? join(...parts) : join(b, ...parts); addRoot(resolve(abs)); }
       }
-      if (!hit) continue;
-      files += 1;
-      if (textUsesCard(hit.t)) return `${shortName(scriptPath)} imports ${hit.cand}, which moves a model or tensors to the card`;
-      break;
+    }
+  };
+  addPathParts(text, mainDir);
+  if (work) addRoot(work);
+
+  const seen = new Set([slash(scriptPath)]);
+  const queue = [{ file: main, dir: mainDir, name: shortName(scriptPath), text }];
+  let files = 1;
+  const find = (level, mod, fromDir) => {
+    const rel = mod ? mod.split('.') : [];
+    const where = level ? [resolve(fromDir, ...Array(level - 1).fill('..'))] : roots;
+    for (const d of where) {
+      const base = join(d, ...rel);
+      for (const cand of rel.length ? [`${base}.py`, join(base, '__init__.py')] : [join(base, '__init__.py')]) {
+        const f = probe(cand);
+        if (f) return { f, path: cand };
+      }
+    }
+    return null;
+  };
+  for (let qi = 0; qi < queue.length; qi += 1) {
+    const cur = queue[qi];
+    if (qi > 0) {
+      const t = cur.text ?? load(cur.file);
+      if (t === null) continue;
+      cur.text = t;
+      addPathParts(t, cur.dir);
+      if (textUsesCard(t)) return `${shortName(scriptPath)} imports ${cur.name}, which moves a model or tensors to the card`;
+    }
+    for (const im of importStatements(cur.text)) {
+      const wants = [];
+      if (im.mod && !(im.level === 0 && SKIP_MODULES.has(im.mod.split('.')[0]))) wants.push([im.mod]);
+      for (const n of im.names) wants.push([im.mod ? `${im.mod}.${n}` : n]);
+      for (const [mod] of wants) {
+        if (over()) { st.cut = true; return ''; }
+        const key = `${im.level}:${mod}:${slash(cur.dir)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const hit = find(im.level, mod, cur.dir);
+        if (!hit || seen.has(slash(hit.path))) continue;
+        seen.add(slash(hit.path));
+        if (files >= limits.files) { st.cut = true; continue; }
+        const nm = shortName(hit.path);
+        queue.push({ file: hit.f, dir: dirname(hit.path), name: nm === '__init__.py' ? slash(hit.path).split('/').slice(-2).join('/') : nm, text: null });
+        files += 1;
+      }
     }
   }
   return '';
+}
+
+
+/**
+ * Read a Python script and the local modules it imports, the way Python finds them. Returns a reason or ''. `limits` (default LIMITS) bounds the
+ * files, bytes and time; anything over, missing or unreadable is skipped (not known). `info.cut` is set when the bound stopped the walk early.
+ */
+export function scriptUsesCard(scriptPath, cwd, deps, limits, info = {}) {
+  const r = inspectScript(scriptPath, cwd, deps, { ...LIMITS, ...(limits || {}) }, info);
+  return r === SERVER ? '' : r;
 }
 
 const stripComments = (t) => String(t).split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
@@ -253,7 +390,8 @@ function peelRunner(words) {
  * `words`: the command's words with prefixes (VAR=x, env, time, ...) already removed; `opts.rawWords`: the words as written (to read a
  * CUDA_VISIBLE_DEVICES prefix); `opts.cwd`; `opts.read(path) -> string` and `opts.stat(path) -> { isFile, size }` (default: the real file system;
  * pass only `read` to use a pretend one); `opts.textOff`: true when an earlier step of the line set CUDA_VISIBLE_DEVICES empty or -1.
- * Returns { gpu: boolean, why: string, off?: string }; `why` is a plain-words reason, `off` names the switch that made a match not count.
+ * `opts.limits`: { files, fileBytes, totalBytes, ms } over LIMITS (the hook's) or RUN_LIMITS (the queue's `run`).
+ * Returns { gpu: boolean, why: string, off?: string, cut?: true }; `cut` means the bound stopped the reading with files left unread (a "no" is then "not fully read"); `why` is a plain-words reason, `off` names the switch that made a match not count.
  */
 export function gpuCommand(words, opts = {}) {
   const none = { gpu: false, why: '' };
@@ -265,17 +403,20 @@ export function gpuCommand(words, opts = {}) {
     if (NOT_A_RUN.has(cmd)) return none;
     const args = w.slice(1);
     if (args.some((a) => HELP_WORD.test(a))) return none;
-    const why = findWhy(cmd, w, args, raw, opts, w !== words);
-    if (!why) return none;
-    if (why === SERVER) return { gpu: false, why: '', off: SERVER_OFF };
-    if (cpuFlag(args)) return { gpu: false, why: '', off: 'a CPU device flag' };
-    if (cudaEnvOff(raw)) return { gpu: false, why: '', off: 'CUDA_VISIBLE_DEVICES set to empty or -1' };
-    if (opts.textOff) return { gpu: false, why: '', off: 'CUDA_VISIBLE_DEVICES set to empty or -1' };
-    return { gpu: true, why };
+    const st = {};
+    const why = findWhy(cmd, w, args, raw, opts, w !== words, st);
+    const cut = st.cut ? { cut: true } : {};
+    if (!why) return { ...none, ...cut };
+    if (why === SERVER) return { gpu: false, why: '', off: SERVER_OFF, ...cut };
+    if (cpuFlag(args)) return { gpu: false, why: '', off: 'a CPU device flag', ...cut };
+    if (cudaEnvOff(raw)) return { gpu: false, why: '', off: 'CUDA_VISIBLE_DEVICES set to empty or -1', ...cut };
+    if (opts.textOff) return { gpu: false, why: '', off: 'CUDA_VISIBLE_DEVICES set to empty or -1', ...cut };
+    return { gpu: true, why, ...cut };
   } catch { return none; }
 }
 
-function findWhy(cmd, w, args, raw, opts, viaRunner) {
+function findWhy(cmd, w, args, raw, opts, viaRunner, st = {}) {
+  const lim = { ...LIMITS, ...(opts.limits || {}) };
   const deps = { ...(opts.read ? { read: opts.read, stat: opts.stat } : realDeps()) };
   const cwd = opts.cwd || process.cwd();
   // Python in any form.
@@ -294,7 +435,7 @@ function findWhy(cmd, w, args, raw, opts, viaRunner) {
         const rel = mod.split('.').join('/');
         for (const cand of [`${rel}.py`, `${rel}/__main__.py`]) {
           const p = isAbsolute(cand) ? cand : join(cwd, cand);
-          const r = inspectScript(p, cwd, deps);
+          const r = inspectScript(p, cwd, deps, lim, st);
           if (r) return r;
         }
         return '';
@@ -302,7 +443,7 @@ function findWhy(cmd, w, args, raw, opts, viaRunner) {
       if (isFlag(a)) { if (PY_VALUE_FLAGS.has(a)) i += 1; continue; }
       if (fromFlag) return fromFlag;
       if (!/\.pyw?$/i.test(a)) return '';
-      return inspectScript(isAbsolute(a) ? a : resolve(cwd, a), cwd, deps);
+      return inspectScript(isAbsolute(a) ? a : resolve(cwd, a), cwd, deps, lim, st);
     }
     return fromFlag;
   }

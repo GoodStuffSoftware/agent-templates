@@ -225,3 +225,126 @@ test('gpu: server tools are not jobs; ollama run stays a match', () => {
   assert.equal(sg('ollama serve'), false);
   assert.equal(sg('ollama run llama'), true);
 });
+
+// ---------------------------------------------------------------- following a script's own modules (fixtures with generic names)
+
+const MODS = {
+  '/work/app/exp/run_job.py': [
+    'import os, sys, json, math',
+    'HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))',
+    'sys.path.insert(0, os.path.join(ROOT, "lib", "mods")); sys.path.insert(0, os.path.join(ROOT, "src"))',
+    'import part_a as A, part_b as B',
+    'def check():',
+    '    import re, gpu_asr, difflib',
+    '    return gpu_asr',
+    '',
+  ].join('\n'),
+  '/work/app/lib/mods/part_a.py': 'import numpy as np\nval = 1\n',
+  '/work/app/lib/mods/part_b.py': 'def f():\n    return 2\n',
+  '/work/app/src/gpu_asr.py': 'import torch\npipe = build(device="cuda")\n',
+  '/work/app/exp/other.py': 'from pathlib import Path\nimport sys\nsys.path.append(str(Path(__file__).parent.parent / "src" / "deep"))\nimport top_mod\n',
+  '/work/app/src/deep/top_mod.py': 'import lower_mod\n',
+  '/work/app/src/deep/lower_mod.py': 'model.to("cuda")\n',
+  '/work/app/pkgrun.py': 'from pkgx import runner\n',
+  '/work/app/pkgx/__init__.py': '',
+  '/work/app/pkgx/runner.py': 'from . import engine\n',
+  '/work/app/pkgx/engine.py': 'net.cuda()\n',
+  '/work/app/pkgy/__init__.py': 'from .core import go\n',
+  '/work/app/pkgy/core.py': 'x = Net().to("cuda")\n',
+  '/work/app/usepkgy.py': 'import pkgy\n',
+  '/work/app/viavar.py': 'import sys\nLIBDIR = "vendor"\nsys.path.insert(0, LIBDIR)\nimport vend\n',
+  '/work/app/vendor/vend.py': 'model.to("cuda")\n',
+  '/work/app/found.py': 'import os, sys\nsys.path.insert(0, os.path.join(next(d for d in (os.path.abspath(os.path.join(HERE, *[".."] * n)) for n in range(5)) if os.path.isfile(os.path.join(d, "src", "tag.py"))), "src"))\nimport tag_mod\n',
+  '/work/app/src/tag_mod.py': 'model.to("cuda")\n',
+  '/work/app/chain.py': 'import c1\nimport c2\nimport c3\nimport c4\n',
+  '/work/app/c1.py': 'import c1deep\n',
+  '/work/app/c1deep.py': 'model.to("cuda")\n',
+  '/work/app/c2.py': 'x = 2\n',
+  '/work/app/c3.py': 'x = 3\n',
+  '/work/app/c4.py': 'model.to("cuda")\n',
+};
+const mfs = fakeFs(MODS);
+const mg = (c, extra = {}) => gpuCommand(c, { cwd: CWD, ...mfs, ...extra });
+
+test('modules: folders added by sys.path.insert, several names per import, imports inside functions (the shape of a real miss)', () => {
+  const r = mg(['python', '-I', 'exp/run_job.py', 'try', '28', 'cached', '24', '--land'], { rawWords: ['python', '-I', 'exp/run_job.py'] });
+  assert.equal(r.gpu, true);
+  assert.match(r.why, /gpu_asr\.py/);
+});
+
+test('modules: Path(...) / "x" folders added with append, tried against the script folder and its parents', () => {
+  assert.equal(mg(['python', 'exp/other.py']).gpu, true);
+});
+
+test('modules: a folder named by a variable, packages and `from . import x`', () => {
+  assert.equal(mg(['python', 'viavar.py']).gpu, true);
+  assert.equal(mg(['python', 'pkgrun.py']).gpu, true, 'package, then a relative import');
+  assert.equal(mg(['python', 'usepkgy.py']).gpu, true, '__init__.py importing a sibling');
+});
+
+test('modules: a folder found by a search expression names itself among other strings', () => {
+  assert.equal(mg(['python', 'found.py']).gpu, true);
+});
+
+test('modules: the limits are a parameter and a cut is reported', () => {
+  const small = mg(['python', 'chain.py'], { limits: { files: 2 } });
+  assert.equal(small.gpu, false);
+  assert.equal(small.cut, true, 'files left unread');
+  assert.equal(mg(['python', 'chain.py']).gpu, true);
+  assert.equal(mg(['python', 'chain.py']).cut, undefined);
+  const bytes = mg(['python', 'chain.py'], { limits: { totalBytes: 40 } });
+  assert.equal(bytes.gpu, false);
+  assert.equal(bytes.cut, true);
+  assert.equal(mg(['python', 'train.py']).cut, undefined, 'a plain match is not cut');
+});
+
+test('modules: direct imports are read before deeper ones', () => {
+  // chain.py imports c1, c2, c3, c4 directly; c1 imports c1deep. With five files the four direct ones are read and the deep one is not.
+  const r = mg(['python', 'chain.py'], { limits: { files: 5 } });
+  assert.equal(r.gpu, true);
+  assert.match(r.why, /c4\.py/, 'the direct import beats the deeper one');
+  const r2 = mg(['python', 'chain.py'], { limits: { files: 4 } });
+  assert.equal(r2.gpu, false);
+  assert.equal(r2.cut, true);
+});
+
+// ---------------------------------------------------------------- libraries that take the card by default
+
+const LIBS = {
+  '/work/app/tr_1.py': 'import whisper\nmdl = whisper.load_model("base")\nprint(mdl.transcribe(a))\n',
+  '/work/app/tr_2.py': 'import whisper\nmdl = whisper.load_model("base", device="cpu")\n',
+  '/work/app/tr_3.py': 'm = whisper.load_model("base")\n',
+  '/work/app/fw1.py': 'from faster_whisper import WhisperModel\nmdl = WhisperModel("small")\n',
+  '/work/app/fw2.py': 'from faster_whisper import WhisperModel\nmdl = WhisperModel("small", device="cpu", compute_type="int8")\n',
+  '/work/app/fw3.py': 'from faster_whisper import WhisperModel\nmdl = WhisperModel("small", device="auto")\n',
+  '/work/app/y1.py': 'from ultralytics import YOLO; mdl = YOLO("a.pt")\nmdl.train(data="d.yaml")\n',
+  '/work/app/y2.py': 'from ultralytics import YOLO; mdl = YOLO("a.pt")\nmdl.predict("x.jpg", device="cpu")\n',
+  '/work/app/y3.py': 'from ultralytics import YOLO; mdl = YOLO("a.pt")\nprint(mdl.info())\n',
+  '/work/app/p1.py': 'from transformers import pipeline\npipe = pipeline("automatic-speech-recognition", model=M, device=0)\n',
+  '/work/app/p2.py': 'from transformers import pipeline\npipe = pipeline("automatic-speech-recognition", model=M)\n',
+  '/work/app/tr_4.py': 'import os\nos.environ["CUDA_VISIBLE_DEVICES"] = ""\nimport whisper\nmdl = whisper.load_model("base")\n',
+  '/work/app/tr_5.py': 'import whisper\n# m = whisper.load_model("base")\nprint(1)\n',
+  '/work/app/tr_6.py': 'import whisper\nmdl = whisper.load_model("base", device=dev)\n',
+};
+const lfs = fakeFs(LIBS);
+const lg = (c, extra = {}) => gpuCommand(c, { cwd: CWD, ...lfs, ...extra }).gpu;
+
+test('libraries that take the card by default: only with their import, and the CPU switches stay no', () => {
+  assert.equal(lg(['python', 'tr_1.py']), true, 'whisper.load_model');
+  assert.equal(lg(['python', 'tr_2.py']), false, 'device cpu');
+  assert.equal(lg(['python', 'tr_3.py']), false, 'no import of the library in the file');
+  assert.equal(lg(['python', 'fw1.py']), true, 'WhisperModel');
+  assert.equal(lg(['python', 'fw2.py']), false);
+  assert.equal(lg(['python', 'fw3.py']), true, 'auto picks the card');
+  assert.equal(lg(['python', 'y1.py']), true, 'YOLO train');
+  assert.equal(lg(['python', 'y2.py']), false);
+  assert.equal(lg(['python', 'y3.py']), false, 'loading a model only');
+  assert.equal(lg(['python', 'p1.py']), true, 'pipeline device=0');
+  assert.equal(lg(['python', 'p2.py']), false);
+  assert.equal(lg(['python', 'tr_4.py']), false, 'the script turns the card off');
+  assert.equal(lg(['python', 'tr_5.py']), false, 'a commented call');
+  assert.equal(lg(['python', 'tr_6.py']), false, 'a device chosen by a variable is not known');
+  assert.equal(lg(['python', 'tr_1.py'], { rawWords: ['CUDA_VISIBLE_DEVICES=', 'python', 'tr_1.py'] }), false, 'the command turns the card off');
+  assert.equal(lg(['python', 'tr_1.py', '--device', 'cpu']), false);
+  assert.equal(textUsesCard('import whisper\nmdl = whisper.load_model("tiny")\n') !== '', true);
+});
