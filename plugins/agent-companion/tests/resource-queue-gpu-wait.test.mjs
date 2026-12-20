@@ -45,7 +45,7 @@ function makeCard(w, { totalMb = 16 * 1024, baseMb = 700 } = {}) {
     const list = [...c.procs.values()];
     const used = baseMb + list.reduce((a, p) => a + p.memMb, 0);
     return {
-      card: true, t: w.t, total: totalMb * MB, used: used * MB,
+      card: true, t: c.fixedT ?? w.t, total: totalMb * MB, used: used * MB,
       procs: list.map((p) => ({ p: p.pid, n: p.name, s: START + p.pid, m: p.memMb * MB, e: { '3D': Math.round(p.acc) } })),
     };
   };
@@ -296,5 +296,116 @@ test('a job without the gpu slot, or a gpu job waiting for cores or RAM, causes 
     w.free = 48 * GB;
     await until(() => rr.at !== null, 'R starts');
     rr.lease.release(); r.release();
+  } finally { w.done(); }
+});
+
+test('readings without a use figure: after three good ones the memory decides alone, said once', async () => {
+  { // the card is quiet: it starts after three readings
+    const { w, c, gpu } = rig();
+    try {
+      c.fixedT = 5000; // every reading carries the same helper time: no pair, no use figure
+      const a = waiter(w, gpu({ resources: { gpu: 1 }, label: 'A' }));
+      await until(() => a.at !== null, 'A starts on memory alone');
+      assert.equal(c.reads, 3, 'three good readings');
+      assert.equal(w.lines.filter((l) => /gives no use figure/.test(l)).length, 1, 'said once');
+      a.lease.release();
+    } finally { w.done(); }
+  }
+  { // too little memory still holds it
+    const { w, c, gpu } = rig();
+    try {
+      c.fixedT = 5000;
+      c.add(7601, 'worker.exe', 8 * 1024, 0);
+      const a = waiter(w, gpu({ resources: { gpu: 1 }, gpuMemMb: 9000, label: 'big' }));
+      await pass(w, 120 * SEC);
+      assert.equal(a.at, null);
+      assert.equal(w.lines.filter((l) => /gives no use figure/.test(l)).length, 1);
+      assert.ok(w.tickets()[0].cardWait?.real, 'a memory reason is a real one');
+      c.drop(7601);
+      await until(() => a.at !== null, 'starts when the memory is free');
+      a.lease.release();
+    } finally { w.done(); }
+  }
+});
+
+test('while another queue job holds the gpu slot, the waiting job neither reads the card nor carries the mark', async () => {
+  const { w, c, gpu } = rig();
+  try {
+    const holder = await w.acq(gpu({ resources: { gpu: 1 }, label: 'holder' }));
+    const reads = c.reads;
+    c.add(7701, 'solver.exe', 8 * 1024, 90);
+    const a = waiter(w, gpu({ resources: { gpu: 1 }, label: 'A' }));
+    await pass(w, 90 * SEC);
+    assert.equal(c.reads, reads, 'no reading while the slot is held');
+    assert.equal(w.tickets().filter((t) => t.cardWait).length, 0, 'no mark');
+    assert.ok(w.lines.some((l) => /gpu 1\/1 held/.test(l)), 'the slot is the reason');
+    holder.release(); c.drop(7701);
+    await until(() => a.at !== null, 'A starts when the slot and the card are free');
+    a.lease.release();
+  } finally { w.done(); }
+});
+
+test('a short wait (reading the card) does not let younger gpu jobs pass; a real reason does', async () => {
+  { // both read without a figure: the older job looks first and starts first
+    const { w, c, gpu } = rig();
+    try {
+      c.fixedT = 5000;
+      const a = waiter(w, gpu({ resources: { gpu: 1 }, label: 'A' })); w.t += 5; await settle();
+      const b = waiter(w, gpu({ resources: { gpu: 1 }, label: 'B' }));
+      await until(() => a.at !== null || b.at !== null, 'one starts');
+      assert.notEqual(a.at, null, 'the oldest starts first');
+      assert.equal(b.at, null);
+      a.lease.release();
+      await until(() => b.at !== null, 'B follows');
+      b.lease.release();
+    } finally { w.done(); }
+  }
+  { // the card keeps the older, big job out (memory): the younger, small one passes it
+    const { w, c, gpu } = rig();
+    try {
+      c.add(7801, 'worker.exe', 8 * 1024, 0);
+      const a = waiter(w, gpu({ resources: { gpu: 1 }, gpuMemMb: 9000, label: 'big' })); w.t += 5; await settle();
+      const b = waiter(w, gpu({ resources: { gpu: 1 }, gpuMemMb: 2000, label: 'small' }));
+      await until(() => b.at !== null, 'the small one passes the big one');
+      assert.equal(a.at, null);
+      b.lease.release();
+      c.drop(7801);
+      await until(() => a.at !== null, 'the big one starts when memory is free');
+      a.lease.release();
+    } finally { w.done(); }
+  }
+});
+
+test('readings: one per 15 s in the first 5 minutes of waiting, then one per 60 s; the mark stays valid; verdict reused', async () => {
+  let ownCalls = 0;
+  const { w, c, gpu } = rig();
+  try {
+    c.add(7901, 'solver.exe', 8 * 1024, 90);
+    const a = waiter(w, gpu({ resources: { gpu: 1 }, label: 'A', gpuOwn: () => { ownCalls += 1; return []; } }));
+    await until(() => w.tickets().some((t) => t.cardWait), 'marked');
+    const t0 = w.t; const r0 = c.reads;
+    let worst = 0;
+    while (w.t - t0 < 290 * SEC) { // check the mark's age at every step
+      await pass(w, 10 * SEC);
+      const m = w.tickets()[0].cardWait;
+      worst = Math.max(worst, w.t - m.at);
+    }
+    const early = c.reads - r0;
+    assert.ok(early <= Math.ceil(290 / 15) + 1, `${early} readings in the first 5 minutes`);
+    assert.ok(early >= 10, `${early} readings: it keeps looking`);
+    await pass(w, 20 * SEC);
+    const r1 = c.reads; const t1 = w.t;
+    while (w.t - t1 < 600 * SEC) {
+      await pass(w, 10 * SEC);
+      worst = Math.max(worst, w.t - w.tickets()[0].cardWait.at);
+    }
+    const late = c.reads - r1;
+    assert.ok(late <= Math.ceil(600 / 60) + 1, `${late} readings in 10 later minutes`);
+    assert.ok(worst < 60 * SEC, `the mark was never older than ${worst} ms`);
+    assert.ok(ownCalls <= c.reads + 2, `the lease files were read ${ownCalls} times for ${c.reads} readings`);
+    assert.equal(a.at, null);
+    c.drop(7901);
+    await until(() => a.at !== null, 'A starts');
+    a.lease.release();
   } finally { w.done(); }
 });

@@ -74,7 +74,7 @@ import {
   BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, appendRotatingJsonl, recentClears, appendGrant, appendEnd, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable, nativeSamplerOn,
 } from './lib/resource-rules.mjs';
 import { snapOnce, gpuOnce } from './lib/win-proc.mjs';
-import { makeCardGate, ownProcessesOf, cardMarked } from './lib/gpu-wait.mjs';
+import { makeCardGate, ownProcessesOf, cardMarked, cardShown, markRefreshMs } from './lib/gpu-wait.mjs';
 import {
   ALERT_DEFAULTS, runAlertCheck, recordAlertEvent, readAlertsState, openAlerts, lastGrantAt, minText,
 } from './lib/queue-alerts.mjs';
@@ -1272,7 +1272,7 @@ function reservedAgainst(reservations, names, group) {
 }
 const namesOfTicket = (t) => [...(usesBox(t) ? [BOX] : []), ...Object.keys(t.resources ?? {})];
 // A ticket that cannot be admitted now for a reason of policy (a hold, or someone else's reservation).
-// A ticket that waits for the graphics card (its `cardWait` mark is younger than a minute) is passed over too: it blocks nobody.
+// A ticket that waits for the graphics card (its `cardWait` mark is recent and stands for a real reason) is passed over too: it blocks nobody.
 const passedOver = (state, t, now) => Boolean(t.paused) || Boolean(reservedAgainst(state.reservations ?? [], namesOfTicket(t), t.group)) || cardMarked(t, now);
 
 // lease-<id>.cleared: the tombstone of a lease the sweep or "release" removed, so the owner's heartbeat does not put
@@ -2892,7 +2892,7 @@ export function evaluateFit(ctx, state, req, id, external, load = null) {
   }
   // Waiting for the graphics card: the waiter's own reading put the mark on its ticket; the status shows its text (no reading here).
   // The waiting job itself (req.selfCard) tests the card in its own loop.
-  if (mine && !req.selfCard && cardMarked(mine, now)) {
+  if (mine && !req.selfCard && cardShown(mine, now)) {
     reasons.push({ resource: 'gpu', kind: 'card', text: String(mine.cardWait.text || 'waiting for the graphics card') });
     policy = true;
   }
@@ -3258,23 +3258,32 @@ export async function acquireResources(opts = {}) {
     own: typeof opts.gpuOwn === 'function' ? opts.gpuOwn : Array.isArray(opts.gpuOwn) ? opts.gpuOwn : (state) => ownProcessesOf(ctx, state),
     ...(opts.gpuReadLimitMs > 0 ? { limitMs: opts.gpuReadLimitMs } : {}),
   }) : null;
-  let cardWrittenAt = -Infinity; let cardWrittenText = '';
+  let cardWrittenAt = -Infinity; let cardWrittenText = ''; let cardWrittenReal = false;
+  const cardRefreshMs = markRefreshMs(ctx.pollMs);
   // One card test for this poll: the reason text while the job must wait for the card, else null. It keeps the ticket's mark
-  // (cardWait) current, written when the text changes and at most every 15 s otherwise, and takes it off when the card is free.
+  // (cardWait: {at, text, real}) current from the last verdict: written when the text or its kind changes and at most every
+  // cardRefreshMs otherwise (well inside the mark's lifetime, also with the slowest poll), and takes it off when the card is free.
   const cardStep = async (state, now) => {
     let v = { wait: false };
     try { v = await gate.test(state, now); } catch { v = { wait: false }; }
     try {
       if (v.wait) {
-        ticket.cardWait = { at: now, text: v.text };
-        if (v.text !== cardWrittenText || now - cardWrittenAt >= 15_000) { writeAtomic(ctx, ticketFile, ticket); cardWrittenAt = now; cardWrittenText = v.text; }
-      } else if (ticket.cardWait) {
-        delete ticket.cardWait; cardWrittenText = ''; cardWrittenAt = -Infinity;
-        writeAtomic(ctx, ticketFile, ticket);
-      }
+        ticket.cardWait = { at: now, text: v.text, real: v.real === true };
+        if (v.text !== cardWrittenText || v.real !== cardWrittenReal || now - cardWrittenAt >= cardRefreshMs) {
+          writeAtomic(ctx, ticketFile, ticket); cardWrittenAt = now; cardWrittenText = v.text; cardWrittenReal = v.real === true;
+        }
+      } else cardClear();
     } catch { /* the mark is best effort: the next poll writes it again */ }
     return v.wait ? { resource: 'gpu', kind: 'card', text: v.text } : null;
   };
+  // Not this job's turn at the card (another queue job holds the gpu slot, or an older gpu job looks first): no reading, no mark.
+  const cardClear = () => {
+    gate?.clear?.();
+    if (!ticket.cardWait) return;
+    delete ticket.cardWait; cardWrittenText = ''; cardWrittenAt = -Infinity; cardWrittenReal = false;
+    try { writeAtomic(ctx, ticketFile, ticket); } catch { /* the next poll tries again */ }
+  };
+  const notMyTurn = (rs) => rs.some((r) => r.order || (r.resource === 'gpu' && !r.kind)); // the slot is held, or a ticket ahead goes first
   // Which resource blocked this request, and for how long: each poll interval is split over the resources
   // that blocked it at the start of the interval; the last interval is closed at the grant.
   const waitedBy = {}; const limited = new Set(); let prevBlockers = []; let lastAccrue = begin;
@@ -3384,14 +3393,30 @@ export async function acquireResources(opts = {}) {
       // The card is the last test before a start: tested when nothing else keeps the job out, or while it already waits for the card.
       let cardDone = false;
       const addCard = (cr) => { reasons = [...reasons, cr]; shownNow = [...shownNow.filter((r) => !r.order), cr]; policy = true; };
-      if (gate && !policy && (!reasons.length || ticket.cardWait)) {
-        cardDone = true;
-        const cr = await cardStep(state, ctx.now());
-        if (cr) addCard(cr);
+      if (gate) {
+        if (policy || notMyTurn(reasons)) cardClear(); // the slot is its reason: no reading and no mark, its place stays
+        else if (ticket.cardWait) {
+          cardDone = true;
+          const cr = await cardStep(state, ctx.now());
+          if (cr) addCard(cr);
+        }
       }
       if (!reasons.length) {
         const load = req.box > 0 ? measureLoad(ctx) : null;
         sampleSeen = load;
+        const external = load ? load.external : 0;
+        if (gate && !cardDone) { // the card is the last test: only when the rest (with the measured load) lets the job start
+          const pre = evaluateFit(ctx, state, req, id, external, load);
+          if (pre.reasons.length) { reasons = pre.reasons; shownNow = pre.shown; policy = pre.policy; blk = pre.blockedBy; if (pre.policy || notMyTurn(reasons)) cardClear(); }
+          else {
+            cardDone = true;
+            const cr = await cardStep(state, ctx.now());
+            if (cr) addCard(cr);
+          }
+        }
+      }
+      if (!reasons.length) {
+        const load = sampleSeen;
         const external = load ? load.external : 0;
         const got = withAdmit(ctx, () => {
           const s = readState(ctx, { reclaim: true });
