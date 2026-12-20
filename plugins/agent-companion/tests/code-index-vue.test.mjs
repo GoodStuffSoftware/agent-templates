@@ -8,8 +8,9 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseFile, resetParsers, vueScript } from '../scripts/lib/code-index/parse.mjs';
-import { ensureAll, grammarStatus, languageForExtension } from '../scripts/lib/code-index/grammars.mjs';
+import { ensureAll, grammarStatus, languageForExtension, loadPins, pinDir } from '../scripts/lib/code-index/grammars.mjs';
 import { sqliteAvailable, openCodeDb, closeDb, setMeta, getMeta } from '../scripts/lib/code-index/db.mjs';
+import { workLanguages } from '../scripts/lib/code-index/index-worker.mjs';
 import { reindexView, refillBatch, refillCounts } from '../scripts/lib/code-index/indexer.mjs';
 
 const nodeOk = Number(process.versions.node.split('.')[0]) >= 22;
@@ -102,9 +103,47 @@ test('a file above the parse limit is stored as text only', async (t) => {
   assert.equal(r.language, 'vue');
 });
 
-test('grammarStatus lists vue once the JavaScript grammar is ready', () => {
-  const st = grammarStatus({ dir: dir || join(tmpdir(), 'ci-vue-none') });
-  assert.equal(st.languages.includes('vue'), st.languages.includes('javascript'));
+// A fake install (marker plus empty files): enough for grammarStatus, which only checks that the files are there.
+function fakeInstall(ids, { runtime = true } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'ci-vue-fake-'));
+  const cfg = loadPins();
+  const put = (pin, files) => {
+    const d = pinDir(pin, root);
+    mkdirSync(d, { recursive: true });
+    for (const f of files) writeFileSync(join(d, f), '');
+    writeFileSync(join(d, '.verified'), `${pin.integrity}\n`);
+  };
+  if (runtime) put(cfg.runtime, cfg.runtime.files.filter((f) => f !== 'package.json').concat('package.json'));
+  for (const id of ids) put(cfg.grammars[id], Object.values(cfg.grammars[id].languages).map((l) => l.wasm));
+  return root;
+}
+
+test('grammarStatus lists vue only when both the JavaScript and the TypeScript grammars are ready', () => {
+  const made = [];
+  try {
+    const none = fakeInstall([]); made.push(none);
+    assert.equal(grammarStatus({ dir: none }).languages.includes('vue'), false);
+    const js = fakeInstall(['javascript']); made.push(js);
+    const stJs = grammarStatus({ dir: js });
+    assert.ok(stJs.languages.includes('javascript'));
+    assert.equal(stJs.languages.includes('vue'), false, 'a lang="ts" block would come back grammar-missing');
+    const ts = fakeInstall(['typescript']); made.push(ts);
+    assert.equal(grammarStatus({ dir: ts }).languages.includes('vue'), false);
+    const both = fakeInstall(['javascript', 'typescript']); made.push(both);
+    assert.equal(grammarStatus({ dir: both }).languages.includes('vue'), true);
+  } finally { for (const d of made) rmSync(d, { recursive: true, force: true }); }
+});
+
+test('the refill still takes .vue files when only the JavaScript grammar is ready', () => {
+  const js = fakeInstall(['javascript']);
+  try {
+    const st = grammarStatus({ dir: js });
+    assert.ok(!st.languages.includes('vue'));
+    assert.ok(workLanguages(st).includes('vue'));
+    assert.equal(workLanguages(st).filter((l) => l === 'vue').length, 1);
+    assert.deepEqual(workLanguages({ languages: [] }), []);
+    assert.deepEqual(workLanguages({ languages: ['javascript', 'typescript', 'vue'] }), ['javascript', 'typescript', 'vue']);
+  } finally { rmSync(js, { recursive: true, force: true }); }
 });
 
 const skipDb = sqliteAvailable() ? false : 'node:sqlite with FTS5 not available';

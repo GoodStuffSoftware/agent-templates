@@ -363,6 +363,7 @@ async function cmdSearch({ flags, pos: posIn }) {
     const budget = Number(flags.budget) > 0 ? Number(flags.budget) : Number(opt('code_index_budget_tokens', 1500)) || 1500;
     const trFiltered = trKind && !!(flags.session || flags.since || flags.cwd);
     const result = search(db, pos.join(' '), { kind: flags.kind, scope: scopeArg || (trFiltered ? 'all' : undefined), cwd, session: trKind ? flags.session : undefined, since: trKind ? flags.since : undefined, cwdPrefix: trKind ? flags.cwd : undefined, lang: flags.lang, path: pathArg, fallbackPath: otherNote || rewritten ? flags.path : undefined, limit: flags.limit, cursor: flags.cursor, nameFallback: true, currentHead: (v) => readHead(v.path) });
+    if (flags.json) delete result.elsewhere; // the text reply names the extra places; --json keeps its old size
     if (fr.partial && result.header) result.header = result.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
     if (otherNote && result.header) result.header += otherNote;
     let text = '';

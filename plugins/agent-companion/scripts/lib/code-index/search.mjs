@@ -37,6 +37,12 @@ const MAX_RESULTS = 200; // hits kept for paging
 const MAX_AMBIGUOUS = 5;
 const SNIPPET_CHARS = 200;
 const SIG_CHARS = 160;
+const SHOWN_SIG_CHARS = 100; // signature length in the text reply (the --json field keeps SIG_CHARS)
+const SHOWN_SNIPPET_CHARS = 120; // snippet length in the text reply
+const MORE_DEFS = 6; // other definitions of an ambiguous name that the "more:" line lists
+const MORE_TESTS = 3; // test files with a match that it lists
+const MORE_DOCS = 2; // doc files with a match that it lists
+const MORE_KEPT = 8; // places of each kind kept in the result, so the line can skip those the reply already shows
 const REFS_TEXT_FALLBACK = 8; // text lines shown when a one-name --kind refs search found no reference and the text search answers instead
 const NAME_TEXT_LINES = 4; // text lines of the names found in a sentence kept in an "any" search (definitions and files are all kept)
 const NAME_AMBIGUOUS = 3; // candidates listed for an ambiguous name found in a sentence (the cursor lists the rest)
@@ -804,6 +810,36 @@ function searchNames(db, q, kind, ctx) {
  * Plain words that all occur somewhere in a file (README lines, comments, imports) are NOT a direct hit: a sentence matches scattered
  * text far more often than it names the thing asked about.
  */
+const TEST_PATH = /(^|\/)(tests?|__tests__|specs?)\/|\.(test|spec)\.[^/]+$|_test\.[^/]+$|(^|\/)test_[^/]+$/i;
+const DOC_PATH = /\.(md|mdx|rst|txt)$|(^|\/)docs?\//i;
+
+/**
+ * Where a one-name answer has more than it lists: further definitions of an ambiguous name, and matches in test files and doc files
+ * (the places a searcher often wants and the first hits seldom are). Entries are { repo, path, line? }; "n" counts what the caps leave out.
+ * Null when there is nothing to add. The text reply drops the entries it already shows.
+ */
+function elsewhereOf(all, ambiguous, toks) {
+  const place = (h, line) => ({ repo: h.repo, path: h.path, ...(line ? { line } : {}) });
+  const out = {};
+  if (ambiguous && ambiguous.count > ambiguous.candidates.length) {
+    const listed = new Set(ambiguous.candidates.map((c) => `${c.repo}\u0000${c.path}\u0000${c.line}`));
+    const seen = new Set();
+    const defs = all.filter((h) => h.type === 'def' && h.tier === 0 && !listed.has(`${h.repo}\u0000${h.path}\u0000${h.start}`)
+      && !seen.has(h.repo + h.path + h.start) && seen.add(h.repo + h.path + h.start));
+    if (defs.length) out.defs = { items: defs.slice(0, MORE_KEPT).map((h) => place(h, h.start)), n: Math.max(0, defs.length - MORE_KEPT) };
+  }
+  const defFiles = new Set((ambiguous?.candidates || []).map((c) => `${c.repo}\u0000${c.path}`));
+  const kinds = [['tests', TEST_PATH], ['docs', DOC_PATH]];
+  const taken = new Set();
+  for (const [name, re] of kinds) {
+    const hs = all.filter((h) => (h.type === 'text' || h.type === 'file') && re.test(h.path) && !defFiles.has(hitKey(h)) && !taken.has(hitKey(h)));
+    for (const h of hs) taken.add(hitKey(h));
+    if (!hs.length) continue;
+    out[name] = { items: hs.slice(0, MORE_KEPT).map((h) => { const s = h.type === 'text' ? (h._line || snippetFromFile(h, h._toks || toks)) : null; return place(h, h.line || s?.line); }), n: Math.max(0, hs.length - MORE_KEPT) };
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 function hasDirectHit(q, kind, defs, all, ambiguous) {
   if (defs.length || ambiguous) return true;
   if (all.some((h) => h.type === 'file' && h.tier <= 2)) return true;
@@ -950,6 +986,10 @@ export function search(db, query, opts = {}) {
     }
   }
   all = all.slice(0, MAX_RESULTS);
+  if (kind === 'any' && words(q).length === 1 && !offset) {
+    const e = elsewhereOf(all, res.ambiguous, toks);
+    if (e) res.elsewhere = e;
+  }
   res.total = all.length;
   res.offset = offset;
   res.limit = limit;
@@ -1009,16 +1049,39 @@ function branchTag(h) {
   return h.viewKind && h.viewKind !== 'main' && h.branch ? ` @${h.branch}` : '';
 }
 
+const shownSig = (s) => (s.length > SHOWN_SIG_CHARS ? s.slice(0, SHOWN_SIG_CHARS - 3) + '...' : s);
+const shownSnippet = (s) => (s.length > SHOWN_SNIPPET_CHARS ? s.slice(0, SHOWN_SNIPPET_CHARS - 3) + '...' : s);
+
+/** The "more:" line: places the reply does not list. `skip` holds repo/path (and line) keys already shown. */
+function moreLine(e, multiRepo, skip, maxLen = Infinity) {
+  const CAPS = { defs: MORE_DEFS, tests: MORE_TESTS, docs: MORE_DOCS };
+  if (!e) return '';
+  const at = (p) => (multiRepo ? p.repo + ':' : '') + p.path + (p.line ? ':' + p.line : '');
+  const parts = [];
+  for (const k of ['defs', 'tests', 'docs']) {
+    const g = e[k];
+    if (!g) continue;
+    const items = g.items.filter((p) => !skip.has(`${p.repo}\u0000${p.path}\u0000${p.line || ''}`) && !skip.has(`${p.repo}\u0000${p.path}`));
+    if (!items.length) continue;
+    const cap = CAPS[k];
+    const rest = items.length - cap + g.n;
+    parts.push(`${k} ${items.slice(0, cap).map(at).join(', ')}${rest > 0 ? `, +${rest}` : ''}`);
+  }
+  // No room: leave out whole groups from the end until the line fits; the line is dropped when not even the first fits.
+  while (parts.length && `more: ${parts.join('; ')}`.length > maxLen) parts.pop();
+  return parts.length ? `more: ${parts.join('; ')}` : '';
+}
+
 export function hitLine(h, multiRepo = false) {
   switch (h.type) {
     case 'def':
-      return `def ${h.qual} ${h.kind} ${loc(h, multiRepo)}:${h.start}-${h.end}${branchTag(h)}${h.sig ? ' sig: ' + h.sig : ''}${also(h)}${h.lessons ? ` [lessons: ${h.lessons}]` : ''}`;
+      return `def ${h.qual} ${h.kind} ${loc(h, multiRepo)}:${h.start}-${h.end}${branchTag(h)}${h.sig ? ' sig: ' + shownSig(h.sig) : ''}${also(h)}${h.lessons ? ` [lessons: ${h.lessons}]` : ''}`;
     case 'refs': {
       const items = h.lines.map((l) => `L${l.line} ${l.kind}${l.in ? ' in ' + l.in : ''}`).join(', ');
       return `refs ${loc(h, multiRepo)}${branchTag(h)} (${h.count}, unresolved name matches): ${items}${h.count > h.lines.length ? ', ...' : ''}${also(h)}`;
     }
     case 'text':
-      return `text ${loc(h, multiRepo)}${h.line ? ':' + h.line : ''}${branchTag(h)}${h.snippet ? ' ' + h.snippet : ''}${also(h)}`;
+      return `text ${loc(h, multiRepo)}${h.line ? ':' + h.line : ''}${branchTag(h)}${h.snippet ? ' ' + shownSnippet(h.snippet) : ''}${also(h)}`;
     case 'file':
       return `file ${loc(h, multiRepo)}${branchTag(h)}${also(h)}`;
     case 'memory':
@@ -1079,7 +1142,14 @@ export function formatSearch(result, opts = {}) {
     const cursor = more ? (shown < result.hits.length ? makeCursor(result.queryHash, result.offset + shown, result.snapshot) : result.cursor) : null;
     return { more, cursor, line: more ? `has_more: yes cursor=${cursor}` : 'has_more: no' };
   };
-  let used = head.join('\n').length + lines.join('\n').length + 80;
+  // Places the reply does not list (more definitions, test and doc files): one "more:" line, its room kept out of the hits' budget.
+  const skip = new Set();
+  if (result.ambiguous && result.offset === 0) {
+    for (const c of result.ambiguous.candidates) skip.add(`${c.repo}\u0000${c.path}\u0000${c.line}`);
+    for (const fl of result.ambiguous.files || []) skip.add(`${fl.repo}\u0000${fl.path}`);
+  } else for (const h of hits) skip.add(`${h.repo}\u0000${h.path}`);
+  const reserve = moreLine(result.elsewhere, result.multiRepo, skip).length;
+  let used = head.join('\n').length + lines.join('\n').length + 80 + (reserve ? reserve + 1 : 0);
   let shown = 0;
   const body = [];
   for (const h of hits) {
@@ -1089,13 +1159,17 @@ export function formatSearch(result, opts = {}) {
     used += l.length + 1;
     shown++;
   }
+  for (const h of hits.slice(0, shown)) skip.add(`${h.repo}\u0000${h.path}`);
   const ambiguousOnly = result.ambiguous && result.offset === 0;
   // The candidate list is cut at MAX_AMBIGUOUS: the rest of the page (and the hits after it) are one cursor away, at the first candidate not listed.
   const ambShown = ambiguousOnly ? result.ambiguous.candidates.length : 0;
   const ambMore = ambiguousOnly && (result.has_more || result.ambiguous.count > ambShown || (result.total ?? 0) > ambShown);
   const ambCursor = ambMore ? makeCursor(result.queryHash, result.offset + ambShown, result.snapshot) : null;
   const t = ambiguousOnly ? { more: ambMore, cursor: ambCursor, line: ambMore ? `has_more: yes cursor=${ambCursor}` : 'has_more: no' } : tailFor(shown);
-  const text = [...head, ...lines, ...body, t.line].join('\n');
+  // The line goes in only where it fits: the reserve above is an estimate, so the room is measured on the finished reply (a newline joins it).
+  const bare = [...head, ...lines, ...body, t.line].join('\n');
+  const more = moreLine(result.elsewhere, result.multiRepo, skip, budget - bare.length - 1);
+  const text = [...head, ...lines, ...body, ...(more ? [more] : []), t.line].join('\n');
   return { text, shown: ambiguousOnly ? 0 : shown, has_more: t.more, cursor: t.cursor };
 }
 
