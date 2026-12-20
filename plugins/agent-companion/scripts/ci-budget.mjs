@@ -3142,9 +3142,11 @@ function noopRunLease(req) {
   };
 }
 
-// A gap between two polls counts as waiting for no more than this many poll intervals: a longer one is the PC asleep (or the
-// process frozen), and that time is left out of the bounded wait like the time a reservation holds a job.
+// A gap between two polls counts in full as waiting up to the larger of this many poll intervals and SLEEP_GAP_MIN_MS (a busy PC
+// can delay a poll by many seconds; that is still waiting). Only what is beyond that is the PC asleep (or the process frozen),
+// and it is left out of the bounded wait like the time a reservation holds a job.
 const SLEEP_GAP_POLLS = 4;
+const SLEEP_GAP_MIN_MS = 60_000;
 // An unexpected (not transient) error in a poll: keep the place and poll on for this long without one good poll. Then the waiters
 // run unqueued one at a time, FAIL_OPEN_GAP_MS apart, through a marker file made exclusively in the ledger folder.
 const UNEXPECTED_WAIT_MS = 300_000;
@@ -3307,7 +3309,8 @@ export async function acquireResources(opts = {}) {
     for (;;) {
       const pollStartAt = ctx.now(); // counted from the start of every poll try, failed ones too
       const gap = pollStartAt - lastPollStart; lastPollStart = pollStartAt;
-      if (!lastPolicy && gap > SLEEP_GAP_POLLS * ctx.pollMs) excluded += gap - SLEEP_GAP_POLLS * ctx.pollMs; // asleep, not waiting
+      const gapMax = Math.max(SLEEP_GAP_POLLS * ctx.pollMs, SLEEP_GAP_MIN_MS);
+      if (!lastPolicy && gap > gapMax) excluded += gap - gapMax; // asleep, not waiting
       try { // per-poll guard (body not re-indented, to keep the diff small): a transient ledger error skips this poll and keeps the ticket
       // The sweep: every join and every poll evaluates the rules over every holder and ticket.
       let state = readState(ctx, { reclaim: true });
@@ -3424,7 +3427,13 @@ export async function acquireResources(opts = {}) {
           if (blocked.length) return { blocked };
           // One at a time: the oldest waiter past the bound only (a paused or held one does not count), and only when no job that
           // was let go over capacity is still running, or the last such start is a full bound ago.
-          const ahead = s.tickets.filter((q) => q.id !== id && num(q.boundAt) > 0 && !q.cancel && !passedOver(s, q)
+          // A waiter that could not start anyway (its exclusive lane is taken right now, or it is held or passed over) does not
+          // go first: one overdue job waiting for a busy lane must not keep the younger overdue jobs waiting without end.
+          const laneTaken = (q) => Object.entries(q.resources ?? {}).some(([name, u]) => {
+            const cap = capacityOf(ctx.rules, ctx.env, name);
+            return cap <= 1 && u > cap - (held[name] ?? 0);
+          });
+          const ahead = s.tickets.filter((q) => q.id !== id && num(q.boundAt) > 0 && !q.cancel && !passedOver(s, q) && !laneTaken(q)
             && (num(q.createdAt) < begin || (num(q.createdAt) === begin && q.id < id))).sort((x, y) => num(x.createdAt) - num(y.createdAt));
           if (ahead.length) return { ahead: ahead[0] };
           const running = s.leases.filter((l) => num(l.overBound) > 0).sort((x, y) => num(y.overBound) - num(x.overBound));
