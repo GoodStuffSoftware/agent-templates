@@ -74,10 +74,12 @@ test('EPERM that outlasts the window fails open, writes a bypass row and says ho
   } finally { restore(); w.done(); }
 });
 
-test('a non-transient error fails open at once, without waiting out the window', async () => {
+// A non-transient error elsewhere keeps the place for a while (resource-queue-waiter-bounds.test.mjs); a ledger folder that
+// cannot be written at all, as here, fails open at once.
+test('a non-transient error in a folder that cannot be written fails open at once, without waiting out the window', async () => {
   const w = makeWorld({ ledgerRetryMs: 60_000 });
   const restore = patchFs('writeFileSync', (real, args) => {
-    if (onAdmitLock(args)) throw fault('ENOSPC');
+    if (onAdmitLock(args) || String(args[0]).includes('.probe-')) throw fault('ENOSPC');
     return real(...args);
   });
   try {

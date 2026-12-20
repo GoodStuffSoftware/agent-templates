@@ -40,6 +40,7 @@ import { isCloudSession } from './context.mjs';
 import { APPROVED_CLASS, approvedPushClass, entryName, fileKey, lightPushDir, repoKey, submoduleSign, vouch } from './push-approval.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
 import { vitestOwnLimit, commandLineLimit } from './vitest-config.mjs';
+import { gpuCommand, gpuOffInText } from '../../scripts/lib/gpu-command.mjs';
 export const HEAVY_DENY_PREFIX = 'Heavy command ('; // the deny text starts with it; designed-denies.mjs lists it
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts');
@@ -406,7 +407,7 @@ function stripPrefix(words) {
 // ---------------------------------------------------------------- context (fs seams)
 
 function defaultCtx(cwd) {
-  return { cwd: cwd || process.cwd(), exists: existsSync, read: (f) => readFileSync(f, 'utf8') };
+  return { cwd: cwd || process.cwd(), exists: existsSync, read: (f) => readFileSync(f, 'utf8'), stat: (f) => { const st = statSync(f); return { isFile: st.isFile(), size: st.size }; } };
 }
 
 function findUp(ctx, name, from = ctx.cwd) {
@@ -872,6 +873,19 @@ export function lightPrePushHook(ctx, file) {
  * `ctx` has cwd/exists/read. `depth` bounds the look inside `bash -c`.
  */
 export function classifyWords(rawWords, ctx, depth = 0) {
+  const r = classifyWordsBase(rawWords, ctx, depth);
+  if (r && (r.pass || r.gpu)) return r;
+  // A command that loads the graphics card also gets the `gpu` slot; one that is not heavy otherwise is queued as class `gpu`.
+  let g = null;
+  try {
+    const { words, optOut } = stripPrefix(rawWords);
+    if (!optOut && words.length) g = gpuCommand(words, { rawWords, cwd: ctx.cwd, read: ctx.read, stat: ctx.stat, textOff: ctx.gpuOff === true });
+  } catch { g = null; }
+  if (!g || !g.gpu) return r;
+  return r ? { ...r, gpu: true, gpuWhy: g.why } : { class: 'gpu', gpu: true, gpuWhy: g.why };
+}
+
+function classifyWordsBase(rawWords, ctx, depth = 0) {
   const { words, optOut } = stripPrefix(rawWords);
   if (optOut || !words.length) return optOut ? { pass: 'opt-out' } : null;
   const cmd = baseName(words[0]);
@@ -907,7 +921,8 @@ export function classifyWords(rawWords, ctx, depth = 0) {
       const counted = allSelf ? found.heavy : found.heavy.filter((h) => !h.selfLeasing);
       const heavy = counted[0];
       // `alts`: every class found inside; the gate takes the heaviest by box once it has the rules (the plain form does the same).
-      if (heavy) return { class: heavy.class, inner: true, ...(found.heavy.length > 1 ? { alts: counted.map((h) => h.class) } : {}), ...(allSelf ? { selfLeasing: true } : {}), ...(heavy.push && found.heavy.length === 1 ? { push: heavy.push } : {}) };
+      const innerGpu = found.heavy.find((h) => h.gpu);
+      if (heavy) return { class: heavy.class, inner: true, ...(innerGpu ? { gpu: true, gpuWhy: innerGpu.gpuWhy } : {}), ...(found.heavy.length > 1 ? { alts: counted.map((h) => h.class) } : {}), ...(allSelf ? { selfLeasing: true } : {}), ...(heavy.push && found.heavy.length === 1 ? { push: heavy.push } : {}) };
       return found.passed.length ? { pass: found.passed[0] } : null;
     }
   }
@@ -1027,6 +1042,7 @@ export function classifyText(command, ctx, depth = 0) {
   let scanned;
   try { scanned = scanCommand(command); } catch { return out; }
   out.flags = scanned.flags;
+  if (depth === 0 && ctx.gpuOff === undefined) ctx = { ...ctx, gpuOff: gpuOffInText(command) };
   for (const seg of scanned.segments) {
     let r = null;
     // After a lone leading `cd <dir> &&` the segment runs in <dir>: judge it there (a start folder that is no repository must not hide it).
@@ -1035,16 +1051,16 @@ export function classifyText(command, ctx, depth = 0) {
     try { r = classifyWords(wordsOf(seg.text), here, depth); } catch { r = null; }
     if (!r) continue;
     if (r.pass) { out.passed.push(r.pass); continue; }
-    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.alts ? { alts: r.alts } : {}), ...(r.selfLeasing ? { selfLeasing: true } : {}), ...(r.push ? { push: r.push } : {}) });
+    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.alts ? { alts: r.alts } : {}), ...(r.selfLeasing ? { selfLeasing: true } : {}), ...(r.push ? { push: r.push } : {}), ...(r.gpu ? { gpu: true, gpuWhy: r.gpuWhy } : {}) });
   }
   return out;
 }
 
 /** Classify with the real file system. */
-export function classifyCommand(command, { cwd, exists, read, shell = 'bash' } = {}) {
+export function classifyCommand(command, { cwd, exists, read, stat, shell = 'bash' } = {}) {
   const ctx = defaultCtx(cwd);
   if (exists) ctx.exists = exists;
-  if (read) ctx.read = read;
+  if (read) { ctx.read = read; ctx.stat = stat; } // a pretend read has no real file to stat
   return classifyText(shell === 'powershell' ? psScanText(command) : command, ctx, 0);
 }
 
@@ -1070,11 +1086,11 @@ export function psScanText(command) {
 const psq = (s) => `'${String(s).replace(/(['\u2018\u2019\u201A\u201B])/g, '$1$1')}'`;
 
 /** The PowerShell text that runs `text` under the queue as class `cls` (see the header). */
-export function wrapSegmentPs(text, cls, launcher) {
-  return `$env:AC_RQ_COMMAND = ${psq(text)}; node ${psq(launcher)} run --class ${cls} --label ${cls} --shell powershell`;
+export function wrapSegmentPs(text, cls, launcher, { gpu = false } = {}) {
+  return `$env:AC_RQ_COMMAND = ${psq(text)}; node ${psq(launcher)} run --class ${cls}${gpu && cls !== 'gpu' ? ' --resource gpu' : ''} --label ${cls} --shell powershell`;
 }
 
-export function wrapSegment(text, cls, launcher, { checkPush = false } = {}) {
+export function wrapSegment(text, cls, launcher, { checkPush = false, gpu = false } = {}) {
   // Git Bash rewrites an argument it takes for a POSIX path before node sees it: one that
   // starts with / or -, or whose first word is NAME=/... (`/usr/bin/x` arrives as
   // `C:/Program Files/Git/usr/bin/x`). A leading newline stops that and is a blank line to eval.
@@ -1083,7 +1099,7 @@ export function wrapSegment(text, cls, launcher, { checkPush = false } = {}) {
   // installed copy, possibly older than this hook during an install). A version mismatch must not fail a push.
   const withCheck = checkPush && cls === APPROVED_CLASS;
   const script = withCheck ? toSlash(join(SCRIPTS, 'resource-queue.mjs')) : launcher;
-  return `node ${shq(script)} run --class ${cls} --label ${cls} --shell bash${withCheck ? ' --check-push' : ''} -- ${shq(body)}`;
+  return `node ${shq(script)} run --class ${cls}${gpu && cls !== 'gpu' ? ' --resource gpu' : ''} --label ${cls} --shell bash${withCheck ? ' --check-push' : ''} -- ${shq(body)}`;
 }
 
 // Test runners that take a concurrency flag, by class id, and where it goes. Under a lease of box N a runner that
@@ -1293,6 +1309,7 @@ export const NODE_TEST_MANY = NODE_TEST_MANY_FILES;
  */
 export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash', boxFor = null, vitestFor = null, vitestCtx = null, { checkPush = false } = {}) {
   if (!heavy.length) return command;
+  const gpu = heavy.some((h) => h.gpu);
   const orig = String(command);
   let s = orig;
   const cls = heavyestOf(heavy.map((h) => h.class));
@@ -1330,7 +1347,7 @@ export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs
     s = `${s.slice(0, e.start)}${e.next}${s.slice(e.end)}`;
     floor = e.start;
   }
-  const wrap = shell === 'powershell' ? wrapSegmentPs : (t, c, l) => wrapSegment(t, c, l, { checkPush });
+  const wrap = shell === 'powershell' ? (t, c, l) => wrapSegmentPs(t, c, l, { gpu }) : (t, c, l) => wrapSegment(t, c, l, { checkPush, gpu });
   const lead = leadingCd(s, shell);
   if (lead && heavy.every((h) => h.start >= lead.cdEnd)) return `${s.slice(0, lead.rest)}${wrap(s.slice(lead.rest), cls, launcher)}`;
   return wrap(s, cls, launcher);
@@ -1420,6 +1437,12 @@ export function rewriteNote(weight, classes) {
   const make = (w) => `Heavy command (${w}) queued: it runs through the resource queue and waits its turn if the box is busy.`;
   const t = make(weight);
   return t.length <= REWRITE_NOTE_MAX ? t : make(classes.join(', ')).slice(0, REWRITE_NOTE_MAX);
+}
+
+/** What an agent reads when a command was sent to the queue because it uses the graphics card: why, that it waits, how to say otherwise. */
+export function gpuNote(why) {
+  const reason = String(why || 'a GPU device flag, tool or script').slice(0, 120);
+  return `Queued as a GPU job: this command uses the graphics card (${reason}). It waits while someone else is using the card. To run it on the CPU instead, pass a CPU device flag (such as --device cpu) or set CUDA_VISIBLE_DEVICES to empty or -1 on the command.`;
 }
 
 /** One line for a push that takes the slot because its approval no longer holds, with the command that approves it again when that would help. */
@@ -1706,6 +1729,8 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const wrapped = joined
       ? joined.slice().sort((x, y) => y.start - x.start).reduce((acc, j) => `${acc.slice(0, j.start)}${wrapSegment(j.text, APPROVED_CLASS, launcher, { checkPush: true })}${acc.slice(j.end)}`, command)
       : rewritten;
+    const gpuHit = heavy.find((h) => h.gpu);
+    const gpuText = gpuHit ? gpuNote(gpuHit.gpuWhy) : '';
     const weight = classes.map((c) => `${c} (box ${boxOf(rules, c)})`).join(', ');
     // Would approving again help? Build the entry the command would write and decide this push with it (no second note).
     let help = true;
@@ -1718,13 +1743,13 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const losesCwd = mode === 'rewrite' && canRewrite && !joined && wrapLosesCwd(command, shell);
     const effective = mode === 'rewrite' && (!canRewrite || losesCwd) ? 'deny' : mode;
     if (effective === 'rewrite') {
-      return { action: 'rewrite', classes, command: wrapped, text: (stale ? staleApprovalNote(stale, launcher, { short: true, help }) : '') || rewriteNote(weight, classes) };
+      return { action: 'rewrite', classes, command: wrapped, text: (stale ? staleApprovalNote(stale, launcher, { short: true, help }) : '') || gpuText || rewriteNote(weight, classes) };
     }
     const big = classes.some((c) => ['e2e', 'e2e-spec', 'push-gate', 'vitest-full', 'node-test-full', 'emulator', 'test-suite'].includes(c));
     const how = `Run it through the machine-wide resource queue so agents do not overload the box. Exact command to run instead:\n${wrapped}\n`;
     const bg = big ? 'For a full suite also pass run_in_background: true, since time spent waiting in the queue counts against the 10-minute foreground limit. ' : '';
     if (effective === 'hint') {
-      return { action: 'hint', classes, command: wrapped, text: `Heavy command (${weight}). ${staleText ? `${staleText}\n` : ''}${how}${bg}`.trim() };
+      return { action: 'hint', classes, command: wrapped, text: `Heavy command (${weight}). ${gpuText ? `${gpuText} ` : ''}${staleText ? `${staleText}\n` : ''}${how}${bg}`.trim() };
     }
     const why = !(mode === 'rewrite') ? ''
       : losesCwd ? ' (not rewritten: it changes directory after its first step, and inside the queue that change would not last past this call)'
@@ -1735,7 +1760,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     try { listed = (await import('./project-commands.mjs')).listedCommandFor(classes, cwd).trim(); } catch { /* fail open */ }
     return {
       action: 'deny', classes, command: wrapped,
-      text: `${HEAVY_DENY_PREFIX}${weight}) not run${why}. ${staleText ? `${staleText}\n` : ''}${how}${bg}${listed ? `${listed} ` : ''}Prefix RESOURCE_QUEUE=0 only when the queue itself is broken.`,
+      text: `${HEAVY_DENY_PREFIX}${weight}) not run${why}. ${gpuText ? `${gpuText} ` : ''}${staleText ? `${staleText}\n` : ''}${how}${bg}${listed ? `${listed} ` : ''}Prefix RESOURCE_QUEUE=0 only when the queue itself is broken.`,
     };
   } catch { return none; }
 }

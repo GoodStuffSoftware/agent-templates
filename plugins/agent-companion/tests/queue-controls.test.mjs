@@ -452,8 +452,8 @@ test('clean-up: the wrapper ending without a grant (timeout or exit) leaves no s
     await w.tick();
     // A pause is policy: it does not time out, so end the wait the other way: lift the pause and let the timeout fire.
     clearTicketPause(w.dir, w.idOf(a));
-    w.t += 6 * MIN;
-    await w.tick();
+    // The clock moves in steps under a minute: one jump of 6 minutes between two polls would count as the PC asleep.
+    for (let i = 0; i < 8; i += 1) { w.t += 50_000; await w.tick(); }
     const err = await Promise.race([caught, new Promise((r) => { setTimeout(() => r('still waiting'), 200); })]);
     assert.ok(err instanceof Error || a.done, 'the wait ended');
     assert.deepEqual(w.files(/^ticket-/), [], 'ticket and side files are all gone');

@@ -818,11 +818,12 @@ test('the admit lock of a live holder is not stolen after 15 s; one of a dead pr
     const lock = join(w.dir, 'admit.lock');
     writeFileSync(lock, JSON.stringify({ pid: 4242, at: w.t - 15_000, token: 'held' }));
     const start = w.t;
-    const l = await w.acq({
+    // The test ends the wait with a cancel: any other error would now keep the job's place and poll on (see the waiter-bounds tests).
+    const err = await w.acq({
       resources: { pool: 1 }, label: 'blocked', pid: 7100,
-      sleep: (ms) => { w.t += ms; if (w.t - start > 30_000) throw new Error('gave up waiting on a live lock'); },
-    });
-    assert.equal(l.off, true, 'failed open (stopped by the test) instead of stealing the live lock');
+      sleep: (ms) => { w.t += ms; if (w.t - start > 30_000) throw Object.assign(new Error('gave up waiting on a live lock'), { code: 'ECANCELLED' }); },
+    }).then(() => null, (e) => e);
+    assert.equal(err?.code, 'ECANCELLED', 'stopped by the test instead of stealing the live lock');
     assert.equal(JSON.parse(readFileSync(lock, 'utf8')).token, 'held', "the live holder's lock file is untouched");
     w.dead.add(4242);
     const ok = await w.acq({ resources: { pool: 1 }, label: 'after death', pid: 7101 });
