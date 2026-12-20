@@ -212,6 +212,13 @@ test('bad requests are refused before anything is read', async () => {
   }
 });
 
+test('a name from the object prototype is an unknown action, not an action', async () => {
+  const f = fixture();
+  for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+    assert.deepEqual(await f.a.run(body(0, name)), { ok: false, code: 'bad-request', message: 'That action is not known.' }, name);
+  }
+});
+
 test('decorateView adds the marks and the action list; with controls off it adds no actions', () => {
   const q = [mk(0), mk(1, { sortAt: T0 + 500, paused: true, pausedBy: 'operator', pausedUntil: T0 + 60_000 })];
   const view = () => ({ waiting: [{ id: ids[0] }, { id: ids[1] }] });

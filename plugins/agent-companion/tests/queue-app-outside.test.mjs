@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import './isolate.mjs';
 import {
   computeOutside, createOutsideSampler, maskCommand, programOf, isDatabaseServer, MAX_CMD_CHARS, createSessionLookup, sessionIdOfCommand,
+  makeProjectFinder, createDriveKinds, parseDriveList,
 } from '../scripts/lib/queue-app/outside.mjs';
 import { noteNative } from '../scripts/lib/win-proc.mjs';
 
@@ -836,4 +837,98 @@ test('while the helper is down the page says why and that it is tried again afte
   const back = await s.sample();
   assert.equal(back.ok, true);
   s.close();
+});
+
+// ---------------------------------------------------------------- drives that must not be touched (Windows)
+
+const driveRig = (kinds, files = ['D:/work/app/.git', 'E:/work/app/.git', 'C:/work/app/.git', 'F:/work/app/.git']) => {
+  const calls = [];
+  const inner = fakeFs(files);
+  const fsx = { ...inner, exists: (p) => { calls.push(p); return inner.exists(p); } };
+  const find = makeProjectFinder({ fsx, homeDir: 'C:/Users/dev', systemRoot: 'C:\\Windows', now: () => T0, platform: 'win32', driveKind: (l) => kinds[l] });
+  return { calls, find };
+};
+
+test('project lookup: a share and a drive that is not a fixed disk are never checked, the system drive is, whatever the type says', () => {
+  const { calls, find } = driveRig({ c: 'fixed', d: 'fixed', e: 'other' });
+  assert.equal(find('node D:/work/app/run.js'), 'app');
+  assert.equal(find('node E:/work/app/run.js'), null);
+  assert.equal(find('node "//fileserver/share/work/app/run.js"'), null);
+  assert.equal(find('node //fileserver/share/work/app/run.js'), null);
+  assert.ok(!calls.some((p) => p.startsWith('E:') || p.startsWith('//')), calls.join(' '));
+});
+
+test('project lookup: a drive whose type is not known yet is skipped, except the system drive, and the skip is not remembered', () => {
+  const kinds = {};
+  const { calls, find } = driveRig(kinds);
+  assert.equal(find('node F:/work/app/run.js'), null);
+  assert.equal(calls.length, 0, 'no check while the type is unknown');
+  assert.equal(find('node C:/work/app/run.js'), 'app'); // the system drive is checked at once
+  kinds.f = 'fixed'; // the type arrives
+  assert.equal(find('node F:/work/app/run.js'), 'app', 'the earlier skip did not become "no project"');
+  assert.ok(calls.some((p) => p.startsWith('F:')));
+});
+
+test('project lookup: other systems are unchanged, the drive seam is not asked', () => {
+  const inner = fakeFs(['E:/work/app/.git']);
+  const find = makeProjectFinder({ fsx: inner, homeDir: '/home/dev', systemRoot: '/', now: () => T0, platform: 'linux', driveKind: () => { throw new Error('asked'); } });
+  assert.equal(find('node E:/work/app/run.js'), 'app');
+});
+
+test('drive kinds: asking never waits, the answer comes once the list has been read, a failed read is tried again later', async () => {
+  let release;
+  const t = { now: T0 };
+  let reads = 0;
+  const list = () => { reads += 1; return reads === 1 ? Promise.reject(new Error('no')) : new Promise((r) => { release = () => r(parseDriveList('C:=3\r\nD:=4\r\nE:=2\r\n')); }); };
+  const kind = createDriveKinds({ list, now: () => t.now, retryMs: 1000, refreshMs: 60_000 });
+  assert.equal(kind('c'), undefined); // starts the first read and answers at once
+  await new Promise((r) => setImmediate(r));
+  assert.equal(kind('c'), undefined); // failed read, too early to try again
+  assert.equal(reads, 1);
+  t.now += 1500;
+  assert.equal(kind('c'), undefined); // second read started, still pending: no wait
+  await new Promise((r) => setImmediate(r));
+  assert.equal(reads, 2);
+  release();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(['c', 'd', 'e', 'z'].map((l) => kind(l)), ['fixed', 'other', 'other', 'other']);
+});
+
+test('drive kinds: only type 3 is a fixed disk', () => {
+  const m = parseDriveList('C:=3\nD:=5\nZ:=4\nnoise\n');
+  assert.deepEqual([...m], [['c', 'fixed'], ['d', 'other'], ['z', 'other']]);
+});
+
+// ---------------------------------------------------------------- End asks for a fresh reading
+
+test('sample({ fresh }): a program that started within the last 400 ms is in the reading End acts on', async () => {
+  const c = { t: T0 };
+  let late = false;
+  const snapshot = async () => { c.t += 20; return [row(300, 1, 'worker.exe', T0, { cpuMs: c.t - T0 }), ...(late ? [row(777, 1, 'late.exe', c.t - 50, { cpuMs: 5 })] : [])]; };
+  const sampler = createOutsideSampler({
+    snapshot, cpus: () => cpuTimes(2, T_A), sleep: async (ms) => { c.t += ms; }, exitHook: false, ...common, now: () => c.t,
+  });
+  await sampler.sample({ leasePids: [] });
+  c.t += 100;
+  late = true;
+  const cached = await sampler.sample({ leasePids: [] });
+  assert.equal(procOf(cached, 777), undefined, 'an ordinary call within 400 ms answers from the last reading');
+  const fresh = await sampler.sample({ leasePids: [], fresh: true });
+  assert.ok(procOf(fresh, 777), 'a fresh call reads again');
+  sampler.close();
+});
+
+// ---------------------------------------------------------------- the pre-cut
+
+test('maskCommand: a very long line is cut early, the shown 300 characters are the same, a secret at the cut is never half shown', () => {
+  const filler = 'a '.repeat(995); // 1990 characters
+  const token = ['AKIA', 'QX7L', 'M2VB', '9NC4', 'ZR1T'].join('');
+  const half = `${filler}${token}`; // the token runs over character 2000
+  assert.ok(half.length > 2000 && half.indexOf(token) < 2000);
+  for (const max of [300, 5000]) {
+    const out = maskCommand(half, max);
+    assert.ok(!out.includes('AKIA'), `${max}: ${out.slice(-60)}`);
+    assert.ok(!out.includes(token.slice(0, 8)), `${max}: ${out.slice(-60)}`);
+  }
+  assert.match(maskCommand(`node run.js --token=${token} ${'y '.repeat(2000)}`), /^node run.js --token=\*\*\* y y/);
 });
