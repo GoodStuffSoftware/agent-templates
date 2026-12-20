@@ -539,7 +539,10 @@ function combinedOf(trailInc) {
 function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {}) {
   const { cfg, store, loadDay, sources, boundary } = ctx;
   // With claude_accounts set the checkup records the one limit the day's units were divided by (dayLimitUnits); days without it use the single limit.
-  const hist = historyRecord(ctx.root, day, ctx.unread);
+  // the history log is read again for each day: a failure of THIS read marks this day only (the files read once for the whole run mark every day that uses them)
+  const histUnread = [];
+  const hist = historyRecord(ctx.root, day, histUnread);
+  ctx.unread.push(...histUnread);
   // The checkup's history record for the day is gone now but the stored day holds figures from it: they stay (and the limit they were divided by).
   const histGone = !hist && !!prior && (isObj(prior.week) || (Array.isArray(prior.weeks) && prior.weeks.length > 0));
   const limit = hist && hist.dayLimitUnits > 0 ? hist.dayLimitUnits : histGone && prior.totals && prior.totals.limitUnits > 0 ? prior.totals.limitUnits : ctx.limit;
@@ -757,7 +760,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
     const values = { ...mk.values, claudeCode: markerValues({ cc: stands.versions }).claudeCode };
     res.efficiency.markers = { ...mk, values, changed: changedMarkers(effSeams.prev, values) };
   }
-  const mark = withInputs(markOf(res.efficiency && res.efficiency.compactions, { nowT: ctx.nowT, kept }), ctx.unread, { nowT: ctx.nowT });
+  const mark = withInputs(markOf(res.efficiency && res.efficiency.compactions, { nowT: ctx.nowT, kept }), [...ctx.unread.filter((u) => u.file !== usagePaths(ctx.root).history), ...histUnread], { nowT: ctx.nowT });
   if (mark) res.incomplete = mark;
   const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: !same ? (retryWhy ? `${reasonOf(prior, parts)}; ${retryWhy}` : reasonOf(prior, parts)) : retryWhy ? `recomputed: ${retryWhy}` : force ? 'forced recompute' : 'recomputed' });
   if (history.length) res.valueHistory = history;
@@ -795,7 +798,7 @@ function retryDay(ctx, day, prior, retryWhy) {
   const keptOthers = (Array.isArray(prior.kept) ? prior.kept : []).filter((k) => k.part !== 'efficiency.compactions');
   const keptAll = [...(keptNote ? [keptNote] : []), ...keptOthers];
   if (keptAll.length) res.kept = keptAll; else delete res.kept;
-  const mark = withInputs(markOf(comp, { nowT: ctx.nowT, kept }), [...(ctx.unread || []), ...((prior.incomplete && prior.incomplete.inputs) || [])], { nowT: ctx.nowT });
+  const mark = withInputs(markOf(comp, { nowT: ctx.nowT, kept }), (prior.incomplete && prior.incomplete.inputs) || [], { nowT: ctx.nowT }); // the retry reads no input file: it keeps the files the earlier computation could not read
   if (mark) res.incomplete = mark;
   delete res.valueHistory;
   const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: `recomputed: ${retryWhy}` });
