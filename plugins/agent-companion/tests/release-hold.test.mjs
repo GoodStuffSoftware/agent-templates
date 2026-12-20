@@ -1013,7 +1013,7 @@ test('hold-message post: a clear that runs in the background tells the agent to 
   assert.match(ctx, /SendMessage/);
 }));
 
-test('hold-message stop: a background clear whose output names leads blocks once for the ones not messaged; an unread output gets one reminder', () => withFx((fx) => {
+test('hold-message stop: a background clear whose output names leads blocks once for the ones not messaged', () => withFx((fx) => {
   const tp = join(fx.dir, 't.jsonl');
   const out = join(fx.dir, 'bg.out');
   writeFileSync(tp, '');
@@ -1029,16 +1029,17 @@ test('hold-message stop: a background clear whose output names leads blocks once
 const stopOf = (tp, extra) => runHook('hooks/hold-message.mjs', stopPayload(tp, extra), { args: ['--event', 'stop'] });
 const postBg = (tp, out) => runHook('hooks/hold-message.mjs', bgClearPayload(tp, out), { args: ['--event', 'post'] });
 
-test('hold-message stop: a background clear whose output is still empty gets one reminder, then silence', () => withFx((fx) => {
+test('hold-message stop: a background clear whose output is still empty lets the stop through; the output that arrives later is checked once', () => withFx((fx) => {
   const tp = join(fx.dir, 't.jsonl'); const out = join(fx.dir, 'bg.out');
   writeFileSync(tp, ''); writeFileSync(out, '');
   postBg(tp, out);
+  assert.equal(stopOf(tp).json, null, 'empty output: the stop passes');
+  assert.equal(stopOf(tp).json, null, 'and again');
+  writeFileSync(out, clearOut(L_A)); // the clear finished: the usual one-time check
   const c = stopOf(tp);
   assert.equal(c.json.decision, 'block');
-  assert.match(c.json.reason, /read its output/);
-  assert.equal(stopOf(tp).json, null, 'once');
-  writeFileSync(out, clearOut(L_A)); // the output arrives later: the one block was spent
-  assert.equal(stopOf(tp).json, null, 'never a second block for the same clear');
+  assert.match(c.json.reason, new RegExp(L_A));
+  assert.equal(stopOf(tp).json, null, 'one block at most');
 }));
 
 test('hold-message stop: a background clear that held no leads, or no known output, never blocks', () => withFx((fx) => {

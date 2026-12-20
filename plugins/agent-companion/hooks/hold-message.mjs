@@ -42,7 +42,7 @@ export function idsFromOutput(out) {
 
 // A Bash call that returned at once with a background task: its own run_in_background, or one Claude Code moved to the background (backgroundTaskId in the result).
 export const isBackground = (p) => (p && p.tool_input && p.tool_input.run_in_background === true) || !!(p && p.tool_response && typeof p.tool_response === 'object' && typeof p.tool_response.backgroundTaskId === 'string' && p.tool_response.backgroundTaskId);
-export const backgroundClearInstruction = (outPath) => `[agent-companion] The release-watch clear is running in the background, so the held leads are not named yet. When it finishes, read its output${outPath ? ` (${outPath})` : ''} and send each session it lists (the line starting "${MESSAGE_LINE.trim()}") SendMessage {to: "<id>"} or mcp__ccd_session_mgmt__send_message {session_id: "<id>"} saying the hold is cleared and it should resume from its handoff. Do not end your turn before you have.`;
+export const backgroundClearInstruction = (outPath) => `[agent-companion] The release-watch clear is running in the background, so the held leads are not named yet. When it finishes, read its output${outPath ? ` (${outPath})` : ''} and send each session it lists (the line starting "${MESSAGE_LINE.trim()}") SendMessage {to: "<id>"} or mcp__ccd_session_mgmt__send_message {session_id: "<id>"} saying the hold is cleared and it should resume from its handoff. You will be notified when it finishes; don't wait in a loop.`;
 
 // Ids messaged in the transcript from byte `offset` on.
 export function messagedSince(path, offset, ids) {
@@ -107,7 +107,7 @@ try {
     if (pend.background && !pend.ids.length) {
       // A clear that ran in the background: its output names the leads. Only a readable output can say whether any lead was held, so:
       // no known output path = nothing to check (the agent was told when the clear started); output not there yet = wait; output empty = the
-      // clear has not finished: one reminder; output with no lead named = nothing was held, done; output with leads = the usual check below.
+      // clear has not finished: let the stop pass; output with no lead named = nothing was held, done; output with leads = the usual check below.
       if (typeof pend.outputPath !== 'string' || !pend.outputPath) { settlePendingMessages(p.session_id, null); passthrough(); }
       let text = null;
       try { text = readFileSync(pend.outputPath, 'utf8'); } catch { /* not there yet or unreadable */ }
@@ -115,12 +115,7 @@ try {
       const ids = withoutSelf(idsFromOutput(text), p.session_id);
       if (ids.length) { settlePendingMessages(p.session_id, { ids }); pend.ids = ids; }
       else if (text.trim()) { settlePendingMessages(p.session_id, null); passthrough(); }
-      else {
-        if (pend.blocked) passthrough();
-        if (!settlePendingMessages(p.session_id, { blocked: true })) passthrough(); // not recorded: never risk a second block
-        process.stdout.write(JSON.stringify({ decision: 'block', reason: backgroundClearInstruction(pend.outputPath) }));
-        process.exit(0);
-      }
+      else passthrough(); // output still empty: the clear has not finished; the next Stop after it finishes reads the real output
     }
     const sent = messagedSince(p.transcript_path, pend.offset, pend.ids);
     const missing = pend.ids.filter((x) => !sent.has(x));

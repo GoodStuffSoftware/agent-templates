@@ -375,3 +375,22 @@ test('0.36.21: runnerPrompt names the lines to add, only on the first run', () =
   assert.doesNotMatch(retry, /Exception:/);
   assert.match(retry, /API: no/);
 });
+
+// 0.36.22: both real sides. The guard writes the brief file for the runner; the runner (main) writes the failure row from that file; the guard then
+// recognises the retried brief (the same text with the lines the failure message names replaced). Nothing is written by hand.
+test('0.36.22: the failure row the runner writes from the guard\'s brief file marks the retry of that brief, and not another review of the range', async () => {
+  const { main } = await import('../scripts/api-review.mjs');
+  const E2E = (extra = '') => `TYPE: code-review\nWRITER: sonnet/high\nROLE: reviewer\nRISK: mid\n${extra}\nBranch fix/zz-e2e, diff range main..fix/zz-e2e in WORKTREE: ${dir}\n`;
+  const find = async () => ({ dir: '/zz/new', source: 'line' });
+  const first = await call(E2E(), { deps: { findWorkdir: find } });
+  assert.equal(first.route, 'api');
+  const briefFile = /--brief-file '?"?([^'" ]+)/.exec(first.updatedInput.prompt)[1];
+  const notRepo = mkdtempSync(join(tmpdir(), 'ac-route-norepo-'));
+  const lines = [];
+  const code = await main(['run', '--brief-file', briefFile, '--diff-ref', 'main..fix/zz-e2e', '--model', 'sonnet', '--cwd', notRepo], { out: (s) => lines.push(s), err: () => {} });
+  assert.notEqual(code, 0, lines.join('\n'));
+  const retried = await call(E2E('WORKTREE: /zz/new'), { deps: { findWorkdir: find } });
+  assert.equal(retried.retry, true, 'the retry of the brief the runner failed on');
+  const other = await call(E2E('A different review of the same range: look at the tests only.'), { deps: { findWorkdir: find } });
+  assert.equal(other.retry, undefined, 'another review of the range is not that retry');
+});
