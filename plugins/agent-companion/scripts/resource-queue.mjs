@@ -621,9 +621,12 @@ export async function runUnderQueue({
     if (control?.gaveUp) { const note = giveUpNote(control.left); if (note) err(note); }
   };
   // At an orderly end (Windows), only when the release-time reap spared something: take kill-on-close off the job Node made for the
-  // wrapper's children, so the spared programs (and what they run) outlive this wrapper. With nothing spared, the reaper off or the
-  // process table unread, the job keeps kill-on-close and every leftover ends with the wrapper. `force` skips that test (the throw
-  // path, where no release has run). Runs after lease.release() (that is when the spared are known) and before the helper closes.
+  // wrapper's children, so the spared programs (and what they run) outlive this wrapper; without it a spared program dies when the
+  // job closes (live proof, Windows). With nothing spared or the process table unread, the job keeps kill-on-close, so a leftover the
+  // reap missed still ends with the wrapper. With the reaper off no program is a member of the job to begin with (live proof: nothing
+  // is ended, whether or not this runs), so a program started detached or by a shell outlives the wrapper either way. `force` skips
+  // the test (the throw path, where no release has run). Runs after lease.release() (that is when the spared are known), before the
+  // helper closes.
   // Never throws, waits at most 2 s, changes no exit code. Tests `sampler.job`, not `.on`: after failed reads `on` is false but
   // the processes are still members. Stand-in helpers may lack keepMembers.
   const keepSurvivors = async (force = false) => {
