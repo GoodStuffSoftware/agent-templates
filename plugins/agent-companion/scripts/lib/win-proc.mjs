@@ -899,6 +899,9 @@ const LOCK_STALE_MS = 120_000;
 const COMPILE_TIMEOUT_MS = 60_000;
 const ONESHOT_TIMEOUT_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 5_000;
+// The card reading and a suspend or resume may take longer than a snapshot on a busy machine; a request over its limit ends the
+// helper (the reply would pair with the next request), so these three get a limit that fits the pause controller's own (gpu-run.mjs: 10 s and 20 s).
+const SLOW_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_FAILS = 3;
 const RETRY_BASE_MS = 5_000; // the pause after MAX_FAILS failures in a row; it doubles with each further failure
 const RETRY_MAX_MS = 300_000;
@@ -1176,7 +1179,7 @@ function pauseArgs(entries) {
   }
   return args.join(' ').length > MAX_END_ARG_CHARS ? null : args;
 }
-const pauseReq = async (verb, entries, request) => { const a = pauseArgs(entries); return a ? request(`${verb} ${a.join(' ')}`) : null; };
+const pauseReq = async (verb, entries, request) => { const a = pauseArgs(entries); return a ? request(`${verb} ${a.join(' ')}`, SLOW_REQUEST_TIMEOUT_MS) : null; };
 function pauseRows(entries, rows) {
   if (!Array.isArray(rows) || rows.length !== entries.length) return null;
   return rows.map((r, i) => ({
@@ -1204,7 +1207,9 @@ function jobReply(v) {
  * Start `ac-proc serve`: one child per wrapper, line protocol (request line in, one JSON line out, FIFO).
  * It exits when stdin closes, so it dies with the wrapper. Returns {snap(), ports(), self(), close(), pid} or
  * null when there is no helper. Each request resolves to its parsed value, or null on a timeout or error
- * (and after MAX_FAILS in a row the helper reports itself dead and callers fall back). `spawn` is a seam.
+ * (and after MAX_FAILS in a row the helper reports itself dead and callers fall back). A request's time limit counts from when it
+ * reaches the front of the line (the helper answers one at a time); a request over its limit ends the helper and everything waiting
+ * is answered null. `spawn` is a seam.
  */
 export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ensureHelper, ensureOpts = {} } = {}) {
   const exe = ensure({ env, ...ensureOpts });
@@ -1219,10 +1224,17 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
   const failAll = () => { for (const w of waiting.splice(0)) { clearTimeout(w.timer); w.resolve(null); } };
   const die = () => { if (dead) return; dead = true; noteFail(exe); nativeWhy = 'ac-proc stopped answering'; failAll(); try { child.kill(); } catch { /* gone */ } };
   const rl = createInterface({ input: child.stdout });
+  // The helper answers one request at a time, so a request's time limit counts from when it reaches the front of the line, not from
+  // when it was asked: a snapshot asked behind a slow card reading is not timed out by the reading's own time.
+  const startLimit = (w) => {
+    if (!w || w.timer) return;
+    w.timer = setTimeout(() => { const i = waiting.indexOf(w); if (i >= 0) waiting.splice(i, 1); w.resolve(null); die(); }, w.limitMs);
+  };
   rl.on('line', (line) => {
     const w = waiting.shift();
     if (!w) return;
     clearTimeout(w.timer);
+    startLimit(waiting[0]);
     try {
       const v = JSON.parse(line);
       if (v && v.error === 'unknown request') { noteOk(exe); w.resolve({ ok: false, reason: 'this helper build does not know the request' }); } else if (v && v.error) { noteFail(exe); nativeWhy = `ac-proc reported an error (${String(v.error).slice(0, 60)})`; w.resolve(null); } else { noteOk(exe); w.resolve(v); }
@@ -1231,11 +1243,11 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
   child.on?.('error', () => { dead = true; nativeWhy ??= 'ac-proc could not run'; failAll(); });
   child.on?.('exit', () => { if (!dead) nativeWhy ??= 'ac-proc exited early'; dead = true; failAll(); });
   child.stdin.on?.('error', () => { dead = true; failAll(); });
-  const request = (kind) => new Promise((resolve) => {
+  const request = (kind, limitMs = REQUEST_TIMEOUT_MS) => new Promise((resolve) => {
     if (dead || broken(exe)) { resolve(null); return; }
-    const w = { resolve, timer: null };
-    w.timer = setTimeout(() => { const i = waiting.indexOf(w); if (i >= 0) waiting.splice(i, 1); resolve(null); die(); }, REQUEST_TIMEOUT_MS);
+    const w = { resolve, timer: null, limitMs };
     waiting.push(w);
+    if (waiting.length === 1) startLimit(w);
     try { child.stdin.write(`${kind}\n`); } catch { dead = true; failAll(); }
   });
   child.unref?.(); child.stdout.unref?.(); child.stdin.unref?.();
@@ -1249,7 +1261,7 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
     ports: async () => { const v = await request('ports'); return Array.isArray(v) ? v : null; },
     self: async () => request('self'),
     // The graphics card: raw reply {card:false, why} or {card:true, t, total, used, procs}; null when the helper did not answer.
-    gpu: async () => { const v = await request('gpu'); return v && typeof v.card === 'boolean' ? v : null; },
+    gpu: async () => { const v = await request('gpu', SLOW_REQUEST_TIMEOUT_MS); return v && typeof v.card === 'boolean' ? v : null; },
     // Suspend / resume vetted {pid, start} entries on one handle each. Rows as for suspendProcessesOnce, or null.
     suspend: async (entries) => pauseRows(entries, await pauseReq('suspend', entries, request)),
     resume: async (entries) => pauseRows(entries, await pauseReq('resume', entries, request)),

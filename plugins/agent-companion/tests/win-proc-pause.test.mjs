@@ -194,3 +194,47 @@ test('live: the helper itself and its parent are refused', { skip: !WIN }, async
     assert.ok(await gained(kid, 1000) > 3);
   } finally { h.close(); resetHelperState(); }
 });
+
+test('request limit counts from the front of the line: a short request behind a slow one is not timed out by it; an over-limit front ends the helper', async (t) => {
+  const mkHelper = () => {
+    resetHelperState();
+    const c = new EventEmitter(); c.stdout = new PassThrough(); c.stdin = new PassThrough(); c.pid = 1; c.killed = false;
+    c.kill = () => { c.killed = true; };
+    const h = startHelper({ env: { AGENT_COMPANION_STATE_DIR: 'X' }, spawn: () => c, ensure: () => 'fake.exe' });
+    return { c, h };
+  };
+  const tick = () => new Promise((r) => setImmediate(r));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    // Slow card reading (15 s) asked first, a 5 s request behind it.
+    {
+      const { c, h } = mkHelper();
+      const slow = h.gpu(); const quick = h.self();
+      let quickDone = false; quick.then(() => { quickDone = true; });
+      t.mock.timers.tick(10_000);
+      await tick();
+      assert.equal(quickDone, false, 'the quick request is still waiting, not timed out by the slow one');
+      assert.equal(c.killed, false, 'the helper is still alive');
+      c.stdout.write('{"card":false,"why":"x"}\n');
+      assert.deepEqual(await slow, { card: false, why: 'x' });
+      t.mock.timers.tick(4_000);
+      await tick();
+      assert.equal(quickDone, false, 'its own 5 s has not run out yet');
+      assert.equal(c.killed, false);
+      c.stdout.write('{"pid":1}\n');
+      assert.deepEqual(await quick, { pid: 1 });
+      h.close();
+    }
+    // A front request over its own limit ends the helper and answers everything waiting with null.
+    {
+      const { c, h } = mkHelper();
+      const slow = h.gpu(); const quick = h.self(); const third = h.snap();
+      t.mock.timers.tick(15_000);
+      assert.equal(await slow, null);
+      assert.equal(await quick, null);
+      assert.equal(await third, null);
+      assert.equal(c.killed, true, 'the helper was ended');
+      h.close();
+    }
+  } finally { t.mock.timers.reset(); resetHelperState(); }
+});
