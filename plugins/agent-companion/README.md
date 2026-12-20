@@ -697,6 +697,20 @@ Every feature of this plugin must show a measurable saving or benefit. Operator 
 - **Weekly.** The scout starts the ledger in the background, through the resource queue, when the newest ledger file is older than 7 days (one attempt per 6 hours), and reports the deprecation candidates of the newest ledger as the `feature_deprecation_candidates` signal. The queue run waits at most one hour for the box. Set the `feature_ledger` option to false to turn the weekly run and the signal off (the CLI still works by hand).
 - **Ask.** `/ac ledger` runs the ledger and prints the path of the report it wrote.
 
+### Handoff trial figures
+
+The one-week handoff trial needs a before and an after, measured the same way. `scripts/handoff-trial.mjs` does both, read-only on telemetry and transcripts, and writes only `<state dir>/trial/handoff-trial.json`. Run the baseline once, at install:
+
+```sh
+node "<plugin root>/scripts/handoff-trial.mjs" baseline
+```
+
+Seven days later `check` measures the same figures for those 7 days and writes the verdict. The weekly ledger run calls `check` itself when a baseline exists, 7 days have passed and there is no verdict yet; a failure there never stops the weekly run. Options: `--state`, `--telemetry`, `--projects`, `--json`, `--limit-ms` (default 100 s; the run then writes what it has and marks it partial).
+
+- **A, re-viewed tokens per successor.** A successor is a subagent of the same session whose brief either holds the stopped worker's auto record file name, or cites the full path in that worker's own last `DONE: partial, handoff at <path>` line (a bare file name does not count; a worker with that line but no record row is found too). The run reports how many successors each rule finds. Its Read, Grep, Edit, MultiEdit and shell read results (cat, head, tail, sed, Get-Content) on files the predecessor had already viewed or changed are counted in measured tokens: per result, the growth in input tokens on the next assistant turn, shared among that turn's results by characters and clamped to 2 to 5 characters per token. Only a result with no usable usage uses the fallback of 2.5 characters per token, the mean measured on this machine's transcripts; the figures record how many results each way. Reported as n, mean and median. The baseline window is the 7 days before the run, or every row when the log is younger.
+- **B, symbol reads.** Per 100 workers: calls of the code index `outline ... --symbol`, and whole-file Reads of a code file (result over 10,000 characters, about 3,000 tokens) followed by an Edit of the same file with no other Read of it in between. The second is an approximation of "read a whole file to change one function".
+- **Verdict.** A passes at 20% or more fewer mean re-viewed tokens than the baseline; B passes when symbol reads are above zero. A failing means the option `subagent_handoff_trial` should go off and the record change come out; B failing means the outline text comes out of the injected line. The script changes no setting. Both weeks need at least 20 successors. A baseline under 20 is recorded as "no baseline yet", and each check measures the baseline week again until it qualifies. With fewer than 20 successors in the check week there is no verdict; the next weekly run checks again, over the longer window.
+
 ## Removed features
 
 Four features were removed in 0.36.18 because the ledger above found no measured saving or benefit for them. A settings file or `pluginConfigs` block that still names one of their options is read without an error or a warning and changes nothing. `node scripts/settings.mjs unset <option>` clears an old entry from the settings home. The figures are in [TOKEN-SAVINGS.md](docs/TOKEN-SAVINGS.md#removed-in-03618).
