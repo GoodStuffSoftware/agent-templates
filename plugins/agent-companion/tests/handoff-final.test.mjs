@@ -55,7 +55,7 @@ test('evidence: Write, Edit, shell redirect and tee count; a failed call, a Read
     use('Bash', { command: 'cat > /w/c-handoff.md <<EOF\nx\nEOF' }, 'c'), res('c', false), use('Bash', { command: 'printf x | tee -a "/w/d-handoff.md"' }, 'd'),
     use('Read', { file_path: '/w/e-handoff.md' }, 'e'), use('Bash', { command: 'echo x > /w/handoff/notes.md' }, 'f'), use('Write', { file_path: '/w/src/handoff.ts' }, 'g')]) ev.feed(o);
   assert.deepEqual([...ev.written].sort(), ['a-handoff.md', 'c-handoff.md', 'd-handoff.md']);
-  ev.feed({ type: 'attachment', attachment: { type: 'hook_success', stdout: '{"hookSpecificOutput":{"additionalContext":"[agent-companion] Context at 163K: the record is at C:\\\\s\\\\auto\\\\ac-x-1234-auto-handoff.md; append at most 10 lines"}}' } });
+  ev.feed({ type: 'attachment', attachment: { type: 'hook_success', stdout: '{"hookSpecificOutput":{"additionalContext":"[agent-companion] Context at 163K: the record is at C:\\\\s\\\\auto\\\\ac-x-1234-auto-handoff.md; Read it, then Edit it to add at most 10 lines"}}' } });
   assert.equal(ev.written.has('ac-x-1234-auto-handoff.md'), false);
   assert.equal(ev.own.has('ac-x-1234-auto-handoff.md'), true);
   assert.equal(plannedHandoff('STATUS: partial\nHandoff: C:/s/auto/ac-x-1234-auto-handoff.md', { own: ev.own })?.form, 'declared');

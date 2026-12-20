@@ -1712,7 +1712,7 @@ test('designed-denies: every guard deny text is listed, and a crash still is not
   const { HEAVY_DENY_PREFIX } = await import('../hooks/lib/resource-gate.mjs');
   const { WORKTREE_DENY_PREFIX } = await import('../hooks/lib/worktree-remove.mjs');
   const texts = { ENV_MSG, KILL_MSG, PUSH_DELETE_MSG, PY_MSG, WRITER_DENY_REASON, HEAVY: `${HEAVY_DENY_PREFIX}test, box 12) not run`, WORKTREE: `${WORKTREE_DENY_PREFIX}: on Windows`,
-    CONTEXT: denyText(150000, 140000), STREAK: streakPrefix(7) + denyText(150000, 140000), SLEEP: workerWaitDenyText('/p', 10),
+    CONTEXT: denyText(150000, 140000), CONTEXT_REC: denyText(150000, 140000, 'writer', null, false, '/w/x-auto-handoff.md', { deliverable: '/w/x-detail.md', tool: 'Agent' }), CONTEXT_SH: denyText(150000, 140000, 'writer', 'a refusal', false, '/w/x-auto-handoff.md', { deliverable: '/w/x-detail.md', tool: 'Bash' }), STREAK: streakPrefix(7) + denyText(150000, 140000), SLEEP: workerWaitDenyText('/p', 10),
     GIT: 'DESTRUCTIVE GIT (backup rule, no exceptions): first create', JUNCTION: 'Git Bash `rm -rf` follows an NTFS junction INTO its target', SUBAGENT: 'Not shown: you are a subagent' };
   for (const [k, t] of Object.entries(texts)) assert.ok(D.isDesignedDeny(t), `${k} is a designed deny`);
   // a guard that exports a *_MSG constant has a deny the list must know: a new one that is missing fails here
@@ -2465,7 +2465,7 @@ test('0.36.20 partial-share: the handoff must be the worker\'s ending, the worke
   put('longerLater', [...w('n5'), say(8, exact), say(30, `STATUS: partial\n${'carried on and wrote a long second report. '.repeat(5)}`)]);
   put('workAfterLimit', [...w('n6'), ...bash('npm test', 'n7'), say(9, 'STATUS: partial\nstopped')]);
   // rule 2: not its own write
-  const rec = { type: 'attachment', timestamp: wts(1), attachment: { type: 'hook_success', stdout: `{"hookSpecificOutput":{"additionalContext":"[agent-companion] Context at 163K: the record is at ${H}; append at most 10 lines"}}` } };
+  const rec = { type: 'attachment', timestamp: wts(1), attachment: { type: 'hook_success', stdout: `{"hookSpecificOutput":{"additionalContext":"[agent-companion] Context at 163K: the record is at ${H}; Read it, then Edit it to add at most 10 lines"}}` } };
   put('recordOnly', [rec, say(8, exact)]);
   put('declaredNoWrite', [say(8, exact)]);
   // rule 3: not declared, and no limit row of its own
