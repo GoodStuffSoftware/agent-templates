@@ -7,12 +7,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readdirSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readdirSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { acquireResources } from '../scripts/ci-budget.mjs';
+import { cli } from '../scripts/resource-queue.mjs';
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'resource-queue.mjs');
 const NODE = process.execPath;
@@ -389,4 +390,61 @@ test('install-launcher writes the stable path under the claude dir', () => {
     assert.match(r.stdout, /resource-queue\.mjs: written/);
     assert.match(b.run(['install-launcher']).stdout, /: current/);
   } finally { b.done(); }
+});
+
+// ---------------------------------------------------------------- faults found in a read of the command
+
+test('run: a rules file that cannot be merged runs the command with the built-in rules and says so; a wrong option still exits 2', () => {
+  const b = box();
+  try {
+    const bad = b.script('bad-rules.json', JSON.stringify({ rules: 5 })); // not a list: merging it throws
+    const env = { AC_RESOURCE_RULES: bad };
+    const r = b.run(['run', '--resource', 'box:1', '--', NODE, '-e', 'console.log("ran"); process.exit(4)'], env);
+    assert.equal(r.status, 4, r.stderr);
+    assert.equal(r.stdout.trim(), 'ran');
+    const says = r.stderr.split(/\r?\n/).filter((l) => /built-in rules/.test(l));
+    assert.equal(says.length, 1, 'one plain line');
+    assert.match(says[0], /your rules file could not be used/);
+    const wrong = b.run(['run', '--bogus', '--', NODE, '-e', 'console.log("ran")'], env);
+    assert.equal(wrong.status, 2);
+    assert.doesNotMatch(wrong.stdout, /ran/);
+  } finally { b.done(); }
+});
+
+test('run --max-wait 0 means no wait: a blocked job starts at once, over capacity; help and docs say so', async () => {
+  const b = box();
+  const holder = await acquireResources({
+    dir: b.ledger, env: b.env, legacyDir: b.legacy, box: 16, label: 'blocker', heartbeat: 'off', registerExit: false, log: () => {},
+  });
+  try {
+    const t0 = Date.now();
+    const r = b.run(['run', '--resource', 'box:1', '--max-wait', '0', '--', NODE, '-e', 'console.log("went")'], {}, { timeout: 30_000 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), 'went');
+    assert.match(r.stderr, /OVER-CAPACITY/);
+    assert.ok(Date.now() - t0 < 20_000, 'did not wait out the holder');
+    const usage = b.run(['run', '--bogus', '--', 'x']).stderr;
+    assert.match(usage, /--max-wait <s> \(0: no wait/);
+    const doc = readFileSync(join(dirname(CLI), '..', 'docs', 'resource-queue.md'), 'utf8');
+    assert.match(doc, /`--max-wait 0` means no wait/);
+  } finally {
+    holder.release();
+    b.done();
+  }
+});
+
+test('status: an unreadable ledger says so in plain words and exits 1, in text and in JSON', async () => {
+  const boom = () => { throw new Error('disk gone'); };
+  const lines = [];
+  const io = { out: (l) => lines.push(l), err: (l) => lines.push(l), ledger: { freemem: boom } };
+  assert.equal(await cli(['status'], io), 1);
+  assert.match(lines.join('\n'), /the ledger cannot be read \(disk gone\)/);
+  lines.length = 0;
+  assert.equal(await cli(['status', '--json'], io), 1);
+  const st = JSON.parse(lines.join('\n'));
+  assert.equal(st.ok, false);
+  assert.equal(st.error, 'disk gone');
+  // A readable ledger still exits 0.
+  const b = box();
+  try { assert.equal(b.run(['status']).status, 0); } finally { b.done(); }
 });
