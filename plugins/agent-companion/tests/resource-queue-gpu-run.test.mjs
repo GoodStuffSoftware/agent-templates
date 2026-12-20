@@ -428,7 +428,7 @@ test('live: a counter script run by the queue stands still while an outside prog
   let run = null; let finished = false;
   try {
     run = runUnderQueue({ request: REQ(true), label: 'live gpu job', cmd: [process.execPath, script, counter, stopFile], gpuKey: 'proj|python|train.py', gpuMemMb: 3000 }, {
-      env: { RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, err: (l) => lines.push(l), leaseTmp: { on: false }, acquire: async () => lease,
+      env: { RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '', USERPROFILE: process.env.USERPROFILE }, err: (l) => lines.push(l), leaseTmp: { on: false }, acquire: async () => lease,
       rules: { cpu: { jobTree: false }, rules: [{ id: 'idle', sampleMs: 60_000 }] }, probeMs: 60_000, ledger: { reap: { policy: 'off' } },
       spawn: (file, args, o) => { const c = spawn(file, args, { ...o, stdio: 'ignore', windowsHide: true }); kidPid = c.pid; return c; },
       gpu: {
