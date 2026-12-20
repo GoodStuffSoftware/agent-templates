@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { makeFixture, runHook } from './helpers.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
-import { redact, briefOutputDir, autoHandoffPath, buildRecord, writeAutoHandoff, scanTranscript, AUTO_HANDOFF_MAX_BYTES, NEXT_STEPS_HEADING } from '../hooks/lib/auto-handoff.mjs';
+import { redact, briefOutputDir, autoHandoffPath, buildRecord, writeAutoHandoff, scanTranscript, filesSection, AUTO_HANDOFF_MAX_BYTES, NEXT_STEPS_HEADING } from '../hooks/lib/auto-handoff.mjs';
 
 const SID = 'sess-auto';
 const AGENT = 'worker-auto-test-1';
@@ -103,7 +103,7 @@ test('the record is written at the first hand-off notice, once, with every secti
     assert.match(body, /uncommitted files: 1/);
     assert.match(body, /\?\? dirty\.txt/);
     assert.match(body, /upstream: none \(NOT pushed\)/);
-    assert.match(body, /Files edited or written \(2\)/);
+    assert.match(body, /Files read and changed \(2\)/);
     assert.match(body, /- C:\/proj\/src\/parser\.mjs/);
     assert.match(body, /- C:\/proj\/src\/new\.mjs/);
     assert.doesNotMatch(body, /never\.mjs/, 'a failed edit is not listed');
@@ -351,4 +351,190 @@ test('the record is not written into a source tree named tasks, and no .tmp file
     assert.equal(writeAutoHandoff(p, { transcript: '', sig: { ctx: 1 }, threshold: 1, hard: 2, brief }), null);
     assert.deepEqual(readdirSync(out).filter((n) => n.endsWith('.tmp')), []);
   } finally { fx.cleanup(); }
+});
+
+// --- 0.36.24 trial: files viewed and changed (option subagent_handoff_trial) ---------------------------------------
+
+const P0 = { agent_id: AGENT, agent_type: 'ac-sonnet-high', cwd: '.' };
+// A transcript from [name, input, resultText?, isError?] steps; every call gets its result.
+function stepsTranscript(steps) {
+  let s = user('GOAL: trial fixture');
+  steps.forEach(([name, input, res = 'ok', err = false], i) => { s += use(`s${i}`, 1000 + i, name, input) + result(`s${i}`, res, err); });
+  return s;
+}
+function scanSteps(steps, trial = true) {
+  const fx = makeFixture();
+  try {
+    const f = join(fx.dir, 'trial.jsonl');
+    writeFileSync(f, stepsTranscript(steps));
+    return scanTranscript(f, Infinity, { trial });
+  } finally { fx.cleanup(); }
+}
+const lines = (steps) => filesSection(scanSteps(steps).files).text.split('\n');
+const sh = (command) => ['Bash', { command }];
+const ps = (command) => ['PowerShell', { command }];
+const numbered = (a, b) => `The file has been updated. Here's the result of running \`cat -n\` on a snippet:\n${Array.from({ length: b - a + 1 }, (_, i) => `${String(a + i).padStart(6)}\ttext ${a + i}`).join('\n')}\n`;
+
+test('trial: Read ranges merge, a whole read wins, a range with only an offset runs to the end', () => {
+  assert.deepEqual(lines([
+    ['Read', { file_path: '/wk/a.mjs', offset: 10, limit: 20 }], ['Read', { file_path: '/wk/a.mjs', offset: 25, limit: 10 }], ['Read', { file_path: '/wk/a.mjs', offset: 100, limit: 5 }],
+    ['Read', { file_path: '/wk/b.mjs' }], ['Read', { file_path: '/wk/b.mjs', offset: 3, limit: 3 }],
+    ['Read', { file_path: '/wk/c.mjs', offset: 200 }], ['Read', { file_path: '/wk/d.mjs', limit: 30 }],
+    ['Read', { file_path: '/wk/gone.mjs' }, 'no such file', true],
+  ]), ['- /wk/b.mjs | viewed whole', '- /wk/c.mjs | viewed 200-end', '- /wk/a.mjs | viewed 10-34, 100-104', '- /wk/d.mjs | viewed 1-30']);
+});
+
+test('trial: Grep with a file path counts as viewed; a directory or no path adds nothing', () => {
+  assert.deepEqual(lines([['Grep', { pattern: 'x', path: '/wk/src/a.mjs' }], ['Grep', { pattern: 'x', path: '/wk/src' }], ['Grep', { pattern: 'x' }]]), ['- /wk/src/a.mjs | viewed grep']);
+});
+
+test('trial: shell reads in Bash and PowerShell', () => {
+  const got = lines([
+    sh('cat /wk/a.txt'), sh('head -n 20 /wk/b.txt'), sh('head -5 /wk/b.txt'), sh('tail -n 7 /wk/c.txt'), sh('tail -n +40 /wk/d.txt'),
+    sh("sed -n '10,20p' /wk/e.txt"), sh("sed -n -e '3p' -e '8,9p' /wk/e.txt"), sh("sed -n '30,$p' /wk/f.txt"),
+    ps('Get-Content C:\\wk\\g.txt'), ps('Get-Content -Path C:\\wk\\h.txt -TotalCount 25'), ps('Get-Content -LiteralPath C:\\wk\\i.txt -Tail 9'), ps('gc C:\\wk\\j.txt -Encoding utf8'),
+  ]);
+  const has = (s) => assert.ok(got.includes(s), `${s} in ${JSON.stringify(got)}`);
+  has('- /wk/a.txt | viewed whole'); has('- /wk/b.txt | viewed 1-20'); has('- /wk/c.txt | viewed last 7'); has('- /wk/d.txt | viewed 40-end');
+  has('- /wk/e.txt | viewed 3, 8-20'); has('- /wk/f.txt | viewed 30-end');
+  has('- C:/wk/g.txt | viewed whole'); has('- C:/wk/h.txt | viewed 1-25'); has('- C:/wk/i.txt | viewed last 9'); has('- C:/wk/j.txt | viewed whole');
+});
+
+test('trial: cat into a pipe is a partial read, not a whole one', () => {
+  assert.deepEqual(lines([sh('cat /wk/p.txt | head -3')]), ['- /wk/p.txt | viewed partial']);
+});
+
+test('trial: shell edits in every form', () => {
+  const got = lines([
+    sh("sed -i 's/a/b/' /wk/s1.txt /wk/s2.txt"), sh("sed -i.bak -e 's/a/b/' /wk/s3.txt"), sh('echo x > /wk/r1.txt'), sh('echo x >> /wk/r2.txt && echo y 2>&1 >/dev/null'),
+    sh('echo x | tee /wk/t1.txt'), sh('echo x | tee -a /wk/t2.txt'),
+    sh('git apply <<\'EOF\'\ndiff --git a/lib/k.mjs b/lib/k.mjs\n--- a/lib/k.mjs\n+++ b/lib/k.mjs\n@@ -1 +1 @@\n-a\n+b\nEOF'),
+    ps("Set-Content -Path C:\\wk\\c1.md -Value 'x'"), ps("Add-Content C:\\wk\\c2.md 'x'"), ps("'x' | Out-File -FilePath C:\\wk\\c3.md -Encoding utf8"), ps("sc -LiteralPath C:\\wk\\c4.md 'x'"),
+    sh('cat > /wk/h1.txt <<eof\nbody > not-a-file\neof'),
+  ]);
+  for (const f of ['/wk/s1.txt', '/wk/s2.txt', '/wk/s3.txt', '/wk/r1.txt', '/wk/r2.txt', '/wk/t1.txt', '/wk/t2.txt', 'lib/k.mjs', 'C:/wk/c1.md', 'C:/wk/c2.md', 'C:/wk/c3.md', 'C:/wk/c4.md', '/wk/h1.txt']) {
+    assert.ok(got.includes(`- ${f} | changed 1 edit`), `${f} in ${JSON.stringify(got)}`);
+  }
+  assert.equal(got.length, 13, 'nothing else: no /dev/null, no stderr redirect, no heredoc body');
+});
+
+test('trial: Edit and MultiEdit take the line range from the result; Write and a result without numbers give the count', () => {
+  const got = lines([
+    ['Edit', { file_path: '/wk/e.mjs', old_string: 'a', new_string: 'b' }, numbered(40, 52)], ['MultiEdit', { file_path: '/wk/e.mjs', edits: [] }, numbered(100, 110)],
+    ['Edit', { file_path: '/wk/e.mjs', old_string: 'a', new_string: 'b' }, numbered(45, 60)],
+    ['Write', { file_path: '/wk/new.mjs', content: 'x' }, 'File created successfully at: /wk/new.mjs'],
+    ['Edit', { file_path: '/wk/z.mjs', old_string: 'a', new_string: 'b' }, 'updated'], ['Edit', { file_path: '/wk/z.mjs', old_string: 'c', new_string: 'd' }, 'updated'],
+    ['Edit', { file_path: '/wk/never.mjs', old_string: 'a', new_string: 'b' }, 'String not found', true],
+  ]);
+  assert.deepEqual(got, ['- /wk/e.mjs | changed 40-60, 100-110', '- /wk/new.mjs | changed 1 edit', '- /wk/z.mjs | changed 2 edits']);
+});
+
+test('trial: one line per file with viewed and changed together, changed files first, then by size viewed', () => {
+  assert.deepEqual(lines([
+    ['Read', { file_path: '/wk/big.mjs' }], ['Read', { file_path: '/wk/small.mjs', offset: 1, limit: 10 }], ['Read', { file_path: '/wk/mid.mjs', offset: 1, limit: 300 }],
+    ['Read', { file_path: '/wk/work.mjs', offset: 1, limit: 50 }], ['Edit', { file_path: '/wk/work.mjs', old_string: 'a', new_string: 'b' }, numbered(20, 30)],
+  ]), ['- /wk/work.mjs | viewed 1-50 | changed 20-30', '- /wk/big.mjs | viewed whole', '- /wk/mid.mjs | viewed 1-300', '- /wk/small.mjs | viewed 1-10']);
+});
+
+test('trial: Windows paths with backslashes and drive letters are one file however they are spelled', () => {
+  assert.deepEqual(lines([
+    ['Read', { file_path: 'C:\\proj\\src\\a.mjs', offset: 1, limit: 10 }], ['Read', { file_path: 'c:/proj/src/a.mjs', offset: 11, limit: 10 }],
+    ['Edit', { file_path: 'C:/proj/src/a.mjs', old_string: 'a', new_string: 'b' }, 'updated'], ps('Get-Content C:\\proj\\src\\b.mjs'),
+  ]), ['- C:/proj/src/a.mjs | viewed 1-20 | changed 1 edit', '- C:/proj/src/b.mjs | viewed whole']);
+});
+
+test('trial: a command that cannot be read adds nothing and does not throw; broken lines do not stop the scan', () => {
+  const fx = makeFixture();
+  try {
+    const f = join(fx.dir, 'broken.jsonl');
+    writeFileSync(f, user('GOAL: x') + '{not json "tool_use"\n' + stepsTranscript([sh("echo 'unbalanced > /wk/x.txt"), sh('$(cat /wk/y.txt)'), sh('sed -n'), sh('>'), sh('cat'), ps('Get-Content'), sh('head -n'), sh('git apply'), ['Bash', { command: 42 }], ['Read', {}], ['Read', { file_path: 7 }], ['Grep', null], sh('cat /wk/ok.txt')]).replace(/^.*\n/, '') + '{"type":"user"\n');
+    const r = scanTranscript(f, Infinity, { trial: true });
+    assert.deepEqual(filesSection(r.files).text.split('\n').filter((l) => l.startsWith('- /wk/ok')), ['- /wk/ok.txt | viewed whole']);
+    assert.doesNotThrow(() => scanTranscript(f, Infinity, { trial: true }));
+  } finally { fx.cleanup(); }
+});
+
+test('trial: the section keeps to about 2 KB and counts the rest in one line', () => {
+  const steps = [];
+  for (let i = 0; i < 120; i++) steps.push(['Edit', { file_path: `/wk/dir/file-number-${i}.mjs`, old_string: 'a', new_string: 'b' }, numbered(10 + i, 20 + i)]);
+  const sec = filesSection(scanSteps(steps).files);
+  assert.equal(sec.count, 120);
+  const bytes = Buffer.byteLength(sec.text);
+  assert.ok(bytes <= 2048, `section ${bytes} bytes`);
+  assert.ok(bytes > 1500, 'and it uses most of the budget');
+  const last = sec.text.split('\n').at(-1);
+  const m = /^- and (\d+) more files$/.exec(last);
+  assert.ok(m, last);
+  assert.equal(sec.text.split('\n').length - 1 + Number(m[1]), 120, 'shown plus counted is every file');
+});
+
+test('trial: a short list has no "more" line, and none at all reads (none)', () => {
+  assert.doesNotMatch(filesSection(scanSteps([['Read', { file_path: '/wk/a.mjs' }]]).files).text, /more files/);
+  assert.equal(filesSection(scanSteps([]).files).text, '(none)');
+});
+
+test('trial: the 12 KB cap holds with the files section and the worker\'s kept tail, and the tail stays whole', () => {
+  const fx = makeFixture();
+  try {
+    const f = join(fx.dir, 'cap.jsonl');
+    const steps = [];
+    for (let i = 0; i < 80; i++) steps.push(['Read', { file_path: `/wk/long/path/file-${i}.mjs`, offset: 1, limit: 100 + i }]);
+    let s = stepsTranscript(steps).replace('GOAL: trial fixture', `GOAL: ${'a long brief line. '.repeat(600)}`);
+    for (let i = 0; i < 6; i++) s += say(`m${i}`, 5000 + i, `message ${i} ${'words '.repeat(300)}`);
+    writeFileSync(f, s);
+    const kept = `\n${'worker next step line\n'.repeat(60)}`;
+    const text = buildRecord({ ...P0, cwd: fx.dir }, { transcript: f, sig: { ctx: 1 }, threshold: 1, hard: 2, kept, trial: true });
+    assert.ok(Buffer.byteLength(text) <= AUTO_HANDOFF_MAX_BYTES, `size ${Buffer.byteLength(text)}`);
+    assert.match(text, /## Files read and changed \(80\)/);
+    assert.match(text, /- and \d+ more files/);
+    const tail = text.slice(text.indexOf(NEXT_STEPS_HEADING));
+    assert.ok(tail.startsWith(NEXT_STEPS_HEADING) && tail.includes('worker next step line'));
+    assert.ok(Buffer.byteLength(tail) <= 3000);
+  } finally { fx.cleanup(); }
+});
+
+test('trial off: the files section is the 0.36.23 list of edited paths, byte for byte, and the rest of the record is unchanged', () => {
+  const fx = makeFixture();
+  try {
+    const f = join(fx.dir, 'off.jsonl');
+    writeFileSync(f, stepsTranscript([
+      ['Read', { file_path: '/wk/a.mjs' }], sh('cat /wk/b.txt'), sh('echo x > /wk/c.txt'), ['Edit', { file_path: '/wk/e1.mjs', old_string: 'a', new_string: 'b' }, numbered(1, 5)],
+      ['Write', { file_path: '/wk/e2.mjs', content: 'x' }], ['Edit', { file_path: '/wk/e1.mjs', old_string: 'a', new_string: 'b' }, numbered(9, 12)],
+    ]));
+    const strip = (t) => t.replace(/\(\d{4}-[^)]*\)/, '(T)');
+    const off = buildRecord({ ...P0, cwd: fx.dir }, { transcript: f, sig: { ctx: 1 }, threshold: 1, hard: 2, trial: false });
+    assert.ok(off.includes('\n## Files edited or written (2)\n\n- /wk/e1.mjs\n- /wk/e2.mjs\n\n## Test and CI commands'), 'the exact old section');
+    assert.doesNotMatch(off, /viewed|changed \d|Files read and changed/);
+    const on = buildRecord({ ...P0, cwd: fx.dir }, { transcript: f, sig: { ctx: 1 }, threshold: 1, hard: 2, trial: true });
+    const cut = (t) => strip(t).replace(/\n## Files [^\n]*\n\n[\s\S]*?\n(?=\n## Test and CI)/, '');
+    assert.equal(cut(on), cut(off), 'only the files section differs');
+    // the scan result is the old shape when the trial is off
+    assert.equal('files' in scanTranscript(f, Infinity), false);
+    assert.equal('files' in scanTranscript(f, Infinity, { trial: false }), false);
+  } finally { fx.cleanup(); }
+});
+
+test('the option subagent_handoff_trial is read from the environment, default on', () => {
+  const fx = makeFixture();
+  const prev = process.env.CLAUDE_PLUGIN_OPTION_SUBAGENT_HANDOFF_TRIAL;
+  try {
+    const f = join(fx.dir, 'opt.jsonl');
+    writeFileSync(f, stepsTranscript([['Read', { file_path: '/wk/a.mjs' }]]));
+    const build = () => buildRecord({ ...P0, cwd: fx.dir }, { transcript: f, sig: { ctx: 1 }, threshold: 1, hard: 2 });
+    delete process.env.CLAUDE_PLUGIN_OPTION_SUBAGENT_HANDOFF_TRIAL;
+    assert.match(build(), /## Files read and changed \(1\)/);
+    process.env.CLAUDE_PLUGIN_OPTION_SUBAGENT_HANDOFF_TRIAL = 'false';
+    assert.match(build(), /## Files edited or written \(0\)/);
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_PLUGIN_OPTION_SUBAGENT_HANDOFF_TRIAL; else process.env.CLAUDE_PLUGIN_OPTION_SUBAGENT_HANDOFF_TRIAL = prev;
+    fx.cleanup();
+  }
+});
+
+test('trial: the option is declared in plugin.json as a boolean, default true, labelled Trial', () => {
+  const plugin = JSON.parse(readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8'));
+  const o = plugin.userConfig.subagent_handoff_trial;
+  assert.equal(o.type, 'boolean');
+  assert.equal(o.default, true);
+  assert.match(o.description, /^Trial\./);
 });
