@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync } from 'node:fs
 import { join } from 'node:path';
 import { realTmpdir } from './helpers.mjs';
 import { spawnSyncHidden } from '../scripts/lib/proc.mjs';
-import { plausibleRange, collapseSameEnds, spaceRanges, findWorkdir, sameFolder, WORKDIR_LIMITS } from '../hooks/lib/review-range.mjs';
+import { plausibleRange, collapseSameEnds, spaceRanges, findWorkdir, pathsIn, sameFolder, WORKDIR_LIMITS } from '../hooks/lib/review-range.mjs';
 import { diffRangeInfo } from '../hooks/lib/sg-review-route.mjs';
 
 const SA = 'abc' + '1234', SB = 'def' + '5678', SC = '111' + '1111', SD = '222' + '2222', SE = '123' + '4567', SF = '765' + '4321', SG = 'dead' + 'beef00'; // made-up commit ids, built so the push scan does not flag them
@@ -189,4 +189,15 @@ test('findWorkdir: a git -C path that is a network path is not stat\'ed, so not 
   assert.equal(viaBackslash, null);
   const line = await findWorkdir({ brief: `WORKTREE: ${unc}\nreview`, range: r.range });
   assert.equal(line, null);
+});
+
+// The doubled leading slash is a network path on every platform (isNetworkPath), so the path finder must not hand back its tail as a local path:
+// //tmp/x is /tmp/x to Linux and macOS, and //host/share/x would be read as /share/x. Pure, so it runs on Windows too.
+test('pathsIn: a path with a doubled leading slash yields no path at all, not its tail', () => {
+  assert.deepEqual(pathsIn('see /tmp/ac-range-x/repo1 now'), ['/tmp/ac-range-x/repo1']);
+  assert.deepEqual(pathsIn('see //tmp/ac-range-x/repo1 now'), []);
+  assert.deepEqual(pathsIn('run git -C //tmp/ac-range-x/repo1 diff'), []);
+  assert.deepEqual(pathsIn('see //host/share/dir/repo1 now'), []);
+  assert.deepEqual(pathsIn('see //localhost/C$/Users/x/repo1 now'), []);
+  assert.deepEqual(pathsIn('see C:/Users/x/repo1 and //tmp/y/z'), ['C:/Users/x/repo1']);
 });
