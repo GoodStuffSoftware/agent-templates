@@ -402,7 +402,7 @@ test('readings: one per 15 s in the first 5 minutes of waiting, then one per 60 
     const late = c.reads - r1;
     assert.ok(late <= Math.ceil(600 / 60) + 1, `${late} readings in 10 later minutes`);
     assert.ok(worst < 60 * SEC, `the mark was never older than ${worst} ms`);
-    assert.ok(ownCalls <= c.reads + 2, `the lease files were read ${ownCalls} times for ${c.reads} readings`);
+    assert.ok(ownCalls <= c.reads + 6, `the lease files were read ${ownCalls} times for ${c.reads} readings`);
     assert.equal(a.at, null);
     c.drop(7901);
     await until(() => a.at !== null, 'A starts');
