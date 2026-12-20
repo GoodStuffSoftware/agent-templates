@@ -336,3 +336,18 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
     return ok.length === 1 ? ok[0].full : null;
   } catch { return null; }
 }
+
+// The one call every hook makes (0.36.23): the deliverable for this hook payload, found against the worker's own folder (payload.cwd). Worked out
+// at most once per payload and brief, so the warning, the notice, the refusal and the end row read the same path; any error is no answer (null).
+const PAYLOAD_MEMO = new WeakMap();
+export function payloadDeliverable(payload, brief, platform = process.platform) {
+  try {
+    if (!payload || typeof payload !== 'object') return null;
+    const memo = PAYLOAD_MEMO.get(payload);
+    if (memo && memo.brief === brief && memo.platform === platform) return memo.path;
+    const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : null;
+    const path = briefDeliverable(brief, platform, { cwd }) || null;
+    PAYLOAD_MEMO.set(payload, { brief, platform, path });
+    return path;
+  } catch { return null; }
+}

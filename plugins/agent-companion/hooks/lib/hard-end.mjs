@@ -5,7 +5,7 @@ import { openSync, fstatSync, readSync, closeSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { telemetryDir } from './context.mjs';
 import { HANDOFF_LOG, handoffRow, LIMIT_ROW_TAIL_BYTES } from './handoff-limit.mjs';
-import { briefDeliverable } from './handoff-append.mjs';
+import { payloadDeliverable } from './handoff-append.mjs';
 
 // Did this agent get a hard-limit deny (a row with limit "hard", action "deny" of its own)? Reads the last 2 MB of the log.
 export function hadHardDeny(agentId, dir) {
@@ -31,8 +31,7 @@ export function hadHardDeny(agentId, dir) {
 export function hardEndRow(p, sig, brief, hardTokens, { dir, exists = existsSync, platform } = {}) {
   try {
     if (!p || !p.agent_id || !hadHardDeny(p.agent_id, dir)) return null;
-    let file = null;
-    try { file = briefDeliverable(brief, platform); } catch { file = null; }
+    const file = payloadDeliverable(p, brief, platform);
     let deliverable = 'unknown';
     if (file) { try { deliverable = exists(file) ? 'present' : 'missing'; } catch { deliverable = 'unknown'; } }
     return { ...handoffRow(p, sig || {}, 'hard', 'end', hardTokens), deliverable };

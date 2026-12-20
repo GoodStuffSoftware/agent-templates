@@ -34,6 +34,7 @@ import { handoffFileRow, HANDOFF_FILE_LOG } from './lib/handoff-file.mjs';
 import { noticeVariant } from './lib/subagent-context.mjs';
 import { readBrief } from './lib/step-budget.mjs';
 import { existingAutoHandoff } from './lib/auto-handoff.mjs';
+import { payloadDeliverable } from './lib/handoff-append.mjs';
 import {
   measureTranscript, runawayReasons, claimAgentOnce, queueNotice, resolveAgentTranscript, pruneRunawayState,
   RUNAWAY_DEFAULT_TURNS, RUNAWAY_DEFAULT_USD,
@@ -166,7 +167,8 @@ function handoffStopGuard(p, path) {
   if (ev.written.size > 0 || !claimOnce(`handoff-end-block-${p.agent_id}`)) return null;
   appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'end-block', soft));
   const brief = readBrief(path);
-  return { decision: 'block', reason: endGuardText(noticeVariant(brief, p.agent_type), opt('subagent_auto_handoff', true) !== false ? existingAutoHandoff(p, brief) : null) };
+  const deliverable = payloadDeliverable(p, brief);
+  return { decision: 'block', reason: endGuardText(noticeVariant(brief, p.agent_type), opt('subagent_auto_handoff', true) !== false ? existingAutoHandoff(p, brief) : null, deliverable) };
 }
 
 // 0.36.21: a report that gives a handoff file is checked once, here, while the run has just ended: was the file changed during the run? The result is stored (handoff-file.jsonl)
