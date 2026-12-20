@@ -324,3 +324,71 @@ test('a holder whose measured cpu is given back is what makes the formula pass',
   assert.equal(await run(0), false, '3 + 0 - 1 < 4');
   assert.equal(await run(6), true, '3 + 6 - 1 >= 4');
 });
+
+// The cpu kept for a head that waits for a full slot is its capped need (box 16 here: cap 4), aged or not. Box and RAM keep the full need.
+// The live case of 2026-12-20: the head expects about 18 cores, the machine is nearly idle, and box-only jobs waited for minutes.
+const cpuCase = async ({ busy = 6, lb = 6, reqBox = 6, aged = false, headBox = 5, ram = null } = {}) => {
+  const w = world();
+  try {
+    if (ram) { w.free = ram.free * MB; w.total = 64 * 1024 * MB; }
+    await seed(w, { cls: 'e2e', label: 'head-e2e', box: headBox, cpuP90: 18, ramMaxMb: ram ? ram.head : 100 });
+    const j = await jam(w, { lb, head: { box: headBox, cls: 'e2e', ...(ram ? { ramMb: ram.head } : {}) }, aged });
+    w.busy = busy;
+    const r = want(w, { box: reqBox, label: 'small', pid: 9100 });
+    await settle(20);
+    const passed = ok(r);
+    const kind = rowOf(w, 'small')?.backfillKind;
+    await cleanUp(w, j, r); if (!passed) { await r.p; r.lease.release(); }
+    return { passed, kind };
+  } finally { w.done(); }
+};
+
+test('lane cpu: a head expecting 18 cores keeps only the capped 4 free while it waits for the slot', async () => {
+  for (const aged of [false, true]) {
+    const r = await cpuCase({ aged });
+    assert.equal(r.passed, true, `28 - 6 - 6 = 16 >= 4 (old rule: 16 < 18), aged ${aged}`);
+    assert.equal(r.kind, 'lane-room');
+  }
+});
+
+test('lane cpu: RAM short for the head is still held', async () => {
+  const r = await cpuCase({ ram: { free: 20_000, head: 19_500 } }); // 19000 free - request ram < head's 19500
+  assert.equal(r.passed, false);
+});
+
+test('lane cpu: box short for the head is still held', async () => {
+  const r = await cpuCase({ lb: 2, reqBox: 6, headBox: 12 }); // 16 - 2 + 2 - 6 = 10 < 12
+  assert.equal(r.passed, false);
+});
+
+test('lane cpu: the request\'s own cpu test still holds it when too few cores are free', async () => {
+  const r = await cpuCase({ busy: 25 }); // 3 cores free, the request wants 6
+  assert.equal(r.passed, false);
+});
+
+test('lane cpu: a busy machine where less than the capped need would remain is still held', async () => {
+  const r = await cpuCase({ busy: 19 }); // 28 - 19 - 6 = 3 < 4
+  assert.equal(r.passed, false);
+  const ok2 = await cpuCase({ busy: 17 }); // 28 - 17 - 6 = 5 >= 4
+  assert.equal(ok2.passed, true);
+});
+
+test('lane cpu: the head\'s own admission still asks for its full expected cores when it is not aged', async () => {
+  const run = async (busy) => {
+    const w = world();
+    try {
+      await seed(w, { cls: 'e2e', label: 'head-e2e', box: 5, cpuP90: 18 });
+      const plain = await w.acq({ box: 1, label: 'plain', pid: 9010 }); // a held box, so the cpu room is measured
+      w.t += 3 * MIN; await settle(5);
+      w.busy = busy;
+      const h = want(w, { box: 5, resources: E2E, cls: 'e2e', label: 'head-e2e', pid: 9003 });
+      await settle(20);
+      const started = ok(h);
+      if (!started) { w.busy = 0; w.t += 11 * MIN; await settle(20); }
+      await h.p; h.lease.release(); plain.release();
+      return started;
+    } finally { w.done(); }
+  };
+  assert.equal(await run(6), true, '22 free >= 18');
+  assert.equal(await run(14), false, '14 free < 18: not aged, so no cap');
+});
