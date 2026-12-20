@@ -9,7 +9,7 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 ### Worker handoff
 
 - **Handoff record trial.** When a worker is stopped, its handoff record now lists the files it read and changed, with line ranges, including changes made by shell commands, so the next worker does not read them again from the top. It is a one-week trial behind `subagent_handoff_trial`, on by default.
-- **Trial figures.** A new command records the before figure at install, and the weekly run compares the next week against it. The verdict is kept in the plugin's state.
+- **Trial figures.** A new command records the before figure, and the weekly run compares the next week against it. The trial is measured only after you have run `baseline` once; nothing runs it for you. The verdict is kept in the plugin's state, and a trial with no verdict after 3 checks ends as inconclusive.
 
 ### Code index
 
