@@ -30,47 +30,6 @@ Append a new dated entry at the **top** of the Entries list (newest first), usin
 - Suggested: one line saying briefs carry no tool-call caps and splitting happens when the job is planned. The ~10-call limit on continuing a worker should yield when a fresh handoff would need nearly the same context.
 - **Applied?** `no`
 
-### 2026-10-05: A spec that fails "randomly" in a parallel suite may be a victim of the SHARED dev server
-
-- **Status:** carried by PR on branch `lessons/fold-2026-10-05` (new lesson plus an amendment of `widening-a-timing-margin-does-not-remove-a-race`, which it contradicts). Remove this entry when that PR merges.
-- **Applied?** `no`
-
-Parallel end-to-end suites commonly run every worker against ONE dev server. That server's
-dependency optimizer discovers a not-yet-bundled dependency the first time any spec lazily imports
-it, re-optimizes, and broadcasts a FULL-DOCUMENT RELOAD over its hot-reload socket to every
-connected client - including specs in other workers that imported nothing. A spec that never touches
-the triggering import fails anyway, and it fails only when scheduled alongside the spec that does.
-That is indistinguishable from flake by every signal the spec itself can offer.
-
-Measured: three plausible in-application theories were pursued across two sessions for one failing
-spec - a long-press timer race, an onboarding redirect, and two framework-resident
-`location.reload()` call sites - and a margin-widening fix was shipped against the timer theory and
-failed. The real trigger was outside the application entirely: a lazily imported charting library
-being discovered mid-run. Diagnosis came from traces showing several dependency-bundle hashes inside
-a single test, and two specs starting on the same hash.
-
-Why it misleads so reliably: every in-application theory was a defect the application could
-plausibly have had, so each survived scrutiny on its own merits and generated no contradiction. The
-shared-infrastructure explanation is the only one requiring the investigator to look outside the
-spec AND outside the application, which is the one move nobody makes while a credible in-app
-suspect is still standing.
-
-How to apply: when a parallel-suite spec fails on timing, or on an element that should already be
-present, settle two questions before proposing any fix. Did the document reload mid-test? Was the
-trigger a DIFFERENT worker? Read the dev server's dependency-discovery output and compare
-dependency-bundle identifiers across the run. The durable fix is to pre-warm or pre-declare lazily
-imported dependencies so discovery completes BEFORE the suite starts. Never widen a timeout or a
-pixel margin until the reload question is settled: a margin fix cannot survive a document reload,
-and when it fails the failure gets misread as "the race is tighter than we thought", which buys
-another round of the same wrong theory.
-
-Corollary worth separating out: exonerating evidence can be STRUCTURAL rather than empirical. The
-suspected reload call sites were cleared not by failing to observe them firing, but by showing they
-could not run at all in that environment - the dev server serves single-page mode, the
-service-worker bundle is not built, and the run made zero service-worker requests. "It cannot have
-fired" is a far stronger clearance than "we did not see it fire", and it is often available cheaply
-from configuration alone. Look for it before instrumenting.
-
 ---
 
 _Append new entries above this line, newest first._
@@ -94,3 +53,4 @@ _Append new entries above this line, newest first._
 - The 2026-11-02 fold folded the 2026-10-31 entry (build a large plan to the end, then test once) into the new lesson `build-the-whole-plan-then-test-it-once` (`Applied? yes`, entry removed). Five more lessons landed from the source project's memory files and merge history (`ask-the-live-owner-before-spawning-a-lookup`, `agent-driven-browsers-run-muted`, `a-new-first-run-screen-fails-every-spec-unless-the-base-fixture-dismisses-it`, `a-metric-field-nothing-writes-reads-zero-and-a-restamped-one-overcounts`, `count-an-expected-transient-failure-and-file-only-a-repeat`), the process-manager environment leak was folded BY MEANING into `a-secret-managers-list-command-can-print-every-value` (title widened, `corroborated` 2). The free-form 2026-11-01 entry (briefs must not invent tool-call caps) has no "Is it generic?" answer and overlaps `size-subagents-by-context-not-by-task`, so it was left for the project to complete. Dedup and gate calls: the dev-host port swap and the port-whitelist kill rule were already carried by `verify-actual-bound-url` and `never-kill-processes-by-image-name-on-a-shared-machine` (same incidents); the Android secure-window screencap and store release-note limits are one-stack mechanisms and stay project-local; the functions-deploy env drop repeats `a-deploy-that-ships-its-own-env-resets-values-set-on-the-live-service` from the same project.
 - The 2026-11-09 fold folded the 2026-11-02 and 2026-11-08 entries into new lessons (`freeze-one-dispatcher-tool-so-features-need-no-reconnect`, `fetch-files-with-curl-not-the-browser-pane`; `Applied? yes`, entries removed). Two more lessons landed from the source project's merge history (`a-recurrence-before-the-fix-ships-is-not-a-regression`, `key-a-loop-breaker-on-the-build-not-the-version`). Dedup and gate calls: the same-project repeat of a network-failure-counted-quietly change was not counted as new corroboration of `count-an-expected-transient-failure-and-file-only-a-repeat`; operator-preference memory files (design taste, approval handling, branch hygiene) and the one-stack store-notes finding stay project-local. The 2026-11-01 entry is still waiting on its generality answer.
 - The 2026-12-14 fold folded no inbox entries (the 2026-10-05 entry still names a PR that was closed unmerged). Six lessons landed from the source project's memory files, decision records and merge history (`approve-a-script-by-fingerprint-not-by-scanning-its-text`, `a-reported-crash-may-be-a-planned-update-restart`, `an-autostart-entry-into-a-versioned-install-folder-dies-at-the-next-update`, `a-setting-that-hides-a-signal-must-hide-everything-derived-from-it`, `ask-the-interpreter-what-changed-instead-of-pattern-reading-the-source`, `back-up-to-a-local-bundle-when-the-backup-push-would-publish`). Dedup calls: the rule-origin-tag lesson overlaps `a-constraints-author-determines-its-authority` and is held on a PR; two same-project repeats were not counted as new corroboration.
+- The 2026-12-19 fold applied the 2026-10-05 entry, which was carried by PR 8 (closed unmerged on 2026-12-11 with no comment, alongside PR 7 and PR 17; their branches were deleted) and removed the entry. The shared-dev-server lesson (`a-failing-parallel-spec-may-be-a-victim-of-the-shared-dev-server`) landed as a fresh change on main, and `widening-a-timing-margin-does-not-remove-a-race` was trimmed to the 150-word cap with its incident corrected: the margin-widening failure was a shared dev server reloading the page, not a timer race. The two PR 17 amendments also landed as fresh changes: the measured resume rule in `resume-the-same-worker-across-follow-up-rounds` and the worker-message wake cost in `heartbeat-over-time-box`, both trimmed to the cap. The rule-origin lesson `tag-every-binding-rule-with-who-decided-it` (PR 104) merged as its own lesson, not folded into `a-constraints-author-determines-its-authority` (read-side habit; folding would break the cap).
