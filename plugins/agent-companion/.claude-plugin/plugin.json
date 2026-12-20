@@ -838,8 +838,8 @@
     "coordinator_message_gate": {
       "type": "string",
       "title": "Coordinator message gate",
-      "description": "In a CHILD session (one another session started), a message to its coordinator (the session that started it) must open with QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING:, ANSWER: or CLOUD-TEST:, because a status-only message wakes the coordinator for an expensive turn. \"block\" (default): an untagged message is denied with a one-line reason; \"warn\": it is sent and the model is told to tag; \"off\": no gate, no session-start rule. Applies to SendMessage and mcp__ccd_session_mgmt__send_message when the target is the coordinator, given as its session id (local_...) or as the reply address of a message it sent (uds:...). Messages between children, from a coordinator, to a subagent, and to a target that cannot be resolved pass. One telemetry row per gated decision (telemetry/coordinator-messages.jsonl). The default is our environment's default: a replay of three days of one operator's real session messages (2026-11-11 to 11-14) found the tag check (with FINDING as a sixth tag) would have stopped 79 of 452 messages and one that mattered, while stricter rules (no follow-ups, quiet after DONE) stopped dozens that did; see docs/DEFAULTS-ENVIRONMENT.md.",
-      "default": "block"
+      "description": "In a CHILD session (one another session started), a message to its coordinator (the session that started it) should open with one of the tags QUESTION, BLOCKED, DONE, CHANGE, FINDING or ANSWER (capitals, colon optional, a short qualifier allowed: \"ANSWER (item 4): yes\", \"DONE all merged\") or CLOUD-TEST: <branch> <40-hex sha> [suite], because a status-only message wakes the coordinator for an expensive turn. \"warn\" (default): an untagged message is sent and its sender gets a short note naming the tags; \"block\": an untagged message is denied with a one-line reason; \"off\": no gate, no session-start rule. Applies to SendMessage and mcp__ccd_session_mgmt__send_message when the target is the coordinator, given as its session id (local_...) or as the reply address of a message it sent (uds:...). Messages between children, from a coordinator, to a subagent, and to a target that cannot be resolved pass. One telemetry row per gated decision (telemetry/coordinator-messages.jsonl). The default is our environment's default (warn since 0.36.22): a replay of one operator's real session messages (2026-11-11 to 11-14, 452 messages) found the old colon-only check refused 79, and a later replay found about 5 of 108 refusals right, so refusing is now opt-in; see docs/DEFAULTS-ENVIRONMENT.md.",
+      "default": "warn"
     },
     "resume_guard": {
       "type": "boolean",
@@ -1120,7 +1120,7 @@
     "checkpoint_reinject_chars": {
       "type": "number",
       "title": "Checkpoint: characters re-injected after compaction",
-      "description": "After a compaction, the last this-many characters of the checkpoint state file are injected (plus the file pointers). Default 3000; values above 9000 are capped at 9000 (the hook output limit is 10,000).",
+      "description": "After a compaction, when the checkpoint's first file is a SESSION-STATE.md, the last this-many characters of it are injected (plus the file pointers); otherwise nothing is injected. Default 3000; values above 9000 are capped at 9000 (the hook output limit is 10,000).",
       "default": 3000
     },
     "read_cap": {

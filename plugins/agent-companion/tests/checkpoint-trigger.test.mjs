@@ -124,6 +124,37 @@ test('compact: silent without a marker, with a stale one, for a subagent, and on
   } finally { cleanup(); }
 });
 
+test('compact: text goes back only when the first file is a SESSION-STATE.md (by name: any folder, slash, case)', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const state = join(dir, 'SESSION-STATE.md');
+    const record = join(dir, 'lead-12345678-auto-handoff.md');
+    writeFileSync(state, 'state line\n');
+    writeFileSync(record, 'record line\n');
+    const mark = (files) => writeMarkerAtomic(SID, buildMarker({ reason: 'pre-compact', files, summaryChars: 5, now: new Date() }));
+    const compact = () => run('compact', { session_id: SID, source: 'compact' });
+    mark([state, record]);
+    assert.match(ctxOf(compact()), /state line/);
+    mark([record, state]);
+    assert.equal(compact().stdout.trim(), '');
+    mark([record]);
+    assert.equal(compact().stdout.trim(), '');
+    // folder, slash direction and letter case do not matter
+    const sub = join(dir, 'Sub');
+    mkdirSync(sub);
+    const mixed = join(sub, 'session-state.MD');
+    writeFileSync(mixed, 'mixed line\n');
+    mark([mixed]);
+    assert.match(ctxOf(compact()), /mixed line/);
+    for (const odd of ['C:\\gone\\Session-State.md', '/gone/dir/SESSION-STATE.MD']) {
+      mark([odd]); // file absent: pointers only, but still sent
+      assert.match(ctxOf(compact()), /Durable state was offloaded/);
+    }
+    mark([`${state}.bak`]);
+    assert.equal(compact().stdout.trim(), '');
+  } finally { cleanup(); }
+});
+
 test('a subagent transcript path without agent_id: no hook prints anything, on every event', () => {
   const { dir, cleanup } = makeFixture();
   try {
@@ -243,9 +274,9 @@ test('precompact auto: no marker -> a record and a pre-compact marker are writte
     const lines = r.stdout.trim().split('\n');
     assert.equal(lines.length, 1);
     assert.ok(lines[0].includes(SID));
-    // the compact restore finds it
+    // the record comes first here, and the summary already covers it: the compact restore adds nothing
     const c = run('compact', { session_id: SID, source: 'compact' });
-    assert.match(ctxOf(c), /reason pre-compact/);
+    assert.equal(c.stdout.trim(), '');
   } finally { cleanup(); }
 });
 

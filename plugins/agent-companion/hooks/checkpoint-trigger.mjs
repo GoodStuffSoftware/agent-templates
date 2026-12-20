@@ -4,7 +4,8 @@
 //   chapter     PostToolUse mark_chapter: a phase-boundary nudge, debounced by the marker's age
 //   precompact  PreCompact: writes a fresh record and refreshes the marker with no model step (option checkpoint_auto_precompact),
 //               then prints one stdout line pointing the summary at the marker and the state file
-//   compact     SessionStart(compact): re-inject the marker's pointers and the tail of its state file
+//   compact     SessionStart(compact): re-inject the marker's pointers and the tail of its state file, only when the
+//               marker's first file is a SESSION-STATE.md (otherwise nothing; the last-compaction time is still kept)
 // Main session only. Fails open: any error is silence (exit 0, no output). The marker contract and the helpers live in
 // scripts/lib/checkpoint.mjs; docs/CHECKPOINT.md (stage 3) describes the whole flow.
 //
@@ -34,6 +35,8 @@ function emit(hookEventName, text) {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext: text } }));
   process.exit(0);
 }
+
+const isStateFile = (f) => String(f).split(/[\\/]/).pop().toLowerCase() === 'session-state.md';
 
 const ageMs = (m) => {
   const t = Date.parse(m && m.at);
@@ -88,6 +91,9 @@ function onCompact(p) {
   const m = sid ? readMarker(sid) : null;
   if (!m || !Array.isArray(m.files) || !m.files.length) return;
   if (ageMs(m) > MARKER_MAX_AGE_MS) return;
+  // Text goes back only when the first file is a SESSION-STATE.md (by file name, any folder, slash or case).
+  // The automatic record is already covered by the summary: sending it back was never read.
+  if (!isStateFile(m.files[0])) return;
   let cap = Number(opt('checkpoint_reinject_chars', REINJECT_DEFAULT));
   if (!Number.isFinite(cap) || cap <= 0) cap = REINJECT_DEFAULT;
   cap = Math.min(cap, REINJECT_CEILING);
@@ -102,7 +108,7 @@ function onCompact(p) {
       const used = lines.join('\n').length + 80 + INJECT_PATH_MAX;
       const room = Math.max(0, Math.min(cap, INJECT_TOTAL_MAX - used));
       const tail = text.length > room ? text.slice(text.length - room) : text;
-      if (tail) lines.push(`--- ${short(m.files[0])} (${/SESSION-STATE.md$/i.test(String(m.files[0])) ? 'SESSION-STATE' : 'record'}, last ${tail.length} chars) ---`, tail);
+      if (tail) lines.push(`--- ${short(m.files[0])} (SESSION-STATE, last ${tail.length} chars) ---`, tail);
     }
   } catch { /* pointers only */ }
   emit('SessionStart', lines.join('\n'));
