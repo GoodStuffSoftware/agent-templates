@@ -14,6 +14,7 @@
 // Pure apart from the file reads, which go through `deps` (read, stat) so tests can use a pretend file system.
 
 import { readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 // The bound on reading a script and its modules: files (the script counts), bytes per file and together, milliseconds. LIMITS is for the
@@ -37,10 +38,32 @@ export function offDisk(p, { platform = process.platform, driveKind = null, syst
   if (platform !== 'win32') return false;
   const s = String(p ?? '').replace(/\\/g, '/');
   if (s.startsWith('//')) return true;
-  const d = /^([A-Za-z]):/.exec(s)?.[1]?.toLowerCase();
+  // A rooted path with no drive letter (`/data/x.py`) is on the drive the process runs from, which may be a share.
+  const d = (/^([A-Za-z]):/.exec(s)?.[1] ?? (s.startsWith('/') ? /^([A-Za-z]):/.exec(process.cwd())?.[1] ?? systemDrive : ''))[0]?.toLowerCase();
   if (!d) return false;
   const k = typeof driveKind === 'function' ? driveKind(d) : undefined;
   return k === 'fixed' ? false : !(k === undefined && d === String(systemDrive).slice(0, 1).toLowerCase());
+}
+
+// The fixed drives of this machine, saved by the queue (`run`, lib/gpu-ask.mjs) in its state folder so the hook, which cannot ask Windows
+// itself without a slow call, may read a script on D:. A drive that is not listed (or a file that is old or unreadable) stays skipped.
+export const DRIVE_KINDS_FILE = 'drive-kinds.json';
+export const DRIVE_KINDS_TRUST_MS = 12 * 60 * 60 * 1000;
+/** The queue's state folder, the same as ci-budget.mjs budgetDir (that file is too big to load in a hook). */
+export const queueStateDir = (env = process.env) => env.CI_BUDGET_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion', 'ci-budget');
+/** `driveKind` for offDisk from the saved file: 'fixed' for a listed drive, else undefined. Reads the file once, on the first question. */
+export function savedDriveKinds(dir, { read = (f) => readFileSync(f, 'utf8'), now = Date.now } = {}) {
+  let fixed = null;
+  return (letter) => {
+    if (fixed === null) {
+      fixed = new Set();
+      try {
+        const j = JSON.parse(read(join(dir, DRIVE_KINDS_FILE)));
+        if (Array.isArray(j?.fixed) && Math.abs(now() - Number(j.at)) < DRIVE_KINDS_TRUST_MS) for (const l of j.fixed) fixed.add(String(l).toLowerCase());
+      } catch { /* none saved: nothing is known */ }
+    }
+    return fixed.has(String(letter).toLowerCase()) ? 'fixed' : undefined;
+  };
 }
 
 const baseName = (w) => String(w ?? '').replace(/\\/g, '/').split('/').pop().replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();

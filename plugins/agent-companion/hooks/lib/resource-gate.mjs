@@ -40,7 +40,7 @@ import { isCloudSession } from './context.mjs';
 import { APPROVED_CLASS, approvedPushClass, entryName, fileKey, lightPushDir, repoKey, submoduleSign, vouch } from './push-approval.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
 import { vitestOwnLimit, commandLineLimit } from './vitest-config.mjs';
-import { gpuCommand, gpuOffInText } from '../../scripts/lib/gpu-command.mjs';
+import { gpuCommand, gpuOffInText, queueStateDir, savedDriveKinds } from '../../scripts/lib/gpu-command.mjs';
 export const HEAVY_DENY_PREFIX = 'Heavy command ('; // the deny text starts with it; designed-denies.mjs lists it
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts');
@@ -879,7 +879,7 @@ export function classifyWords(rawWords, ctx, depth = 0) {
   let g = null;
   try {
     const { words, optOut } = stripPrefix(rawWords);
-    if (!optOut && words.length) g = gpuCommand(words, { rawWords, cwd: ctx.cwd, read: ctx.read, stat: ctx.stat, textOff: ctx.gpuOff === true });
+    if (!optOut && words.length) g = gpuCommand(words, { rawWords, cwd: ctx.cwd, read: ctx.read, stat: ctx.stat, textOff: ctx.gpuOff === true, platform: ctx.platform, driveKind: ctx.driveKind });
   } catch { g = null; }
   if (!g || !g.gpu) return r;
   return r ? { ...r, gpu: true, gpuWhy: g.why } : { class: 'gpu', gpu: true, gpuWhy: g.why };
@@ -1036,13 +1036,15 @@ function resolveTestScript(script, after, ctx, depth) {
 /**
  * True when the segment `segs[k]` runs in the background of the line: a lone `&` ends it, or ends a `|`, `&&` or `||` list it belongs to
  * (also behind a closing `)`). The shell returns at once for such a step, so a lease taken around the line would end at once too.
+ * Not when a later step of the line is `wait`: the line then holds until the job ends, so `python train.py & wait` is a foreground job
+ * (the queue wrapper goes in front of the `&`, and `wait` waits for the wrapper).
  */
 export function backgrounded(command, segs, k) {
   const s = String(command ?? '');
   for (let i = k; i < segs.length; i += 1) {
     let rest = s.slice(segs[i].end);
     if (rest[0] === ')') rest = rest.replace(/^\)\s*/, '');
-    if (/^&(?!&)/.test(rest)) return true;
+    if (/^&(?!&)/.test(rest)) return !segs.slice(i + 1).some((g) => /^wait(?:\s|$)/.test(g.text.trimStart()));
     if (!/^(?:\|&?|&&|\|\|)/.test(rest)) return false;
   }
   return false;
@@ -1074,8 +1076,10 @@ export function classifyText(command, ctx, depth = 0) {
 }
 
 /** Classify with the real file system. */
-export function classifyCommand(command, { cwd, exists, read, stat, shell = 'bash' } = {}) {
+export function classifyCommand(command, { cwd, exists, read, stat, shell = 'bash', env = process.env, platform, driveKind } = {}) {
   const ctx = defaultCtx(cwd);
+  ctx.platform = platform;
+  ctx.driveKind = driveKind ?? savedDriveKinds(queueStateDir(env)); // Windows: only a drive the queue saved as a fixed disk is read; the file is read on the first question
   if (exists) ctx.exists = exists;
   if (read) { ctx.read = read; ctx.stat = stat; } // a pretend read has no real file to stat
   return classifyText(shell === 'powershell' ? psScanText(command) : command, ctx, 0);
@@ -1700,7 +1704,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     if (banned) return { action: 'deny', classes: [banned.rule], command: null, text: banned.text, banned: banned.rule };
     if (gateDisabledByEnv(env)) return none;
     if (shell === 'powershell' && /\$env:RESOURCE_QUEUE\s*=\s*['"]?0['"]?/i.test(command)) return none;
-    const found = classifyCommand(command, { cwd, exists, read, shell });
+    const found = classifyCommand(command, { cwd, exists, read, shell, env });
     if (!found.heavy.length) {
       // A command that already runs through the queue wrapper passes untouched; say so, so the hook can write a `queued` row
       // (in deny mode this is the only trace that a denial was followed by a queue-wrapped retry).
