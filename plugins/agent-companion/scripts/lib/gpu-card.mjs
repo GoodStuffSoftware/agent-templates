@@ -66,7 +66,7 @@ export const GPU_DEFAULTS = Object.freeze({
   desktop: DESKTOP_PROGRAMS,
 });
 
-/** The defaults with the caller's overrides. `desktop` replaces the list, `desktopAdd` extends it. Bad values keep the default. */
+/** The defaults with the caller's replacements. `desktop` replaces the list, `desktopAdd` extends it. Bad values keep the default. */
 export function gpuConfig(cfg = {}) {
   const out = { ...GPU_DEFAULTS };
   const c = cfg && typeof cfg === 'object' ? cfg : {};

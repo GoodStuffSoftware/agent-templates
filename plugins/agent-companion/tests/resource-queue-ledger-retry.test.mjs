@@ -115,7 +115,7 @@ test('the ticket create retries a transient error with backoff, then queues norm
 test('the ticket create and the mkdir fail open after the window, each naming its site', async () => {
   const w = makeWorld({ ledgerRetryMs: 3000 });
   let restore = patchFs('writeFileSync', (real, args) => {
-    if (String(args[0]).includes('ticket-') && args[2]?.flag === 'wx') throw fault('EACCES');
+    if (String(args[0]).includes('ticket-') && args[2]?.flag === 'wx') throw fault('EPERM');
     return real(...args);
   });
   try {
@@ -128,7 +128,7 @@ test('the ticket create and the mkdir fail open after the window, each naming it
   try {
     assert.equal((await w.acq({ box: 1, label: 'mkdir' })).off, true);
     const rows = bypassRows(w);
-    assert.deepEqual(rows.map((r) => [r.site, r.code]), [['ticket-create', 'EACCES'], ['mkdir', 'EBUSY']]);
+    assert.deepEqual(rows.map((r) => [r.site, r.code]), [['ticket-create', 'EPERM'], ['mkdir', 'EBUSY']]);
     assert.ok(rows.every((r) => r.retried_ms >= 3000));
   } finally { restore(); w.done(); }
 });
