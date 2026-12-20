@@ -144,7 +144,7 @@ export const TEXT_FEATURE = [
   [/namegate guard/, 'namegate'], [/third attempt at this task/, 'redo_alert'], // redo_alert retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it
   [/\[agent-companion: knowledge check\]|brief gets a knowledge check clause/, 'knowledge_check'],
   [/\[agent-companion\] One-wait rule for workers|\[agent-companion\] Refused: a second sleep, poll or watch loop/, 'worker_wait'],
-  [/agent-companion \(writer split\)|\[code-index\] Read these line ranges/, 'writer_split'],
+  [/agent-companion \(writer split\)|\[code-index\] Read these line ranges/, 'writer_split'], // writer_split retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it; listed before code_index so its map text is not taken for code-index text
   [/\[code-index\] /, 'code_index'],
   [/\[code-graph\]/, 'code_graph'], // retired 0.36.21 (RETIRED_FEATURES): only old transcripts carry it
   [/\[oss-watch\]/, 'oss_watch'],

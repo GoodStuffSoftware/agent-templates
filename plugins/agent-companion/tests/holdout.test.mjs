@@ -86,11 +86,11 @@ test('the step-down value always differs from the base, and a base already at th
   assert.equal(holdoutChange(brev, 'brevity_telemetry', { type: 'boolean', default: true }, undefined), null);
 });
 
-test('shipped defaults: rate 0.10, the 14 listed features, self_review_parity declared on', () => {
+test('shipped defaults: rate 0.10, the 13 listed features, self_review_parity declared on', () => {
   const m = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig ?? JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).options;
   assert.equal(m.holdout_rate.default, 0.1);
   const list = m.holdout_features.default.split(',');
-  assert.equal(list.length, 14);
+  assert.equal(list.length, 13);
   for (const e of REGISTRY.filter((x) => x.holdout)) assert.ok(list.includes(e.id), e.id);
   for (const f of ['checkpoint', 'git_brief', 'knowledge_capture', 'knowledge_check', 'poll_guard', 'question_dialog', 'self_review_parity', 'struggle_detector']) assert.ok(list.includes(f), f);
   assert.equal(m.self_review_parity.type, 'boolean');
@@ -98,14 +98,14 @@ test('shipped defaults: rate 0.10, the 14 listed features, self_review_parity de
 });
 
 // The list a session falls back to with no holdout_features set (hooks/lib/context.mjs) and the manifest default are two copies of one list;
-// writer_split was once on only one of them, so no session was ever held out of it by default.
+// (writer_split was once on only one of them, so no session was ever held out of it by default.)
 test('the fallback holdout_features list in context.mjs is the manifest default, id for id', () => {
   const m = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig ?? JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).options;
   const shipped = m.holdout_features.default.split(',');
   const fallback = HOLDOUT_FEATURES_FALLBACK.split(',');
   assert.deepEqual(fallback, shipped);
   assert.equal(new Set(fallback).size, fallback.length, 'no id twice');
-  assert.ok(fallback.includes('writer_split'));
+  assert.ok(!fallback.includes('writer_split'), 'retired in 0.36.22');
 });
 
 test('every default holdout_features id is a registry entry with a holdout whose mode differs from the option default', () => {

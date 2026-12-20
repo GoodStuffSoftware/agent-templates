@@ -183,7 +183,7 @@ test('delegation_guard (hooks/delegation-guard.mjs): control warns at the thresh
 // ---- the features applied at a spawn: hooks/spawn-guard.mjs ----------------------------------------------------------
 // One hook serves several features, so each spawn session id is in the control arm of every other spawn feature: only the
 // feature under test differs between the held-out run and the control run.
-const SPAWN_FEATURES = ['self_review_parity', 'brevity', 'writer_split', 'knowledge_check', 'code_index'];
+const SPAWN_FEATURES = ['self_review_parity', 'brevity', 'knowledge_check', 'code_index'];
 const spawnSid = (feature, held) => sidFor(feature, held, SPAWN_FEATURES);
 const RUNG = 'agent-companion:ac-sonnet-medium'; // a rung whose definition does not carry the self-review protocol
 const BUILD_BRIEF = 'TYPE: bounded-feature\nadd the flag';
@@ -259,43 +259,30 @@ test('knowledge_check at a spawn (hooks/spawn-guard.mjs): a control builder gets
   } finally { fx2.cleanup(); }
 });
 
-// The manifest's shipped holdout_features list, which the hook gets only when it is set explicitly (a default is not exported to the hook).
-const MANIFEST_LIST = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig?.holdout_features?.default
-  ?? JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).options.holdout_features.default;
-
-test('writer_split (hooks/spawn-guard.mjs), with the shipped list set: a control writer with a brief of six deliverables is warned and logged, a held-out one is not', () => {
+// writer_split was retired in 0.36.22: a writer spawn that used to get the too-big warning and the line-range map gets neither,
+// the rest of the added text is the same, and an old explicit option value changes nothing.
+test('writer_split retired (hooks/spawn-guard.mjs): a six-deliverable writer gets no warning, no map and no row; the rest is unchanged', () => {
   const SIX = 'TYPE: bounded-feature\nROLE: writer\n\nDeliverables\n1. One.\n2. Two.\n3. Three.\n4. Four.\n5. Five.\n6. Six.\n';
-  const MARK = /agent-companion \(writer split\)/;
-  const LIST_ENV = { CLAUDE_PLUGIN_OPTION_HOLDOUT_FEATURES: MANIFEST_LIST };
-  const fx = makeFixture();
-  try {
-    const repo = join(fx.dir, 'demo');
-    mkdirSync(join(repo, '.git'), { recursive: true });
-    const ctl = runSpawn(fx, spawnSid('writer_split', false), SIX, { cwd: repo, env: LIST_ENV });
-    assert.match(ctl.ctx, MARK);
-    assert.equal(tele(fx, 'writer-split.jsonl').filter((r) => r.flagged).length, 1);
-  } finally { fx.cleanup(); }
-  const fx2 = makeFixture();
-  try {
-    const repo = join(fx2.dir, 'demo');
-    mkdirSync(join(repo, '.git'), { recursive: true });
-    const held = runSpawn(fx2, spawnSid('writer_split', true), SIX, { cwd: repo, env: LIST_ENV });
-    assert.doesNotMatch(held.ctx, MARK);
-    assert.doesNotMatch(held.prompt, MARK);
-    assert.deepEqual(tele(fx2, 'writer-split.jsonl'), []);
-  } finally { fx2.cleanup(); }
-});
-
-// With no holdout_features set, the list in hooks/lib/context.mjs decides: writer_split must be on it, as in the manifest default.
-test('writer_split (hooks/spawn-guard.mjs), with no list set: a session the hash holds out is held out', () => {
-  const fx = makeFixture();
-  try {
-    const repo = join(fx.dir, 'demo');
-    mkdirSync(join(repo, '.git'), { recursive: true });
-    const SIX = 'TYPE: bounded-feature\nROLE: writer\n\nDeliverables\n1. One.\n2. Two.\n3. Three.\n4. Four.\n5. Five.\n6. Six.\n';
-    const held = runSpawn(fx, spawnSid('writer_split', true), SIX, { cwd: repo });
-    assert.doesNotMatch(held.ctx, /agent-companion \(writer split\)/);
-  } finally { fx.cleanup(); }
+  const run = (env) => {
+    const fx = makeFixture();
+    try {
+      const repo = join(fx.dir, 'demo');
+      mkdirSync(join(repo, '.git'), { recursive: true });
+      const r = runSpawn(fx, spawnSid('knowledge_check', false), SIX, { cwd: repo, env });
+      return { ...r, log: tele(fx, 'writer-split.jsonl') };
+    } finally { fx.cleanup(); }
+  };
+  const plain = run({});
+  const old = run({ CLAUDE_PLUGIN_OPTION_WRITER_SPLIT: 'true', CLAUDE_PLUGIN_OPTION_WRITER_SPLIT_MAX_DELIVERABLES: '2' });
+  for (const r of [plain, old]) {
+    assert.doesNotMatch(r.ctx, /writer split|too big for one worker/);
+    assert.doesNotMatch(r.prompt, /writer split|\[code-index\] Read these line ranges/);
+    assert.deepEqual(r.log, []);
+    assert.ok(r.prompt.startsWith(SIX), 'the brief is still sent first');
+    assert.match(r.prompt, /\[agent-companion: writer\]/, 'the writer clause is still added');
+  }
+  assert.equal(old.prompt, plain.prompt);
+  assert.equal(old.ctx, plain.ctx);
 });
 
 // ---- poll_guard: hooks/poll-guard.mjs, the advice (the Monitor loop deny reads its option without the holdout, on purpose) ----

@@ -102,10 +102,6 @@ export const REGISTRY = [
     saving: hold('post-compaction re-reads of already-read files per compaction, held-out vs control'), benefit: null },
   { id: 'scope_tripwire', class: T, options: ['scope_tripwire*'], hooks: ['scope-tripwire.mjs'], guards: ['scope-tripwire'], cost: 'deny', // 0.36.1: the spawn clause is cut, the deny path stays
     saving: none('scope growth avoided'), benefit: obs('scope overruns stopped') },
-  // Writer split (0.36.1): warns the lead about an oversized writer brief and maps large files. Unmeasured unitsPer 1.0: a writer that
-  // ends partial costs at least one follow-on spawn (a startup plus a few turns); conservative.
-  { id: 'writer_split', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['writer_split*'], hooks: [], guards: [], cost: 'inject',
-    saving: hold('writer spawns ending partial or at the handoff limit, held-out vs control'), benefit: null },
   // unitsPer 0.5: one operator correction costs about four cache-read turns of rework (4 x 0.13 u); conservative estimate.
   { id: 'struggle_detector', class: T, holdout: ho('off', 'corrections', 0.5, true), options: ['struggle_detector'], hooks: ['struggle-detector.mjs'], guards: [], cost: 'inject',
     saving: hold('flagged prompts after a fire and operator corrections per session, held-out vs control'), benefit: null },
@@ -237,6 +233,7 @@ export const RETIRED_FEATURES = [
   { id: 'mcp_failure', since: '0.36.18', hooks: ['mcp-failure.mjs'] },
   { id: 'status_checks', since: '0.36.18', hooks: ['chip-check.mjs', 'publish-check.mjs'] },
   { id: 'redo_alert', since: '0.36.22', hooks: [] }, // no hook of its own: its note is found by the 'third attempt at this task' text in feature-ledger-lib.mjs
+  { id: 'writer_split', since: '0.36.22', hooks: [] }, // no hook of its own: its warning and line-range map are found by their text in feature-ledger-lib.mjs
   { id: 'code_graph', since: '0.36.21', hooks: [] }, // no hook of its own: its nudge text is found by the [code-graph] marker in feature-ledger-lib.mjs
 ];
 

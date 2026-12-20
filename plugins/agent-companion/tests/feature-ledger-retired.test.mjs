@@ -43,6 +43,12 @@ test('the retired redo-alert note is charged to redo_alert, whichever hook deliv
   assert.equal(attribute('spawn-guard.mjs', note), 'redo_alert');
 });
 
+test('the retired writer-split warning and its line-range map are charged to writer_split; the code-index text stays code_index', () => {
+  assert.equal(attribute(null, 'agent-companion (writer split): this writer brief looks too big for one worker: 6 deliverables (limit 4).'), 'writer_split');
+  assert.equal(attribute(null, '[code-index] Read these line ranges, not whole files (top-level symbols, start-end): a.mjs'), 'writer_split');
+  assert.equal(attribute(null, '[code-index] Search first: node x'), 'code_index');
+});
+
 const scanOf = (injections) => ({
   sessions: new Map([['s1', { proj: 'projA', mainUnits: 50, subUnits: 50 }]]), injections,
   totalUnits: 100, files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [],
