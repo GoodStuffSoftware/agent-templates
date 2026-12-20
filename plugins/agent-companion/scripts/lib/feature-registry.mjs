@@ -68,11 +68,6 @@ export const REGISTRY = [
   // conservative estimate, no measured figure.
   { id: 'self_review_parity', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['self_review_parity'], hooks: [], guards: [], cost: 'inject',
     saving: hold('review FIX rate and post-pass defects per writer, held-out vs control'), benefit: null },
-  // No holdout: the option named like the feature (memory_brief) defaults to false, so holdout mode 'off' would equal the default
-  // (a no-op) and the holdout code has no ON mode. It stays out of the default holdout_features list. The memory_file_reads
-  // counter is still reported per session.
-  { id: 'memory_brief', class: T, options: ['memory_brief*', 'memory_search*'], hooks: [], guards: [], cost: 'inject',
-    saving: hold('worker Read calls of memory files and worker usage per spawn, held-out vs control'), benefit: null },
   // unitsPer 0.077: the 10-16 measured units of one gh poll result, used as the stand-in for one git-state call result.
   { id: 'git_brief', class: T, holdout: ho('off', 'git_state_calls', 0.077), options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
     saving: hold('git-state Bash calls per session, held-out vs control'), benefit: null },
@@ -234,6 +229,7 @@ export const RETIRED_FEATURES = [
   { id: 'status_checks', since: '0.36.18', hooks: ['chip-check.mjs', 'publish-check.mjs'] },
   { id: 'redo_alert', since: '0.36.22', hooks: [] }, // no hook of its own: its note is found by the 'third attempt at this task' text in feature-ledger-lib.mjs
   { id: 'writer_split', since: '0.36.22', hooks: [] }, // no hook of its own: its warning and line-range map are found by their text in feature-ledger-lib.mjs
+  { id: 'memory_brief', since: '0.36.22', hooks: [] }, // no hook of its own: its spawn-brief memory line is found by the [agent-companion: memory text in feature-ledger-lib.mjs
   { id: 'code_graph', since: '0.36.21', hooks: [] }, // no hook of its own: its nudge text is found by the [code-graph] marker in feature-ledger-lib.mjs
 ];
 

@@ -134,7 +134,7 @@ function usageOf(line) {
 // the features whose marker wins over the hook owner. The runaway hooks queue the worker-context notices, which belong to
 // subagent_handoff_limits (the old /subagent context/ -> runaway line charged them to runaway); the runaway spawn note stays with runaway.
 export const TEXT_FEATURE = [
-  [/\[agent-companion: standing rules\]/, 'standing_rules'], [/\[agent-companion: reporting contract\]/, 'brevity'], [/\[agent-companion: memory/, 'memory_brief'],
+  [/\[agent-companion: standing rules\]/, 'standing_rules'], [/\[agent-companion: reporting contract\]/, 'brevity'], [/\[agent-companion: memory/, 'memory_brief'], // memory_brief retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it
   [/self-review protocol/, 'self_review_parity'], [/^\s*Git: /, 'git_brief'], [/\[agent-companion\] capacity:/, 'resource_gate'], [/Context at \d+K/, 'subagent_handoff_limits'],
   [/added since this session/, 'session_signals'], [/read budget|distinct lines/, 'read_budget'], [/environment variable VALUES/, 'env_dump_guard'],
   [/^New flags: /, 'session_signals'], // 0.36.1: scout_surface merged into the catch-up note
@@ -157,7 +157,7 @@ export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'na
 // sentences; worktree: the main-checkout guard's marker; commands: the queue-wrapped project commands).
 export const SUFFIX_MARKS = [
   ['self_review_parity', /\(agent-companion: your definition does not carry the self-review protocol/], ['brevity', /\[agent-companion: reporting contract\]/],
-  ['standing_rules', /\[agent-companion: standing rules\]/], ['memory_brief', /\[agent-companion: memory/],
+  ['standing_rules', /\[agent-companion: standing rules\]/], ['memory_brief', /\[agent-companion: memory/], // retired 0.36.22: only old transcripts carry it
   ['scope_tripwire', /\[agent-companion: scope\]/], ['subagent_handoff_limits', /\[agent-companion: writer\]/], ['main_checkout_guard', /\[agent-companion: worktree\]/],
   ['resource_gate', /\[agent-companion: commands\]/], ['knowledge_check', /\[agent-companion: knowledge check\]/], ['project_tier', /\[agent-companion: tier\]/],
   ['brevity', /\[agent-companion: peer brevity\]/], ['namegate', /You are worker `[^`]*` \(name auto-assigned by agent-companion's namegate guard/],

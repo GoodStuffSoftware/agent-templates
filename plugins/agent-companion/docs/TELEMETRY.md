@@ -234,13 +234,6 @@ whose.
 | `fit_trial` | boolean | true when the fit judgement used a shipped ROUTING TRIAL (`taskTypes.<type>.override`) rather than the plain grid; equivalent to `route_layer == "trial"` |
 | `route_layer` | `profile` \| `trial` \| `grid` \| null | which layer of `resolveRoute()` answered for this spawn (see docs/adr/0003-per-user-routing-profiles.md §2): a per-user routing-profile row, the shipped trial, or the grid (which includes reviewer parity). null when no route was resolved (no TYPE or WEIGHT declared, `fit_guard` off, or a parity type with no usable `WRITER:` line). `profile` means a row of the operator's routing profile won (`routing_profile` on, the row applicable). Only the enum is logged, never a row's content |
 | `route_profile_rev` | number or null | the routing-profile `revision` behind a `profile` answer; null for every other layer (including when a profile exists but its row did not win) |
-| `memory_addition_mode` | `nudge` \| `pointers` \| `nudge(unrecognised:<value>)` \| null | which `memory_brief_mode` behaviour ran for this spawn; null when `memory_search`/`memory_brief` are off or mode is `"off"`, distinct from `memory_addition_attached: false`, which means it ran and had nothing to say |
-| `memory_addition_attached` | boolean \| null | whether a nudge line or pointers block was actually appended to the spawn's prompt |
-| `memory_addition_here_count` | number \| null | nudge mode only: file count `resolveMemoryScopeDir()` found for THIS project's own memory store |
-| `memory_addition_other_count` | number \| null | nudge mode only: how many OTHER projects have a memory store |
-| `memory_addition_repo_count` | number \| null | nudge/pointers: repo-scope file count matched (see `memory_search_repo_globs`) |
-| `memory_addition_hit_count` | number \| null | pointers mode only: how many ranked hits were included in the block |
-| `memory_addition_top_score` | number \| null | pointers mode only: the top BM25 score that cleared `memory_brief_min_score` |
 | `memory_addition_here_source` | string \| null | which precedence candidate `resolveMemoryScopeDir()` used: `env:CLAUDE_CODE_PROJECT_DIR_NAME`, `settings:autoMemoryDirectory`, `worktree-main`, `literal`, or `none`. A worktree spawn showing `worktree-main` here is the worktree-scope bug fix (see hooks/lib/memory-index.mjs) working as intended: `literal` on a worktree spawn would mean it regressed. |
 | `gate1_mode` | `off` \| `fix` \| `block` | the configured `foreground_guard` mode at spawn time (`warn`, the pre-0.31.36 name, reads as `fix`) |
 | `gate1_applicable` | boolean | true when the caller is the main session (`caller_is_subagent` false) and `run_in_background` is not `true`, the raw population Gate 1 considers, before the exemption |
@@ -602,7 +595,7 @@ Who builds it. Never a hook: counting one full timing file takes about 50 ms, so
 
 ### `memory-search.jsonl`: one record per memory search
 
-Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time memory brief, which calls the engine in-process). A write failure is silent and never changes the output or exit code. Read with `node scripts/memory-search.mjs stats [--since 7d]`.
+Appended by `scripts/memory-search.mjs` after each search. A write failure is silent and never changes the output or exit code. Read with `node scripts/memory-search.mjs stats [--since 7d]`.
 
 | field | type | meaning |
 |---|---|---|

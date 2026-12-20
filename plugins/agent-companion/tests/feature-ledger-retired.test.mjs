@@ -49,6 +49,11 @@ test('the retired writer-split warning and its line-range map are charged to wri
   assert.equal(attribute(null, '[code-index] Search first: node x'), 'code_index');
 });
 
+test('the retired memory line in a spawn brief is charged to memory_brief', () => {
+  assert.equal(attribute(null, '[agent-companion: memory] user 7 here, 1 elsewhere'), 'memory_brief');
+  assert.equal(attribute('spawn-guard.mjs', '[agent-companion: memory] user 7 here'), 'memory_brief');
+});
+
 const scanOf = (injections) => ({
   sessions: new Map([['s1', { proj: 'projA', mainUnits: 50, subUnits: 50 }]]), injections,
   totalUnits: 100, files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [],

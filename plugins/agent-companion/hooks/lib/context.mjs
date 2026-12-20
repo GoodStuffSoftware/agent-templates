@@ -2664,6 +2664,11 @@ export const RETIRED_OPTIONS = Object.freeze([
   'writer_split_window_tokens',
   'writer_split_max_share',
   'writer_split_map_budget_tokens',
+  'memory_search',
+  'memory_brief',
+  'memory_brief_mode',
+  'memory_brief_max_hits',
+  'memory_brief_min_score',
 ]);
 export function isRetiredOption(key) { return RETIRED_OPTIONS.includes(key); }
 

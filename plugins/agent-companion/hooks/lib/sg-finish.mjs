@@ -20,7 +20,7 @@ import { allowWith,combineNotes, commonTypeRoutes } from './sg-helpers.mjs';
 
 export async function finishSpawn({
   selfReviewSuffix, input, isCanary, sid, ladderRewrite, declaredType, declaredRole, declaredTypeRaw, decls,
-  brief, memoryAddition, roleInserted, parityRoute, writer, writerInferred, declaredWeight,
+  brief, roleInserted, parityRoute, writer, writerInferred, declaredWeight,
   autofilled, model, routeLabel, routeLayerNote, route, autofillAdvisory, fit, def, parityFloorLabel,
   parityNote, typeReqIsRung, isPremiumForSpawn, pinned, spawnAlias, browserVariants, isLadderSpawn,
   neededTools, browserVariantFor, missingModelNote, parityNoWriter, writerInferNote, parityNoWriterNote,
@@ -116,10 +116,6 @@ export async function finishSpawn({
       if (knowledgeSuffix === null) knowledgeSuffix = knowledgeSpawn({ p, brief, role: declaredRole, gateCheck: gateSatisfied, isCanary });
       suffix += knowledgeSuffix;
     } catch { /* fail open */ }
-
-    // 3. The memory addition, already computed above so its facts can reach
-    //    the telemetry row whether or not this spawn is ultimately allowed.
-    suffix += memoryAddition || '';
 
     // 5. The code index line (lib/sg-brief.mjs): one line naming the search command, only when code_index is on and the repo is listed.
     suffix += codeIndexBriefAddition(p, { isCanary });

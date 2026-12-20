@@ -192,10 +192,6 @@ Options that have no row in the Features table above. Descriptions are shortened
 | `shared_tree_notice` | `true` | Tell the caller when a spawn has NEITHER a name NOR isolation: it runs in the lead's own working tree (can commit there, moving HEAD) and has no address to re-brief it later: the worst-of-both-worlds shape. |
 | `namegate` | `true` | A background spawn from the main session with no name gets an advisory that an unnamed worker cannot be addressed later. |
 | `namegate_autofill` | `true` | When namegate fires, also set a unique name (`<project>-<type>-<slug>`, sanitised to [A-Za-z0-9._-]) via updatedInput instead of only advising. The worker's brief gets no self-naming note (cut in 0.36.1). |
-| `memory_brief` | `false` | Master switch for a spawn-time memory line in a subagent brief; the behaviour is chosen by memory_brief_mode, and memory_search must also be on. |
-| `memory_brief_mode` | `"nudge"` | Which spawn-time memory behaviour runs when memory_brief is on. "nudge" (default): threshold-free and relevance-blind: appends one short line saying a searchable memory corpus exists, how many files this project has, how many other projects have one, and... |
-| `memory_brief_max_hits` | `3` | How many memory pointers to append to a spawn brief at most. |
-| `memory_brief_min_score` | `25` | In "pointers" mode, the raw BM25 score the top hit must clear before any memory pointer is added; nudge mode ignores it. |
 | `memory_search_repo` | `true` | Also index the checked-out repository itself (walking up from cwd to the nearest .git) alongside the operator's user-scope memory corpus. |
 | `memory_search_repo_globs` | `"CLAUDE.md,CLAUDE.local.md,.claude/**/*.md,docs/**/*.md,lessons/**/*.md"` | Comma-separated globs, resolved against the repo root, choosing which repo files the repo-scope memory search indexes. |
 | `memory_search_max_file_kb` | `256` | Skip any repo-scope file larger than this before indexing it. |
