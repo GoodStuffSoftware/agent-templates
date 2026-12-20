@@ -628,7 +628,9 @@ export async function runUnderQueue({
   // the processes are still members. Stand-in helpers may lack keepMembers.
   const keepSurvivors = async (force = false) => {
     if (!sampler.job) return;
-    if (!force && !(Number(lease?.sparedAtRelease) > 0)) return;
+    // A cancel ends the programs itself (its record holds the ones it spared); the release reap then has no tree left to count.
+    const cancelSpared = Array.isArray(sparedFresh) && sparedFresh.length > 0;
+    if (!force && !(Number(lease?.sparedAtRelease) > 0) && !cancelSpared) return;
     let timer = null;
     try {
       await Promise.race([
