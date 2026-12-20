@@ -284,7 +284,7 @@ test('fit test: a job needing 15.5 GB of 16 GB, with only the desktop and its ow
   assert.equal(r.fits, true);
   assert.equal(r.tight, true);
   assert.match(r.reason, /no other program holds 1 GB or more/);
-  assert.equal(fits(s, need155, undefined, NOW, { ownPids: [] }).tight, true, 'the desktop never holds a job back');
+  assert.equal(fits(cardOf([proc(300, 'dwm.exe', { memMb: 1500 })]), need155, undefined, NOW, { ownPids: [] }).tight, true, 'the desktop never holds a job back');
 });
 
 test('fit test: an idle program that could go away and holds 1 GB or more still holds the job back; one under 1 GB does not', () => {

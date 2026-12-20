@@ -521,15 +521,19 @@ test('a suspend that throws is a failed pause, and a resume that throws is tried
 
 // ---- timers and the side file ---------------------------------------------------------------------------
 
-test('every timer is unref\'d so the job can end without waiting for it', async () => {
+test('only the timer for the next reading is unref\'d; the time limits keep the process alive', async () => {
   const r = rig();
   const seen = [];
   const set = r.clock.setTimer;
-  r.run = createGpuRun({ ...r.base, setTimer: (fn, ms) => { const h = set(fn, ms); seen.push(h); return h; } });
+  const cfg = { firstMs: 15_000, fastMs: 7_000, slowMs: 60_000 }; // distinct from the 10 s and 20 s limits
+  r.run = createGpuRun({ ...r.base, cfg, setTimer: (fn, ms) => { const h = set(fn, ms); seen.push({ h, ms }); return h; } });
   r.run.start();
   await r.clock.advance(60 * S);
-  assert.ok(seen.length >= 3);
-  assert.ok(seen.every((h) => h.unrefd));
+  const next = seen.filter((x) => x.ms === 15_000 || x.ms === 7_000);
+  const limits = seen.filter((x) => x.ms === 10_000 || x.ms === 20_000);
+  assert.ok(next.length >= 3 && limits.length >= 3, `next ${next.length}, limits ${limits.length}`);
+  assert.ok(next.every((x) => x.h.unrefd), 'the next-reading timer is unref\'d');
+  assert.ok(limits.every((x) => !x.h.unrefd), 'a time limit keeps the process alive');
 });
 
 test('side file: the fields while running, paused and after the resume', async () => {
@@ -623,6 +627,7 @@ test('time limit: stop() returns even when the resume never answers, and says ho
   assert.equal(r.run.state().phase, 'paused');
   let done = false;
   const stopping = r.run.stop().then((st) => { done = true; return st; });
+  await settle(); // let stop() set its first limit
   await r.clock.advance(60 * S); // two tries of 20 s each
   assert.equal(done, true);
   assert.equal((await stopping).suspended, 2);
@@ -748,6 +753,7 @@ test('thaw(): a resume that fails or never answers leaves them counted as frozen
   await h.run.stop({ ending: true });
   let out = null;
   const waiting = h.run.thaw().then((x) => { out = x; });
+  await settle();
   await h.clock.advance(25 * S);
   await waiting;
   assert.deepEqual(out, { frozen: 2, resumed: 0 });
@@ -800,8 +806,35 @@ test('resume as a list: a first function that hangs costs 20 s and the second st
   const seen = [];
   const r = await custom((x) => ({ resume: [hang, async (e) => { seen.push(e.length); return x.w.resume(e); }] }));
   const stopping = r.run.stop();
+  await settle();
   await r.clock.advance(25 * S);
   const st = await stopping;
   assert.deepEqual(seen, [2]);
   assert.equal(st.suspended, 0);
+});
+
+test('stop() during a reading in progress: no pause, no top-up and no further contact except the resume', async () => {
+  const r = rig();
+  let hold = false;
+  let release = null;
+  r.run = createGpuRun({ ...r.base, readCard: (a) => (hold ? new Promise((res) => { release = () => res(r.w.readCard(a)); }) : r.w.readCard(a)) });
+  r.run.start();
+  await r.clock.advance(40 * S);
+  assert.equal(r.run.state().phase, 'paused');
+  hold = true;
+  await r.clock.advance(10 * S); // the reading at 50 s is in progress
+  r.w.job.push({ pid: 102, start: 1002 }); // a process new since the pause
+  r.w.jobMb[102] = 100;
+  const suspends = r.w.calls.suspend.length;
+  const lists = r.w.calls.list;
+  const stopping = r.run.stop();
+  await settle();
+  release();
+  await settle();
+  await r.clock.advance(5 * S);
+  const st = await stopping;
+  assert.equal(r.w.calls.suspend.length, suspends, 'no further suspend');
+  assert.equal(r.w.calls.list, lists, 'no job listing after the stop');
+  assert.equal(st.suspended, 0);
+  assert.equal(r.w.suspended.size, 0, 'what was frozen is resumed');
 });

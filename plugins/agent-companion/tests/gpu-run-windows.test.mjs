@@ -91,7 +91,8 @@ test('real helper: a counter child stops while an outside program is on the card
     await waitPhase(run, 'running');
     assert.equal(run.state().phase, 'running', `state: ${JSON.stringify(run.state())}`);
     const c = count(file);
-    await delay(500);
+    const end = Date.now() + 20_000;
+    while (Date.now() < end && count(file) <= c) await delay(100);
     assert.ok(count(file) > c, 'the counter goes on after the resume');
 
     const st = await run.stop();
