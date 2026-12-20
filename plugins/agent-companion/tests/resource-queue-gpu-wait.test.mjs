@@ -434,7 +434,7 @@ test('past its longest wait, a ticket ahead no longer sends the job away: it tes
   try {
     c.add(7802, 'solver.exe', 8 * 1024, 90);
     const holder = await w.acq({ resources: { pool: 2 }, label: 'pool holder' });
-    const x = waiter(w, { resources: { pool: 2 }, label: 'X (older, no gpu)' }); w.t += 5; await settle();
+    const x = waiter(w, { resources: { pool: 2 }, label: 'X (older, plain)' }); w.t += 5; await settle();
     const a = waiter(w, gpu({ maxWaitMs: BOUND, resources: { gpu: 1, pool: 1 }, label: 'A (gpu)' }));
     await until(() => w.tickets().some((t) => /gpu/.test(t.label) && t.cardWait), 'A waits for the card past its longest wait');
     const mark = () => w.tickets().find((t) => /gpu/.test(t.label))?.cardWait;
