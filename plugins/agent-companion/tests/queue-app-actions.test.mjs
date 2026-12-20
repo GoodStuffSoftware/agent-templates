@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
@@ -10,7 +10,7 @@ import {
   createActions, describeActions, decorateView, controlMode, canonDir, placeBetween, sortKeyOf,
 } from '../scripts/lib/queue-app/actions.mjs';
 import { startQueueServer, withoutQueueGroup, MAX_BODY_BYTES } from '../scripts/lib/queue-app/server.mjs';
-import { setLeaseCancel } from '../scripts/ci-budget.mjs';
+import { setLeaseCancel, acquire, resourceStatus } from '../scripts/ci-budget.mjs';
 
 const ids = [1, 2, 3, 4].map((n) => n.toString(16).padStart(12, '0'));
 const T0 = 1_700_000_000_000;
@@ -170,6 +170,31 @@ test('a job that has started is "started already", one that left is "gone", one 
   assert.match(other.message, /gone/);
   assert.equal(f.side(ids[0], 'paused'), null);
   assert.equal(f.rows.length, 0); // nothing was logged for a refused request
+});
+
+test('a started job with no label is "started already" when the holder is the one the status really hands out', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qa-real-'));
+  try {
+    const opts = {
+      dir, now: () => T0, sleep: () => {}, isAlive: () => true, sampler: () => 0, budget: 8, cores: 8, staleMs: 1e12,
+      rules: { version: 1, resources: {}, classes: [], rules: [] }, env: {}, legacyDir: join(dir, 'legacy'), log: () => {},
+      registerExit: false, heartbeat: 'off', session: '', project: 'p', repo: 'r', worktree: dir,
+      freemem: () => 64 * 1024 ** 3, totalmem: () => 64 * 1024 ** 3, reap: { policy: 'off', never: '' },
+    };
+    acquire({ ...opts, kind: 'targeted', pid: 900 });
+    const file = readdirSync(dir).find((n) => /^lease-[0-9a-f]+\.json$/.test(n));
+    const rec = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+    rec.tid = ids[0]; rec.label = ''; // a job started without a label, from the ticket ids[0]
+    writeFileSync(join(dir, file), JSON.stringify(rec));
+    const status = resourceStatus(opts);
+    const holder = status.resources.flatMap((r) => r.holders).find((h) => h.id === file.slice(6, -5));
+    assert.equal(holder.tid, ids[0], 'the status hands out the ticket id');
+    const rows = [];
+    const a = createActions({ dir, readStatus: () => ({ ...status, queue: [] }), now: () => T0, log: (r) => { rows.push(r); return true; } });
+    const r = await a.run({ action: 'pause', id: ids[0], queuedAt: T0, label: '' });
+    assert.deepEqual([r.ok, r.code], [false, 'gone']);
+    assert.match(r.message, /started already/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('a ticket that left between the check and the write is turned into plain words and leaves no file', async () => {
