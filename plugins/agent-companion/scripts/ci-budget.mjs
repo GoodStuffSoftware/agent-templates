@@ -2266,6 +2266,7 @@ function createLease(ctx, {
     let lastAnnounce = -Infinity;
     for (;;) {
       let done;
+      const pollBefore = { units: rec.units, heavy: rec.heavy, heartbeatAt: rec.heartbeatAt };
       try { // a ledger read that fails, or a lock lost 3 turns in a row, leaves the lease as it is (not degraded): the next poll or resize tries again (body not re-indented, to keep the diff small)
       const grows = want.units > rec.units || want.heavy > rec.heavy;
       // Re-sample the machine on every grow, and on request (resample: a lease that
@@ -2313,6 +2314,7 @@ function createLease(ctx, {
       });
       } catch (err) {
         if (err.code !== 'EADMITLOST' && !isTransientFsError(err)) throw err;
+        Object.assign(rec, pollBefore); // the write did not land: the record stays what the file says, so the ledger never charges less than the workers running
         if (!wait) return { units: rec.units, heavy: rec.heavy };
         done = false;
       }

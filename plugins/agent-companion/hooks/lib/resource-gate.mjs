@@ -1034,6 +1034,21 @@ function resolveTestScript(script, after, ctx, depth) {
 }
 
 /**
+ * True when the segment `segs[k]` runs in the background of the line: a lone `&` ends it, or ends a `|`, `&&` or `||` list it belongs to
+ * (also behind a closing `)`). The shell returns at once for such a step, so a lease taken around the line would end at once too.
+ */
+export function backgrounded(command, segs, k) {
+  const s = String(command ?? '');
+  for (let i = k; i < segs.length; i += 1) {
+    let rest = s.slice(segs[i].end);
+    if (rest[0] === ')') rest = rest.replace(/^\)\s*/, '');
+    if (/^&(?!&)/.test(rest)) return true;
+    if (!/^(?:\|&?|&&|\|\|)/.test(rest)) return false;
+  }
+  return false;
+}
+
+/**
  * Classify a whole command. Returns { heavy: [{ class, start, end }], passed: [reason], flags }.
  * `start`/`end` index the original command string.
  */
@@ -1043,7 +1058,7 @@ export function classifyText(command, ctx, depth = 0) {
   try { scanned = scanCommand(command); } catch { return out; }
   out.flags = scanned.flags;
   if (depth === 0 && ctx.gpuOff === undefined) ctx = { ...ctx, gpuOff: gpuOffInText(command) };
-  for (const seg of scanned.segments) {
+  for (const [k, seg] of scanned.segments.entries()) {
     let r = null;
     // After a lone leading `cd <dir> &&` the segment runs in <dir>: judge it there (a start folder that is no repository must not hide it).
     const dir = depth === 0 ? segmentDir(command, seg.start, ctx.cwd, 'bash', ctx.exists) : ctx.cwd;
@@ -1051,6 +1066,8 @@ export function classifyText(command, ctx, depth = 0) {
     try { r = classifyWords(wordsOf(seg.text), here, depth); } catch { r = null; }
     if (!r) continue;
     if (r.pass) { out.passed.push(r.pass); continue; }
+    // A card job sent to the background inside the command would end its lease at once while it runs on: the graphics card is not asked for.
+    if (r.gpu && backgrounded(command, scanned.segments, k)) { if (r.class === 'gpu') continue; const { gpu: _g, gpuWhy: _w, ...rest } = r; r = rest; }
     if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.alts ? { alts: r.alts } : {}), ...(r.selfLeasing ? { selfLeasing: true } : {}), ...(r.push ? { push: r.push } : {}), ...(r.gpu ? { gpu: true, gpuWhy: r.gpuWhy } : {}) });
   }
   return out;
