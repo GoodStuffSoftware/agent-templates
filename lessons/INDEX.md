@@ -303,6 +303,7 @@ One line per lesson: `id: title (scope: ...; status: ...)`.
 - `static-instructions-teach-discovery`: Static instruction artifacts must teach how to DISCOVER a mutable capability surface, never enumerate its current state (scope: agent-process; status: active)
 - `subtract-confirmed-units-from-a-shared-outbox`: A flush owns only what the server confirmed: subtract confirmed units from the live outbox, never overwrite it with a snapshot (scope: universal; status: active)
 - `sync-or-shutdown-stale-teammates`: After invalidating a teammate's world, sync it or shut it down before it reports stale state (scope: agent-process; status: active)
+- `tag-every-binding-rule-with-who-decided-it`: Tag every binding rule with who decided it, or agent convenience rules harden into requirements (scope: agent-process; status: active)
 - `team-vs-subagent-gate`: Score weight, phases, communication, and width before spawning a team: a team must earn its order-of-magnitude cost (scope: agent-process; status: active)
 - `teammate-reports-to-files`: Teammates write long reports to files and send only a one-line pointer (scope: agent-process; status: active)
 - `tests-must-not-write-machine-global-or-live-process-state`: Tests must not read or write machine-global caches or live-process files: isolate them to a per-run temp and prove it with a sentinel (scope: universal; status: active)
