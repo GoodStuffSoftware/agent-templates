@@ -81,3 +81,21 @@ export function repeatsFailureSignal(dir = ledgerDir()) {
   if (!n || typeof n.reason !== 'string') return null;
   return `The weekly list of repeated lessons could not be written on ${String(n.at || '').slice(0, 10)}: ${n.reason}. The feature ledger ran as usual; the next good weekly run clears this.`;
 }
+
+// A ledger built while files could not be read (totals.incomplete) leaves a note the same way: time, count and the one-line reason, until a
+// complete default-window run removes it. Never throws.
+export const LEDGER_INCOMPLETE_FILE = 'ledger-incomplete.json';
+export function noteLedgerIncomplete(dir, note, count, now = Date.now()) {
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, LEDGER_INCOMPLETE_FILE), JSON.stringify({ at: new Date(now).toISOString(), files: Number(count) || 0, note: String(note ?? '').replace(/\s+/g, ' ').slice(0, 300) }));
+  } catch { /* the note is advisory */ }
+}
+export function clearLedgerIncomplete(dir) {
+  try { rmSync(join(dir, LEDGER_INCOMPLETE_FILE), { force: true }); } catch { /* advisory */ }
+}
+export function ledgerIncompleteSignal(dir = ledgerDir()) {
+  let n; try { n = JSON.parse(readFileSync(join(dir, LEDGER_INCOMPLETE_FILE), 'utf8')); } catch { return null; }
+  if (!n || typeof n.note !== 'string') return null;
+  return `The feature ledger run on ${String(n.at || '').slice(0, 10)} could not read some files (${n.note || n.files}), so its figures are incomplete and it is kept out of the history. The next complete run clears this.`;
+}

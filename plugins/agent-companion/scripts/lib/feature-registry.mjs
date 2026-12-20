@@ -240,6 +240,7 @@ export const RETIRED_FEATURES = [
   { id: 'compact_floor', since: '0.36.18', hooks: ['compact-floor.mjs'] },
   { id: 'mcp_failure', since: '0.36.18', hooks: ['mcp-failure.mjs'] },
   { id: 'status_checks', since: '0.36.18', hooks: ['chip-check.mjs', 'publish-check.mjs'] },
+  { id: 'code_graph', since: '0.36.21', hooks: [] }, // no hook of its own: its nudge text is found by the [code-graph] marker in feature-ledger-lib.mjs
 ];
 
 // The retired feature that ran a hook script, or null.

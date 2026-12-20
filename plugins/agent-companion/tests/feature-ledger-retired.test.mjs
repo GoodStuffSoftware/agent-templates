@@ -29,6 +29,14 @@ test('a notice a removed hook put in an old transcript is charged to the retired
   assert.equal(attribute('unknown-hook.mjs', 'no marker at all'), null);
 });
 
+test('S10: the retired code-graph nudge text is charged to code_graph, whichever hook delivered it', () => {
+  const nudge = '[code-graph] this repo has an index; ask it before you search by hand.';
+  assert.equal(attribute(null, nudge), 'code_graph');
+  assert.equal(attribute('read-cap.mjs', nudge), 'code_graph', 'its marker wins over the hook that carried it');
+  assert.equal(attribute(null, '[code-index] Search first: node x'), 'code_index', 'the current code-index text is not taken for it');
+  assert.deepEqual(attributeLines(null, nudge, 10), [['code_graph', 10]]);
+});
+
 const scanOf = (injections) => ({
   sessions: new Map([['s1', { proj: 'projA', mainUnits: 50, subUnits: 50 }]]), injections,
   totalUnits: 100, files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [],
