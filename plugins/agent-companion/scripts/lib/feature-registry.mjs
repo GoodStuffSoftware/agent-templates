@@ -207,8 +207,8 @@ export const REGISTRY = [
     hooks: ['plan-meter-sample.mjs'], guards: [], cost: 'inject', saving: hold('allowance overrun per budgeted worker, held-out vs control'), benefit: null },
   { id: 'api_budget', class: T, options: ['api_*'], hooks: [], guards: [], cost: 'none',
     saving: est('plan units displaced by API-routed reviews (plan-equivalent units of the same risk tier)', 'api_budget'), benefit: null },
-  // Infrastructure: a backup; injects nothing.
-  { id: 'memory_vault', class: T, options: ['memory_vault', 'memory_doctor', 'memory_archive_prefixes', 'memory_budget_tokens'], hooks: [], guards: [], cost: 'none', infrastructure: true,
+  // Infrastructure: a backup, plus the memory search CLI's options; injects nothing.
+  { id: 'memory_vault', class: T, options: ['memory_vault', 'memory_doctor', 'memory_archive_prefixes', 'memory_budget_tokens', 'memory_search*'], hooks: [], guards: [], cost: 'none', infrastructure: true,
     saving: none('memory kept lean'), benefit: null },
   // Infrastructure: maintainer reports; no prompt text.
   { id: 'daily_ops', class: T, options: ['daily_checkup', 'decision_register'], hooks: [], guards: [], cost: 'none', infrastructure: true,
