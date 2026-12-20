@@ -450,6 +450,7 @@ export function handoffOf({ rows, fromMs, toMs }) {
     else if (r.action === 'deny') c.hardDenies += 1;
     else if (r.action === 'end-block') c.endBlocks += 1;
     else if (r.action === 'return') c.continuations += 1;
+    else if (r.action === 'end') continue; // 0.36.23: the end row of a stopped worker (tokens at its end) is no new limit crossing
     const hard = r.limit === 'hard' && typeof r.limit_tokens === 'number' && r.limit_tokens > 0 ? r.limit_tokens : 150000;
     if (typeof r.tokens === 'number' && r.tokens > hard) over.add(nonEmpty(r.agent_id) || `${r.session_id}|${r.at}`);
   }
