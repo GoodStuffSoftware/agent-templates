@@ -93,6 +93,23 @@ T('outline lists symbols of a file', () => {
   assert.ok(!/UserService/.test(one.stdout));
 });
 
+T('outline --symbol prints the source lines of the match; without it nothing but symbols', () => {
+  const one = cli(['outline', 'src/users.js', '--symbol', 'fetchUserRecord']);
+  const lines = one.stdout.split('\n');
+  const at = lines.findIndex((l) => /^function fetchUserRecord 1-3/.test(l));
+  assert.ok(at > 0, one.stdout);
+  assert.deepEqual(lines.slice(at + 1, at + 4), ['export function fetchUserRecord(id) {', '  return lookupTable[id];', '}']);
+  const all = cli(['outline', 'src/users.js']).stdout;
+  assert.ok(!all.includes('return lookupTable'), 'the plain outline prints no source');
+  const j = JSON.parse(cli(['outline', 'src/users.js', '--symbol', 'fetchUserRecord', '--json']).stdout);
+  assert.equal(j.symbols[0].source, 'export function fetchUserRecord(id) {\n  return lookupTable[id];\n}');
+  assert.equal(j.symbols[0].clipped, false);
+  const pj = JSON.parse(cli(['outline', 'src/users.js', '--json']).stdout);
+  assert.ok(pj.symbols.every((x) => !('source' in x) && !('clipped' in x)));
+  const none = cli(['outline', 'src/users.js', '--symbol', 'fetchUser']);
+  assert.match(none.stdout, /no symbol matches that name in src\/users\.js\nnearest: fetchUserRecord/);
+});
+
 const b64 = (s) => Buffer.from(s, 'utf8').toString('base64');
 const realGrep = (cmd) => spawnSync('bash', ['-c', cmd], { cwd: repo, windowsHide: true });
 
