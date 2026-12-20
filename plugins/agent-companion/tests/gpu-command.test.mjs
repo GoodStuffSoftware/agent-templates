@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { gpuCommand, textUsesCard, scriptUsesCard, gpuOffInText, LIMITS } from '../scripts/lib/gpu-command.mjs';
 import { classifyCommand, gateDecision, wordsOf, gpuNote } from '../hooks/lib/resource-gate.mjs';
+import { queueFreeEnv } from './helpers.mjs';
 
 const norm = (p) => String(p).replace(/\\/g, '/').replace(/^[A-Za-z]:/, '');
 function fakeFs(files = {}) {
@@ -141,7 +142,7 @@ test('gpu: at most LIMITS.files files are read', () => {
 });
 
 test('gate: a matching command is wrapped as class gpu with the gpu slot; the text says why, the wait and the off switches', async () => {
-  const d = await gateDecision('python train.py', { cwd: CWD, mode: 'rewrite', ...fs });
+  const d = await gateDecision('python train.py', { cwd: CWD, env: queueFreeEnv(), mode: 'rewrite', ...fs });
   assert.equal(d.action, 'rewrite');
   assert.deepEqual(d.classes, ['gpu']);
   assert.match(d.command, /run --class gpu --label gpu --shell bash -- 'python train\.py'/);
@@ -150,28 +151,28 @@ test('gate: a matching command is wrapped as class gpu with the gpu slot; the te
   assert.match(d.text, /waits while someone else is using the card/);
   assert.match(d.text, /--device cpu/);
   assert.match(d.text, /CUDA_VISIBLE_DEVICES to empty or -1/);
-  const hint = await gateDecision('python train.py', { cwd: CWD, mode: 'hint', ...fs });
+  const hint = await gateDecision('python train.py', { cwd: CWD, env: queueFreeEnv(), mode: 'hint', ...fs });
   assert.match(hint.text, /graphics card/);
-  const ps = await gateDecision('python train.py', { cwd: CWD, mode: 'rewrite', shell: 'powershell', ...fs });
+  const ps = await gateDecision('python train.py', { cwd: CWD, env: queueFreeEnv(), mode: 'rewrite', shell: 'powershell', ...fs });
   assert.match(ps.command, /--class gpu --label gpu --shell powershell/);
   assert.match(gpuNote('x'), /GPU job/);
 });
 
 test('gate: a command heavy for another reason keeps its class and also gets the gpu slot', async () => {
-  const d = await gateDecision('npm run test:e2e && python train.py', { cwd: CWD, mode: 'rewrite', ...fs });
+  const d = await gateDecision('npm run test:e2e && python train.py', { cwd: CWD, env: queueFreeEnv(), mode: 'rewrite', ...fs });
   assert.equal(d.action, 'rewrite');
   assert.match(d.command, /run --class e2e --resource gpu --label e2e --shell bash/);
-  const b = await gateDecision('bash -c "python train.py --device cuda"', { cwd: CWD, mode: 'rewrite', ...fs });
+  const b = await gateDecision('bash -c "python train.py --device cuda"', { cwd: CWD, env: queueFreeEnv(), mode: 'rewrite', ...fs });
   assert.deepEqual(b.classes, ['gpu']);
 });
 
 test('gate: a command already under the queue is not wrapped again; off switches and non-matches pass untouched', async () => {
   const q = "node 'C:/Users/me/.claude/agent-companion/bin/resource-queue.mjs' run --class gpu --label gpu --shell bash -- 'python train.py'";
-  const d = await gateDecision(q, { cwd: CWD, mode: 'rewrite', ...fs });
+  const d = await gateDecision(q, { cwd: CWD, env: queueFreeEnv(), mode: 'rewrite', ...fs });
   assert.equal(d.action, 'none');
   assert.equal(d.queued, true);
   for (const c of ['CUDA_VISIBLE_DEVICES=-1 python train.py', 'python train.py --device cpu', 'python check.py', 'pip install torch', 'RESOURCE_QUEUE=0 python train.py']) {
-    assert.equal((await gateDecision(c, { cwd: CWD, mode: 'rewrite', ...fs })).action, 'none', c);
+    assert.equal((await gateDecision(c, { cwd: CWD, env: queueFreeEnv(), mode: 'rewrite', ...fs })).action, 'none', c);
   }
 });
 
