@@ -894,7 +894,7 @@ export function checkupOptions() {
   return {
     // One account (no claude_accounts): its limit by weeklyLimitAt (the option weekly_limit_units, else its fitted figure, else 100 x the shipped
     // units per 1%). With the list set, the day total is across accounts and stays the option or the shipped figure; each account's week has its own.
-    limit: weeklyLimitAt(accounts.length ? { account: null, accounts: [] } : { accounts }).limit,
+    limit: weeklyLimitAt(accounts.length ? { account: null, plan: null, accounts: [] } : { accounts }).limit,
     target: target > 0 ? target : DEFAULT_PACE_PCT,
     ...(accounts.length ? { accounts, history: accountHistory() } : {}), // option claude_accounts; unset = the single week above
   };
