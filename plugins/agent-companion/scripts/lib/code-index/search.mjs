@@ -1053,7 +1053,7 @@ const shownSig = (s) => (s.length > SHOWN_SIG_CHARS ? s.slice(0, SHOWN_SIG_CHARS
 const shownSnippet = (s) => (s.length > SHOWN_SNIPPET_CHARS ? s.slice(0, SHOWN_SNIPPET_CHARS - 3) + '...' : s);
 
 /** The "more:" line: places the reply does not list. `skip` holds repo/path (and line) keys already shown. */
-function moreLine(e, multiRepo, skip) {
+function moreLine(e, multiRepo, skip, maxLen = Infinity) {
   const CAPS = { defs: MORE_DEFS, tests: MORE_TESTS, docs: MORE_DOCS };
   if (!e) return '';
   const at = (p) => (multiRepo ? p.repo + ':' : '') + p.path + (p.line ? ':' + p.line : '');
@@ -1067,6 +1067,8 @@ function moreLine(e, multiRepo, skip) {
     const rest = items.length - cap + g.n;
     parts.push(`${k} ${items.slice(0, cap).map(at).join(', ')}${rest > 0 ? `, +${rest}` : ''}`);
   }
+  // No room: leave out whole groups from the end until the line fits; the line is dropped when not even the first fits.
+  while (parts.length && `more: ${parts.join('; ')}`.length > maxLen) parts.pop();
   return parts.length ? `more: ${parts.join('; ')}` : '';
 }
 
@@ -1158,13 +1160,15 @@ export function formatSearch(result, opts = {}) {
     shown++;
   }
   for (const h of hits.slice(0, shown)) skip.add(`${h.repo}\u0000${h.path}`);
-  const more = moreLine(result.elsewhere, result.multiRepo, skip);
   const ambiguousOnly = result.ambiguous && result.offset === 0;
   // The candidate list is cut at MAX_AMBIGUOUS: the rest of the page (and the hits after it) are one cursor away, at the first candidate not listed.
   const ambShown = ambiguousOnly ? result.ambiguous.candidates.length : 0;
   const ambMore = ambiguousOnly && (result.has_more || result.ambiguous.count > ambShown || (result.total ?? 0) > ambShown);
   const ambCursor = ambMore ? makeCursor(result.queryHash, result.offset + ambShown, result.snapshot) : null;
   const t = ambiguousOnly ? { more: ambMore, cursor: ambCursor, line: ambMore ? `has_more: yes cursor=${ambCursor}` : 'has_more: no' } : tailFor(shown);
+  // The line goes in only where it fits: the reserve above is an estimate, so the room is measured on the finished reply (a newline joins it).
+  const bare = [...head, ...lines, ...body, t.line].join('\n');
+  const more = moreLine(result.elsewhere, result.multiRepo, skip, budget - bare.length - 1);
   const text = [...head, ...lines, ...body, ...(more ? [more] : []), t.line].join('\n');
   return { text, shown: ambiguousOnly ? 0 : shown, has_more: t.more, cursor: t.cursor };
 }

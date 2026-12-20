@@ -96,3 +96,25 @@ test('a test or doc match the reply already lists is not repeated; other kinds a
     } finally { closeDb(db); }
   } finally { fx.cleanup(); }
 });
+
+test('a tight budget never lets the more: line push the reply over it', { skip }, () => {
+  const fx = makeFixture();
+  try {
+    const dir = store(fx, { name: 'tightHandler', defs: 14, text: [['tests/test_tight.py', 'assert tightHandler(1) == 1'], ['docs/guide.md', 'Call tightHandler first.']] });
+    const db = openSearchDb();
+    try {
+      const r = search(db, 'tightHandler', { kind: 'any', cwd: dir });
+      let withLine = 0;
+      let without = 0;
+      for (let tokens = 60; tokens <= 300; tokens += 2) {
+        const budget = Math.max(200, Math.floor(tokens * 2.4));
+        const text = formatSearch(r, { budgetTokens: tokens }).text;
+        const rest = text.split('\n').filter((l) => !l.startsWith('more: ')).join('\n');
+        if (/^more: /m.test(text)) withLine++; else without++;
+        // the candidate list is never cut, so the reply can pass a tiny budget by itself; the more: line must not be what does it
+        if (rest.length <= budget) assert.ok(text.length <= budget, `${tokens} tokens: ${text.length} chars past ${budget}`);
+      }
+      assert.ok(withLine > 0 && without > 0, 'the line is there when there is room and left out when there is none');
+    } finally { closeDb(db); }
+  } finally { fx.cleanup(); }
+});
