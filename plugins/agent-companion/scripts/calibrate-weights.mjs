@@ -779,6 +779,9 @@ export function weightVerdict(m, curWeight, windows) {
   if (m.held) return { apply: false, reason: `held: ${m.held}; the value in force stays` };
   if (!Array.isArray(m.interval)) return { apply: false, reason: `no reliable range: ${windows} windows (need ${MIN_RANGE_WINDOWS})` };
   if (!(r2(m.weight) > 0)) return { apply: false, reason: 'the fitted weight is at or below zero' };
+  // A weight pinned to the search's upper bound, or a range that collapsed to a point, is a failed fit, not a measurement.
+  if (r2(m.weight) >= WEIGHT_MAX) return { apply: false, reason: `the fitted weight sits on the fit's upper bound (${WEIGHT_MAX}); the value in force stays` };
+  if (!(m.interval[1] - m.interval[0] > 1e-9)) return { apply: false, reason: `the range collapsed to a single point (${r2(m.interval[0])}); the value in force stays` };
   if (curWeight === null || excludes(m.interval, curWeight)) return { apply: true, reason: curWeight === null ? 'no value in force' : `the range [${r2(m.interval[0])}, ${r2(m.interval[1])}] over ${windows} windows leaves out the value in force (${curWeight})` };
   return { apply: false, reason: `the value in force (${curWeight}) fits the data: it lies inside the range [${r2(m.interval[0])}, ${r2(m.interval[1])}]` };
 }

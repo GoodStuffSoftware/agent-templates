@@ -311,6 +311,7 @@ test('the session budget and the allowance note use the current account\'s rate 
     write(appConfig(fx), JSON.stringify({ lastKnownAccountUuid: B }));
     assert.equal(weeklyPlanUnits(), 1430);
     assert.equal(weeklyLimitUnits(14.3), 1430);
+    assert.equal(weeklyLimitUnits(), 1430, 'no rate given: the account\'s measured limit, as everywhere else (not the default week)');
     assert.match(budgetNoticeText(143), /\(~10% of a ~1,430-unit week, at 14\.3 units = 1% \(account bbbbbbbb, measured 2026-11-20\)\)\./);
     assert.match(allowanceNoteText({ pct: 3, alias: 'sonnet', effort: 'high', root: '/p', agentId: 'ag' }), /Allowance: 3% of the weekly limit \(42\.9 units at 14\.3 per 1%, account rate\), /);
     write(appConfig(fx), JSON.stringify({ lastKnownAccountUuid: A }));

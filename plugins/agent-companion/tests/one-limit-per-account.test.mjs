@@ -268,3 +268,15 @@ test('nothing configured: the default figure, the old texts, no note, no per-acc
     assert.equal(rec.pct.total, r2((U / 2860) * 100));
   } finally { s.cleanup(); }
 });
+
+test('with a claude_accounts list the checkup day total is the option or the shipped figure, never a plan figure picked up from the latest meter sample', () => {
+  const s = scene({ entry: {}, plan: 40 });
+  try {
+    write(join(s.fx.stateDir, 'state', 'plan-meter-samples.jsonl'), `${JSON.stringify({ ts: '2026-12-10T10:00:00Z', weekly_pct: 10, plan: 'Max' })}\n`);
+    assert.equal(weeklyLimitAt({ account: null, accounts: [] }).source, 'plan', 'the plan figure is reachable through the latest sample');
+    const o = checkupOptions();
+    assert.ok(o.accounts && o.accounts.length, 'a list is set');
+    assert.equal(o.limit, weeklyLimitAt({ account: null, plan: null, accounts: [] }).limit);
+    assert.equal(weeklyLimitAt({ account: null, plan: null, accounts: [] }).source, 'default');
+  } finally { s.cleanup(); }
+});
