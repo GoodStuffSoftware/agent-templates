@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.23",
+  "version": "0.36.24",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -1439,6 +1439,12 @@
       "type": "boolean",
       "title": "Worker handoff: the plugin writes the record",
       "description": "On (default): when a subagent first crosses its hand-off line the hook itself writes <agent>-<id>-auto-handoff.md next to the directory its brief names for outputs (state dir otherwise): the brief verbatim, git state (branch, HEAD, pushed or not, commits ahead of origin/main, diff --stat, uncommitted files), files edited, test and CI commands with their last result, the last assistant messages, and an empty Next steps section. The worker is told to Read the record, then Edit it to add at most 10 lines of next steps (and findings, when the brief names no deliverable file) and return DONE: partial, handoff at <path>; when the brief names one deliverable file, the notice names it too. The lead notice names the same path. Capped at 12 KB; token-shaped values are redacted. Off: the worker writes its own handoff file as in 0.31.66. Only used while subagent_handoff_limits is on.",
+      "default": true
+    },
+    "subagent_handoff_trial": {
+      "type": "boolean",
+      "title": "Worker handoff: list files read and changed",
+      "description": "Trial. On (default): the automatic handoff record lists, per file, the line ranges the worker read (Read ranges, Grep, shell reads such as cat, head, tail, sed -n, Get-Content) and the lines or edits it changed (edit tools and shell edits such as sed -i, redirects, tee, git apply, Set-Content), so the next worker re-reads less. About 2 KB of the 12 KB record. Off = the record lists only the paths of edited files, as in 0.36.23. Needs subagent_auto_handoff.",
       "default": true
     },
     "subagent_context_notice_repeat_tokens": {

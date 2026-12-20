@@ -17,7 +17,7 @@ const skip = sqliteAvailable() ? false : 'node:sqlite with FTS5 not available';
 
 // ---- synthetic store ----
 
-function seed(fx) {
+function seed(fx, opts = {}) {
   const root = fx.dir;
   const db = openCodeDb({ attachTranscripts: true });
   const now = Date.now();
@@ -117,14 +117,40 @@ function seed(fx) {
   addEntry('aaaaaaaa-0001', 'u2', Date.parse('2026-02-01T10:05:00Z'), 'assistant', 'the retry backoff now doubles up to a cap');
   addEntry('bbbbbbbb-0002', 'u3', Date.parse('2026-02-02T09:00:00Z'), 'user', 'retry backoff question for the beta service');
 
+  if (opts.big) {
+    // src/big.py: a 300-line function, ten 3000-character lines, two methods named run, two long functions named twin
+    const rows = [];
+    rows.push('def long_one():');
+    for (let n = 2; n <= 300; n++) rows.push('    x = ' + n);
+    for (let n = 301; n <= 310; n++) rows.push('    # ' + 'w'.repeat(3000));
+    rows.push('class P:', '    def run(self): pass', 'class Q:', '    def run(self): pass');
+    rows.push('def twin():');
+    for (let n = 316; n <= 464; n++) rows.push('    t = ' + n);
+    rows.push('class Holder:');
+    rows.push('    def twin(self):');
+    for (let n = 467; n <= 614; n++) rows.push('        u = ' + n);
+    const bigSrc = rows.join('\n') + '\n';
+    const cb = content('oid-big', 'python', bigSrc);
+    files.big = place(A.view, A.dir, 'src/big.py', cb, bigSrc);
+    symbol(cb, 0, null, 'long_one', 'long_one', 'function', 'def long_one()', 1, 300);
+    symbol(cb, 1, null, 'wide', 'wide', 'function', 'def wide()', 301, 310);
+    symbol(cb, 2, null, 'P', 'P', 'class', 'class P', 311, 312);
+    symbol(cb, 3, 2, 'run', 'P.run', 'method', 'def run(self)', 312, 312);
+    symbol(cb, 4, null, 'Q', 'Q', 'class', 'class Q', 313, 314);
+    symbol(cb, 5, 4, 'run', 'Q.run', 'method', 'def run(self)', 314, 314);
+    symbol(cb, 6, null, 'twin', 'twin', 'function', 'def twin()', 315, 464);
+    symbol(cb, 7, null, 'Holder', 'Holder', 'class', 'class Holder', 465, 614);
+    symbol(cb, 8, 7, 'twin', 'Holder.twin', 'method', 'def twin(self)', 466, 614);
+    ins.cFts.run(cb, tokenString('long_one wide twin'));
+  }
   closeDb(db);
   return { root, A, B, wtDir, files };
 }
 
-function withStore(fn) {
+function withStore(fn, opts = {}) {
   const fx = makeFixture();
   try {
-    const s = seed(fx);
+    const s = seed(fx, opts);
     const db = openSearchDb();
     try { return fn({ db, fx, ...s }); } finally { closeDb(db); }
   } finally { fx.cleanup(); }
@@ -532,6 +558,80 @@ test('outline lists a file\'s symbols with nesting and filters by symbol', { ski
   assert.equal(outline(s.db, 'src/none.py', { cwd: here(s).cwd }).ok, false);
   assert.equal(outline(s.db, 'src/users.py', { cwd: join(s.root, 'nowhere') }).ok, false);
 }));
+
+// ---- outline --symbol prints the source ----
+
+test('outline --symbol prints the match header, then its source lines', { skip }, () => withStore((s) => {
+  const o = outline(s.db, 'src/users.py', { cwd: here(s).cwd, symbol: 'getUser' });
+  assert.equal(o.symbols[0].source, '    def getUser(self, uid):\n        return load_record(uid)');
+  assert.equal(o.symbols[0].clipped, false);
+  const lines = formatOutline(o).split('\n');
+  const at = lines.findIndex((l) => /^  method getUser 2-3/.test(l));
+  assert.ok(at > 0);
+  assert.deepEqual(lines.slice(at + 1), ['    def getUser(self, uid):', '        return load_record(uid)']);
+}));
+
+test('outline without --symbol is unchanged: no source, no extra fields', { skip }, () => withStore((s) => {
+  const o = outline(s.db, 'src/users.py', { cwd: here(s).cwd });
+  assert.ok(o.symbols.every((x) => !('source' in x) && !('clipped' in x)));
+  assert.deepEqual(formatOutline(o).split('\n').slice(1), ['src/users.py', 'class UserService 1-6 sig: class UserService', '  method getUser 2-3 sig: def getUser(self, uid)', 'function parse_user_name 5-6 sig: def parse_user_name(raw)']);
+  assert.ok(!('stale' in o) && !('nearest' in o));
+}));
+
+test('outline --symbol cuts at 200 lines and says how to read the rest', { skip }, () => withStore((s) => {
+  const o = outline(s.db, 'src/big.py', { cwd: here(s).cwd, symbol: 'long_one' });
+  assert.equal(o.symbols[0].source.split('\n').length, 200);
+  assert.equal(o.symbols[0].clipped, true);
+  const t = formatOutline(o);
+  assert.match(t, /\[cut: lines 1-200 of 1-300 shown \(limit 200 lines, 16 KB per call\); rest: Read src\/big\.py offset=201 limit=100\]/);
+  assert.ok(t.includes('    x = 200\n[cut') && !t.includes('x = 201'));
+}, { big: true }));
+
+test('outline --symbol cuts at 16 KB and names the lines shown', { skip }, () => withStore((s) => {
+  const o = outline(s.db, 'src/big.py', { cwd: here(s).cwd, symbol: 'wide' });
+  const m = o.symbols[0];
+  assert.equal(m.clipped, true);
+  assert.ok(Buffer.byteLength(m.source, 'utf8') <= 16 * 1024);
+  assert.equal(m.shownTo, 300 + m.source.split('\n').length);
+  assert.match(formatOutline(o), new RegExp('\\[cut: lines 301-' + m.shownTo + ' of 301-310 shown .*Read src/big\\.py offset=' + (m.shownTo + 1) + ' limit=' + (310 - m.shownTo) + '\\]'));
+}, { big: true }));
+
+test('outline --symbol with several matches prints each until the shared cap', { skip }, () => withStore((s) => {
+  const two = outline(s.db, 'src/big.py', { cwd: here(s).cwd, symbol: 'run' });
+  assert.deepEqual(two.symbols.map((x) => [x.qual, x.source, x.clipped]), [['P.run', '    def run(self): pass', false], ['Q.run', '    def run(self): pass', false]]);
+  const twin = outline(s.db, 'src/big.py', { cwd: here(s).cwd, symbol: 'twin' });
+  assert.equal(twin.symbols.length, 2);
+  assert.equal(twin.symbols[0].source.split('\n').length, 150);
+  assert.equal(twin.symbols[0].clipped, false);
+  assert.equal(twin.symbols[1].source.split('\n').length, 50);
+  assert.equal(twin.symbols[1].clipped, true);
+  assert.match(formatOutline(twin), /\[cut: lines 466-515 of 466-614 shown .*offset=516 limit=99\]/);
+}, { big: true }));
+
+test('outline --symbol prints no source for a file changed since it was indexed', { skip }, () => withStore((s) => {
+  writeFileSync(join(s.A.dir, 'src', 'users.py'), 'class UserService:\n    def getUser(self, uid):\n        return other(uid)\n\ndef parse_user_name(raw):\n    return raw.strip()\n# edited\n');
+  const o = outline(s.db, 'src/users.py', { cwd: here(s).cwd, symbol: 'getUser' });
+  assert.equal(o.stale, true);
+  assert.equal(o.symbols[0].source, null);
+  const t = formatOutline(o);
+  assert.ok(!t.includes('return other'));
+  assert.match(t, /source not shown: src\/users\.py changed since it was indexed, so the index is stale for this file\..*Read src\/users\.py offset=2 limit=2/);
+}));
+
+test('outline --symbol with no match says so and lists the nearest names', { skip }, () => withStore((s) => {
+  const o = outline(s.db, 'src/users.py', { cwd: here(s).cwd, symbol: 'parse_user' });
+  assert.equal(o.symbols.length, 0);
+  assert.deepEqual(o.nearest, ['parse_user_name']);
+  assert.match(formatOutline(o), /no symbol matches that name in src\/users\.py\nnearest: parse_user_name$/);
+  const far = outline(s.db, 'src/users.py', { cwd: here(s).cwd, symbol: 'zzz' });
+  assert.match(formatOutline(far), /symbols here: UserService, getUser, parse_user_name$/);
+}));
+
+test('outline --symbol --json carries source and clipped per match', { skip }, () => withStore((s) => {
+  const o = JSON.parse(JSON.stringify(outline(s.db, 'src/big.py', { cwd: here(s).cwd, symbol: 'long_one' })));
+  assert.equal(o.symbols[0].clipped, true);
+  assert.equal(o.symbols[0].source.split('\n').length, 200);
+}, { big: true }));
 
 // ---- read-only ----
 

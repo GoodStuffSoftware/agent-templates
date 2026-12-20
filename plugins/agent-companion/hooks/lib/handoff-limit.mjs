@@ -346,9 +346,14 @@ function checkSegment(words) {
 // null when the whole command is plain git add, commit, push, status, diff or log (a leading `cd <path>` is a no-op and passes), joined by &&, ||, ; or
 // newlines, with only the options allowed per verb (FLAGS above); otherwise the reason it was refused. Any pipe, redirect, background &, command
 // substitution or backtick is refused; a commit message is one quoted literal, a quoted-delimiter heredoc in the one anchored shape, or -F <handoff .md>.
-export function gitCheck(command) {
+// 0.36.24: `shell` is 'powershell' for the PowerShell tool. Windows PowerShell 5.1 ends a string at the curly quotes U+2018 to U+201E and splits
+// an argument at U+00A0, U+0085, U+1680, U+2000-200A, U+2028, U+2029, U+202F, U+205F and U+3000, which scan() (ASCII only) cannot see, so a PowerShell
+// command with any character outside printable ASCII, tab, CR and LF is refused. Bash is unchanged.
+export const PS_NON_ASCII = /[^\x20-\x7E\t\r\n]/;
+export function gitCheck(command, shell = 'bash') {
   if (typeof command !== 'string' || !command.trim()) return 'empty command';
   if (command.length > 20000) return 'the command is too long';
+  if (shell === 'powershell' && PS_NON_ASCII.test(command)) return 'PowerShell reads some non-ASCII characters as quotes or spaces. Use plain ASCII, run it in Bash, or write the text into your record or deliverable with Write or Edit.';
   let s = command;
   const h = HEREDOC.exec(command);
   if (h) {
@@ -368,7 +373,7 @@ export function refusal(p) {
   const name = String((p && p.tool_name) || '');
   const input = (p && p.tool_input && typeof p.tool_input === 'object') ? p.tool_input : {};
   if (name === 'Write' || name === 'Edit' || name === 'MultiEdit' || name === 'Read') return isHandoffPath(input.file_path) ? null : 'not a handoff .md file';
-  if (name === 'Bash' || name === 'PowerShell') return gitCheck(input.command);
+  if (name === 'Bash' || name === 'PowerShell') return gitCheck(input.command, name === 'PowerShell' ? 'powershell' : 'bash');
   return 'not allowed';
 }
 export const allowedAtHard = (p) => refusal(p) === null;
