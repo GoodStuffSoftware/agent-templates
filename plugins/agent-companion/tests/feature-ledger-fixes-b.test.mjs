@@ -181,8 +181,8 @@ test('S9: a handed-over held notice is charged to notice_hold in full; the line 
   assert.deepEqual(attributeLines('runaway-notice.mjs', 'plain one\nplain two', 10).map(([f]) => f), ['runaway']);
 });
 
-test('L5d: keep_warm, read_budget "outline of" and artifact_watch text carry their own markers', () => {
+test('L5d: keep_warm, read_dedupe "outline of" and artifact_watch text carry their own markers', () => {
   assert.equal(featureOfText('Keep-warm: the cache lapses in 4 minutes.'), 'keep_warm');
-  assert.equal(featureOfText('[agent-companion] outline of src/a.mjs (120 lines): ...'), 'read_budget');
+  assert.equal(featureOfText('[agent-companion] outline of src/a.mjs (120 lines): ...'), 'read_dedupe');
   assert.equal(featureOfText('Artifact watches may have dropped: re-open them.'), 'artifact_watch');
 });

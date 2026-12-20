@@ -127,10 +127,9 @@ export const REGISTRY = [
     cost: 'inject', saving: est('output chars kept out of context'), benefit: null },
   { id: 'read_cap', class: T, options: ['read_cap*'], hooks: ['read-cap.mjs'], guards: [], cost: 'inject',
     saving: est('lines kept out by capped reads minus later re-reads beyond the cap', 'read_cap'), benefit: null },
-  { id: 'read_dedupe', class: T, options: ['read_dedupe'], hooks: ['read-dedupe.mjs'], guards: [], cost: 'inject+deny',
+  // bash-read.mjs runs the same dedupe rules and the read cap on a shell read (cat, sed -n, head), and both hooks add the file outline.
+  { id: 'read_dedupe', class: T, options: ['read_dedupe'], hooks: ['read-dedupe.mjs', 'bash-read.mjs'], guards: [], cost: 'inject+deny',
     saving: est('repeat read chars avoided'), benefit: null },
-  { id: 'read_budget', class: T, options: ['read_budget*'], hooks: ['bash-read.mjs'], guards: [], cost: 'inject+deny',
-    saving: est('read lines refused at the per-file budget'), benefit: null },
   // 0.36.0 (ADR 0010, code-index plan section 2). Ship off, so holdout mode 'off' equals the option default: shippedOff marks that
   // as intended (the holdout only acts once the operator turns the feature on). The code_index hooks live inside shared hook scripts.
   { id: 'code_index', class: T, holdout: { mode: 'off', shippedOff: true },
@@ -229,6 +228,7 @@ export const RETIRED_FEATURES = [
   { id: 'status_checks', since: '0.36.18', hooks: ['chip-check.mjs', 'publish-check.mjs'] },
   { id: 'redo_alert', since: '0.36.22', hooks: [] }, // no hook of its own: its note is found by the 'third attempt at this task' text in feature-ledger-lib.mjs
   { id: 'writer_split', since: '0.36.22', hooks: [] }, // no hook of its own: its warning and line-range map are found by their text in feature-ledger-lib.mjs
+  { id: 'read_budget', since: '0.36.22', hooks: [] }, // no hook of its own (bash-read.mjs now belongs to read_dedupe): its nudge and refusal text is found by the 'read budget' marker in feature-ledger-lib.mjs
   { id: 'memory_brief', since: '0.36.22', hooks: [] }, // no hook of its own: its spawn-brief memory line is found by the [agent-companion: memory text in feature-ledger-lib.mjs
   { id: 'code_graph', since: '0.36.21', hooks: [] }, // no hook of its own: its nudge text is found by the [code-graph] marker in feature-ledger-lib.mjs
 ];

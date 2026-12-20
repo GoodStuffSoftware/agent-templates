@@ -2669,6 +2669,8 @@ export const RETIRED_OPTIONS = Object.freeze([
   'memory_brief_mode',
   'memory_brief_max_hits',
   'memory_brief_min_score',
+  'read_budget',
+  'read_budget_lines',
 ]);
 export function isRetiredOption(key) { return RETIRED_OPTIONS.includes(key); }
 

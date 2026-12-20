@@ -20,13 +20,13 @@
 // taken ("lock-timeout": the hook failed open and, for a post, a read went
 // unrecorded).
 
-import { resolve, dirname, relative } from 'node:path';
-import { statSync, readFileSync, existsSync } from 'node:fs';
-import { readStdin, opt, deny, passthrough, appendLog, writeAndExit, callerIsSubagent, pathUnder } from './lib/context.mjs';
+import { resolve } from 'node:path';
+import { statSync, readFileSync } from 'node:fs';
+import { readStdin, opt, deny, passthrough, appendLog, writeAndExit, callerIsSubagent } from './lib/context.mjs';
 import { isServedCall } from './lib/delegation.mjs';
-import { outlineKind, outlineOf, countLinesIn, OUTLINE_MAX_CHARS, inBudgetScope } from './lib/read-shell.mjs';
+import { outlineKind, outlineOf, countLinesIn, OUTLINE_MAX_CHARS } from './lib/read-shell.mjs';
 import {
-  budgetOf, READ_BUDGET_LINES_DEFAULT, OUTLINE_MIN_LINES,
+  OUTLINE_MIN_LINES,
   TELEMETRY_STREAM, agentOf, pathKeyOf, pathHash, statOf, withState, resetAgent, decide, record, invalidate, denyText, requestOf,
 } from './lib/read-dedupe.mjs';
 
@@ -125,11 +125,8 @@ try {
   }
 
   if (ev === 'pre') {
-    // Subagents only: a per-file line budget (read_budget, read_budget_lines) and an outline of a big file on its first read.
+    // Subagents only: an outline of a big file on its first read.
     const sub = callerIsSubagent(p);
-    // Same scope as the shell-read hook: the agent's own repository, and not a log or test-output file.
-    const budget = sub && opt('read_budget', true) && inBudgetScope(f, cwd, pathUnder, { existsSync }, { resolve, dirname, relative })
-      ? budgetOf(Number(opt('read_budget_lines', READ_BUDGET_LINES_DEFAULT))) : null;
     let bigLines = 0;
     let outlineText = '';
     if (sub && stat && stat.size > 4000 && stat.size <= 2 * 1024 * 1024 && outlineKind(f)) {
@@ -142,7 +139,7 @@ try {
         }
       } catch { bigLines = 0; }
     }
-    const r = withState(sid, agent, (state) => decide(state, { agent, pk, input: p.tool_input, stat, budget, bigLines }));
+    const r = withState(sid, agent, (state) => decide(state, { agent, pk, input: p.tool_input, stat, bigLines }));
     ctx.wait_ms = r.wait_ms;
     if (!r.locked) {
       row(p, ctx, 'lock-timeout'); // fail open: the read runs
@@ -155,19 +152,11 @@ try {
       passthrough();
     }
     if (value.action === 'deny') {
-      if (value.budget) {
-        row(p, ctx, 'deny', { ...value, reason: 'budget', est: 0 });
-        deny(`Read budget: you have already read ${value.have} distinct lines of ${f} (budget ${value.max}). grep -n for the symbol you need, then Read offset/limit 80. Repeat this call and it will run.`);
-      }
       row(p, ctx, 'deny', value);
       deny(denyText(value.a, value.b));
     }
     if (value.action === 'allow' && value.why) row(p, ctx, 'allow', value);
     const notes = [];
-    if (value.nudge) {
-      row(p, ctx, 'nudge', { ...value, est: 0 });
-      notes.push(`[agent-companion] read budget: you have read ${value.have} distinct lines of ${f} and this read passes ${budget.nudge}. Stop walking it in chunks: grep -n for the symbol you need, then Read offset/limit 80. New lines past ${budget.max} are denied.`);
-    }
     if (value.outline && outlineText) {
       row(p, ctx, 'outline', { ...value, est: 0 });
       notes.push(`[agent-companion] outline of ${f} (${bigLines} lines, name:line): ${outlineText}. Read offset/limit from these line numbers.`);
