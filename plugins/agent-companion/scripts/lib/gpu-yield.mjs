@@ -16,6 +16,13 @@ export const YIELD_DEFAULTS = Object.freeze({
   memHeadroomMb: 2048,
 });
 
+const PAUSE_AFTER = 2; // outside readings in a row before a pause (one reading is a blip)
+
+/** True while a running job has outside readings counted but not enough yet: the next reading decides, so it should come soon. */
+export function awaitingConfirm(state) {
+  return !!state && state.phase === 'running' && state.count >= 1 && state.count < PAUSE_AFTER;
+}
+
 export function initialYieldState() {
   return {
     phase: 'running', // running | paused | ended
@@ -89,7 +96,7 @@ export function yieldStep(state, input, cfg = {}) {
       s.count += 1;
       s.lastCountAt = now;
     }
-    if (s.count < 2) return out('none');
+    if (s.count < PAUSE_AFTER) return out('none');
     if (typeof input.jobMemMb === 'number' && input.jobMemMb < c.minJobMemMb) return out('none'); // nothing to free: the count stays
     return pause(s, now, out, `${who} is using the graphics card, so the job is paused and goes on ${span(c.quietMs)} after it stops.`, input, c);
   }

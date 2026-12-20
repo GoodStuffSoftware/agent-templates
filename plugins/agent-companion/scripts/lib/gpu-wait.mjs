@@ -3,7 +3,7 @@
 // The judging is gpu-card.mjs (outsideUser, fits, takeSample); this file only decides when to take a reading, whose processes
 // are the queue's own, and what a waiting job should be told. Nothing here throws: every error is "the card could not be read".
 
-import { readSample, takeSample, hasPair, outsideUser, fits, gpuConfig, parseReading } from './gpu-card.mjs';
+import { readSample, takeSample, hasPair, outsideUser, fits, gpuConfig, parseReading, ageOf } from './gpu-card.mjs';
 import { readTree } from './reaper.mjs';
 
 export const CARD_READ_EVERY_MS = 15_000; // a job that waits for the card takes a new reading this often, at most ...
@@ -129,7 +129,7 @@ export function makeCardGate({ dir, read, own, cfg, limitMs = CARD_READ_LIMIT_MS
         since ??= now;
         const every = now - since < CARD_FAST_WINDOW_MS ? CARD_READ_EVERY_MS : CARD_READ_SLOW_MS;
         const shared = readSample(dir);
-        const age = shared ? now - shared.cur.at : Infinity;
+        const age = shared ? ageOf(shared.cur.at, now) : Infinity; // a reading a few ms ahead of this clock counts as age 0
         if (memo && shared && memo.at === shared.cur.at && age >= 0 && age < every) return memo.v; // the same reading: the same answer
 
         let ownList = null;
@@ -164,13 +164,13 @@ export function makeCardGate({ dir, read, own, cfg, limitMs = CARD_READ_LIMIT_MS
         } else if (r.got) fails = 0;
         const sample = r.sample;
         // Good readings in a row without a use figure (one count per reading).
-        if (sample?.cur?.card && sample.cur.at !== lastCounted && now - sample.cur.at >= 0 && now - sample.cur.at <= c.maxSpanMs) {
+        if (sample?.cur?.card && sample.cur.at !== lastCounted && ageOf(sample.cur.at, now) >= 0 && ageOf(sample.cur.at, now) <= c.maxSpanMs) {
           lastCounted = sample.cur.at;
           if (outsideUser(sample, { cfg, now }) === 'unknown') noFigure += 1; else noFigure = 0;
           if (noFigure >= CARD_TRIES && !saidMemory) { saidMemory = true; say('the graphics card gives no use figure here; this job goes by free card memory alone.'); }
         }
         v = await judge(sample);
-        if (!v.wait && !v.noCard && sample && now - sample.cur.at > c.maxAgeMs) v = { wait: true, text: READING_TEXT, unreadable: true }; // never start on an old reading
+        if (!v.wait && !v.noCard && sample && ageOf(sample.cur.at, now) > c.maxAgeMs) v = { wait: true, text: READING_TEXT, unreadable: true }; // never start on an old reading
         if (v.noCard) { giveUp('this machine has no graphics card to read'); return { wait: false }; }
         if (v.unreadable) {
           if (fails >= CARD_TRIES) { giveUp('the graphics card could not be read'); return { wait: false }; }

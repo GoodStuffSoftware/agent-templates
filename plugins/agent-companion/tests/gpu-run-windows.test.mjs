@@ -66,7 +66,7 @@ test('real helper: a counter child stops while an outside program is on the card
       prev = cur;
       return sample;
     };
-    const pace = { firstMs: 100, fastMs: 100, slowMs: 100, quietMs: 600, minGapMs: 50, maxSpanMs: 600_000, maxAgeMs: 0, retryPauseMs: 100 };
+    const pace = { firstMs: 100, fastMs: 100, confirmMs: 100, slowMs: 100, quietMs: 600, minGapMs: 50, maxSpanMs: 600_000, maxAgeMs: 0, retryPauseMs: 100 };
     run = createGpuRun({
       readCard,
       ownProcesses: async () => [entry],
