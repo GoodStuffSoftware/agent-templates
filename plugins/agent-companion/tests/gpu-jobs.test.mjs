@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { gpuJobKey, noteGpuRun, gpuRecord, GPU_JOBS_FILE, splitWords } from '../scripts/lib/gpu-jobs.mjs';
 
-const DAY = 86400000;
+const DAY = 24 * 60 * 60 * 1000;
 const T0 = 5 * DAY; // injected clock, small numbers
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gpu-jobs-'));
 const key = (words, extra = {}) => gpuJobKey({ repo: 'proj', words, cwd: 'C:/work/proj', ...extra });

@@ -9,7 +9,7 @@ export const GPU_JOBS_FILE = 'gpu-jobs.json';
 export const USED_CARD_MB = 1024;
 export const KEEP_DAYS = 60;
 export const MAX_ENTRIES = 500;
-const DAY_MS = 86400000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 // ---- the key ------------------------------------------------------------
 
