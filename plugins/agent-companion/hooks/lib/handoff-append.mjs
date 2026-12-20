@@ -181,16 +181,16 @@ const CMDS = {
   echo: { text: true, opt: /^-[neE]+$/ },
   printf: { text: true },
   cat: { file: true },
-  tail: { opt: /^-\d+$/, val: { '-n': /^\+?\d+$/, '-c': D }, file: true },
+  tail: { opt: /^-\d+$/, val: { '-n': /^\+?\d+$/, '-c': D }, cnt: [0, 1], file: true },
   wc: { opt: /^-[lcw]+$/, file: true },
   sed: { opt: /^-n$/, need: '-n', pre: [/^(?:\d+|\d+,(?:\d+|\$))p$/], file: true },
   grep: { opt: /^-(?=.)[nicEFo]*(?:[ABC]\d+)?$/, val: { '-A': D, '-B': D, '-C': D }, pre: [/^[^-]/], file: true },
   ls: { opt: /^-(?:l|la)$/, file: true },
 };
 const FILTERS = { // after a reader and a pipe; none takes a file, each takes exactly one count option
-  cut: { opt: /^-c[0-9,-]+$/, val: { '-c': /^[0-9,-]+$/ }, one: true },
-  head: { opt: /^-\d+$/, val: { '-n': D }, one: true },
-  tail: { opt: /^-\d+$/, val: { '-n': D }, one: true },
+  cut: { opt: /^-c[0-9,-]+$/, val: { '-c': /^[0-9,-]+$/ }, cnt: [1, 1] },
+  head: { opt: /^-\d+$/, val: { '-n': D }, cnt: [1, 1] },
+  tail: { opt: /^-\d+$/, val: { '-n': D }, cnt: [1, 1] },
 };
 export const WRITE_SHAPES = "echo or printf with literal text, then >> <file> (or > <deliverable>); or cat >> <file> <<'EOF' with the closing EOF on its own line";
 
@@ -213,7 +213,7 @@ function args(name, spec, ws) {
   const rest = ws.slice(i).map((x) => x.v);
   const pre = spec.pre || [];
   if (spec.need && !opts.includes(spec.need)) no(`${name} needs ${spec.need}`);
-  if (spec.one && opts.length !== 1) no(`${name} behind a pipe needs exactly one count (-N, -n N, or cut -c list)`);
+  if (spec.cnt && (opts.length < spec.cnt[0] || opts.length > spec.cnt[1])) no(`${name} takes one count option, no more (behind a pipe exactly one: -N, -n N, cut -c list)`);
   if (rest.length !== pre.length + (spec.file ? 1 : 0) || pre.some((re, k) => !re.test(rest[k]))) no(`${name}: wrong shape after the options (exactly ${pre.length ? 'one script or pattern and ' : ''}one file)`);
   return rest.slice(pre.length);
 }
@@ -257,6 +257,7 @@ export function shellHandoffCheck(command, { record = null, deliverable = null }
   try {
     if (typeof command !== 'string' || !command.trim()) return 'an empty command';
     if (command.length > MAX_COMMAND) return 'the command is too long';
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(command)) return 'a control character in the command (only tab, newline and, in a heredoc body, CR)';
     if (!record && !deliverable) return 'no handoff record of this worker is known';
     let touched = false;
     for (const st of tokenize(command)) touched = judge(st, { record, deliverable }, platform) || touched;
@@ -302,10 +303,8 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
     for (const m of text.matchAll(/[.!?](?=\s)|\n/g)) cuts.push(m.index + 1);
     const folderNear = (at, cue) => { // the one absolute folder named in the sentence holding `at` and the one before it
       const k = cuts.findLastIndex((c) => c <= at);
-      let j = k - 1;
-      while (j > 0 && !text.slice(cuts[j], cuts[j + 1]).trim()) j -= 1;
       const found = new Map();
-      for (const f of text.slice(cuts[Math.max(j, 0)], cuts[k + 1] ?? text.length).matchAll(PATH_G)) {
+      for (const f of text.slice(cuts[Math.max(k - 1, 0)], cuts[k + 1] ?? text.length).matchAll(PATH_G)) {
         let p = f[0].replace(TRIM_TAIL, '').replace(/[\\/]+$/, '');
         if (/\.[A-Za-z0-9]+$/.test(p)) { if (!cue) continue; p = p.replace(/[\\/][^\\/]*$/, ''); }
         if (pathKey(p, platform, true)) found.set(pathKey(p, platform, true), p);

@@ -395,6 +395,119 @@ test('brief and command together: the deliverable is the one file a write passes
   refuses('echo x >> C:/work/in/build-plan.md', /neither/, 'win32', { record: R, deliverable: del });
 });
 
+// --- Attacks: each must be refused, with a reason that says what to change ----------------------------------------------------
+const ch = (n) => String.fromCharCode(n);
+
+test('filters: exactly one count option; tail as a reader at most one; grep options combine only with a count at the end', () => {
+  for (const c of ['cat {R} | head -1 -n 2', 'cat {R} | head -n 1 -n 2', 'cat {R} | cut -c1-5 -c2', 'cat {R} | cut -c1 -c 2', 'cat {R} | cut', 'cat {R} | tail', 'cat {R} | tail -n 2 -n 3', 'cat {R} | head -c 3'])
+    refuses(sub(c), /count|option/);
+  for (const c of ['tail -n 5 -n 3 {R}', 'tail -3 -n 5 {R}', 'tail -n 5 -c 3 {R}', 'tail -3 -5 {R}']) refuses(sub(c), /one count/);
+  for (const c of ['grep -nE a {R}', 'grep -nB1 a {R}', 'grep -nEB1 a {R}', 'grep -A1 -B1 a {R}']) accepts(sub(c));
+  for (const c of ['grep -B1n a {R}', 'grep -nB a {R}', 'grep -nBx a {R}', 'grep -A1B1 a {R}', 'grep -nf {R} {R}', 'grep -nr a {R}', 'grep -n a -- {R}', 'grep - a {R}']) refuses(sub(c), /option|shape/);
+});
+
+test('attack: control characters, blanks and look-alikes that are not what they look like', () => {
+  for (const n of [0, 7, 11, 12, 27, 127]) {
+    refuses(sub(`echo "a${ch(n)}b" >> {R}`), /control character/);
+    refuses(sub(`echo a >> {R}${ch(n)}`), /control character/);
+  }
+  refuses(sub('echo a >> {R}' + ch(0) + '; rm {D}'), /control character/);
+  refuses(sub('echo' + ch(160) + 'a >> {R}'), /not a command/);
+  refuses(sub('echo a >> {R}' + ch(0x3000) + '; echo b'), /neither/);
+  refuses(sub('echo a >> ' + ch(0x2018) + '{R}' + ch(0x2019)), /neither/);
+  refuses(sub('echo a ' + ch(0xff1e) + ch(0xff1e) + ' {R}; rm {D}'), /not a command/);
+  refuses(sub('echo a >> {R}' + ch(0x2028) + 'rm {D}'), /neither/);
+});
+
+test('attack: variables as options, as blanks or as nothing; special names', () => {
+  refuses(sub('F=-i; sed -n $F 1p {R}'), /option/);
+  refuses(sub('F="-i"; sed -n $F 1p {R}'), /option/);
+  refuses(sub('F=-v; printf $F x >> {R}'), /printf/);
+  refuses(sub('F=; echo hi >> {R}$F'), /variable value/);
+  refuses(sub('F=""; echo hi >> $F'), /variable value/);
+  refuses(sub('F="a b"; echo hi >> $F'), /variable value/);
+  refuses(sub('IFS=x; echo a >> {R}'), /assignment/);
+  refuses(sub('IFS=/; echo a >> {R}'), /assignment/);
+  refuses(sub('_=x; echo a >> {R}'), /assignment/);
+  refuses(sub('1=x; echo a >> {R}'), /assignment|not a command/);
+  for (const v of ['$_', '$-', '$0', '$#', '$@', '$?', '$$', '${}', '$', '"$"', '$(date)', '$((1+1))', '$[1+1]', "$'a'", '$"a"']) refuses(sub(`echo ${v} >> {R}`), /\$/);
+  refuses(sub('F=*; echo a >> {R}'), /variable value|wildcard/);
+  refuses(sub("F='{a,b}'; echo $F >> {R}"), /variable value/);
+  refuses(sub('F=a:~; echo $F >> {R}'), /variable value|home/);
+});
+
+test('attack: heredocs: two on a line, a delimiter in the body, a closing line that is not one, a body that holds commands', () => {
+  refuses(sub("cat >> {R} <<'E' <<'F'\na\nE\nb\nF"), /one heredoc per line/);
+  refuses(sub("cat >> {R} <<'E'\r\nbody\nE"), /carriage return/);
+  refuses(sub("cat >> {R} <<'E'\nbody\nE\r"), /closing line/);
+  refuses(sub("cat >> {R} <<'E'\nbody\n E"), /closing line/);
+  refuses(sub("cat >> {R} <<'E'\nbody\nE "), /closing line/);
+  refuses(sub("cat >> {R} <<'E'\nE\nrm {D}\nE"), /not a command/);
+  refuses(sub("cat >> {R} <<'E'\nbody\nE\nrm {D}"), /not a command/);
+  refuses(sub("cat >> {R} <<'E'; rm {D}\na\nE"), /not a command/);
+  refuses(sub("cat >> {R} <<'E' > {D}\na\nE"), /second redirect/);
+  refuses(sub("cat >> {R} <<'E' | cat\na\nE"), /glued|pipe/);
+  refuses(sub("cat >> {R} <<-'E'\n\tbody\n\tE"), /heredoc/);
+  refuses(sub("cat >> {R} <<\\E\nbody\nE"), /heredoc/);
+  accepts(sub("cat >> {R} <<'E'; echo b >> {R}\nbody\nE"));
+  accepts(sub("cat >> {R} <<'E'; echo \"x\ny\"\nbody\nE"));
+});
+
+test('attack: redirect forms, fd numbers, printf and echo text, sed and grep scripts', () => {
+  for (const c of ['echo a >| {D}', 'echo a >|{D}', 'echo a &>> {R}', 'echo a &> {D}', 'echo a >& {D}', 'echo a >>& {R}', 'echo a <> {R}', 'echo a 1>> {R}', 'echo a 3>> {R}', 'echo a {R}>> {D}', 'echo a >>> {R}', 'echo > > {R}', 'echo a >> >> {R}', 'echo a >> {R} <(true)', 'echo a >> {R} >(true)'])
+    refuses(sub(c), /redirect|glued|second|heredoc|\(|&/);
+  accepts(sub('echo a 1 >> {R}'));
+  for (const c of ["printf -v x a >> {R}", "printf -- a >> {R}", "printf '-v' x >> {R}"]) refuses(sub(c), /printf/);
+  accepts(sub("printf '%b' 'a\\n' >> {R}"));
+  accepts(sub("echo 'a > b' >> {R}"));
+  refuses(sub('echo a > b >> {R}'), /second redirect/);
+  refuses(sub('echo a \\> b >> {R}'), /backslash/);
+  for (const s of ["sed -n '1w {D}' {R}", "sed -n '1p;2p' {R}", "sed -n '1e' {R}", "sed -n '1!p' {R}", "sed -n '1~2p' {R}", "sed -n 1pw {R}", 'sed -ni 1p {R}', 'sed 1p {R} -i', 'sed --in-place -n 1p {R}']) refuses(sub(s));
+  for (const s of ["grep -n -- -a {R}", "grep -n -f {R} {R}", "grep -n '-a' {R}", "grep -n '' {R}", 'grep -A -1 a {R}', 'grep -m1 a {R}', 'grep -r a {R}']) refuses(sub(s));
+  accepts(sub("grep -n ' -f' {R}"));
+});
+
+test('attack: path spellings that name another file on Windows', () => {
+  const rec = { record: 'C:/x/Rec.md', deliverable: 'C:/x/Out-review.md' };
+  for (const p of ['C:/x/Rec.md.', '"C:/x/Rec.md "', '"C:/x/Rec.md:s"', '"C:/x/Rec.md::$DATA"', '"C:/x/Rec.md/"', '"C:/x/REC~1.MD"', '"/cygdrive/c/x/Rec.md"', '"//?/C:/x/Rec.md"', '"//./C:/x/Rec.md"', '"C:/x/Rec.md<"', '"C:/x/Rec.md*"', '"C:/x/sub/../Rec.md"'])
+    refuses(`echo a >> ${p}`, undefined, 'win32', rec);
+  for (const p of ['"/C/x/Rec.md"', '"/c/x/./Rec.md"', '"C:/x//REC.MD"']) accepts(`echo a >> ${p}`, 'win32', rec);
+  refuses('F="C:/x/Rec.md"; echo a >> $F.bak', /neither/, 'win32', rec);
+  refuses('F="C:/x"; echo a >> $F/Rec.md/', /neither/, 'win32', rec);
+});
+
+// --- briefDeliverable with a working folder ---------------------------------------------------------------------------------
+test('brief with { cwd, exists }: a relative name with a folder part joins cwd, only when the folder exists', () => {
+  const has = (...dirs) => ({ cwd: 'C:\\work\\w', exists: (d) => dirs.includes(d) });
+  const o = has('C:/work/w/out/sub');
+  assert.equal(briefDeliverable('Write the detail to out\\sub\\x-detail.md as you go.', 'win32', o), 'C:/work/w/out/sub/x-detail.md');
+  assert.equal(briefDeliverable('Write the plan to out/sub/x-plan.md.', 'win32', o), 'C:/work/w/out/sub/x-plan.md');
+  assert.equal(briefDeliverable('Write the plan to out/other/x-plan.md.', 'win32', o), null, 'folder missing');
+  assert.equal(briefDeliverable('Write the plan to ../x-plan.md.', 'win32', { cwd: 'C:/work/w', exists: () => true }), null);
+  assert.equal(briefDeliverable('Write the plan to out/sub/x-plan.md.', 'win32', { exists: () => true }), null, 'no cwd');
+  assert.equal(briefDeliverable('Write the plan to out/sub/x-plan.md.', 'win32'), null, 'without the third argument: as before');
+  assert.equal(briefDeliverable('Read out/sub/x-plan.md. Write the plan to out/sub/x-plan.md.', 'win32', o), null, 'the same file is an input');
+  assert.equal(briefDeliverable('Write the plan to out/sub/x-plan.md.', 'linux', { cwd: '/srv/w', exists: (d) => d === '/srv/w/out/sub' }), '/srv/w/out/sub/x-plan.md');
+  assert.equal(briefDeliverable('Write the plan to out/x-plan.md.', 'linux', { cwd: 'srv/w', exists: () => true }), null, 'cwd not absolute');
+});
+
+test('brief with { exists }: a bare name joins the one absolute folder its sentence or the one before names', () => {
+  const ex = (d) => ['C:/work/out', 'C:/work/in'].includes(d);
+  const B = (t) => briefDeliverable(t, 'win32', { exists: ex });
+  assert.equal(B('The earlier findings: C:/work/out/REVIEW-a.md (A to J; K: new). Write your findings to REVIEW-b.md in that folder as you go.'), 'C:/work/out/REVIEW-b.md');
+  assert.equal(B('Write the review to REVIEW-b.md next to C:/work/out/REVIEW-a.md.'), 'C:/work/out/REVIEW-b.md');
+  assert.equal(B('Your folder is C:/work/out. Write the plan to x-plan.md.'), 'C:/work/out/x-plan.md');
+  assert.equal(B('Write the plan to x-plan.md in C:/work/out.'), 'C:/work/out/x-plan.md');
+  assert.equal(B('Read C:/work/in/old.md. Write the review to REVIEW-b.md.'), null, 'a file is not a folder without "in that folder"');
+  assert.equal(B('Folders C:/work/out and C:/work/in. Write the plan to x-plan.md.'), null, 'two folders');
+  assert.equal(B('Write the plan to x-plan.md in C:/work/gone.'), null, 'folder missing');
+  assert.equal(B('Write the plan to x-plan.md.'), null, 'no folder named');
+  assert.equal(B('Your folder is C:/work/out.\nOther things.\nWrite the plan to x-plan.md.'), null, 'not the sentence directly before');
+  assert.equal(B('Read x-plan.md. Your folder is C:/work/out. Write the plan to x-plan.md.'), null, 'the same name is an input');
+  assert.equal(B('Write the findings to C:/work/out/a-review.md and the plan to C:/work/out/b-plan.md.'), null, 'two files');
+  assert.equal(briefDeliverable('Your folder is C:/work/out. Write the plan to x-plan.md.', 'win32'), null, 'without the third argument: as before');
+});
+
 // --- Against a real shell ---------------------------------------------------------------------------------------------------
 function findBash() {
   if (process.platform !== 'win32') return existsSync('/bin/bash') ? '/bin/bash' : null;
