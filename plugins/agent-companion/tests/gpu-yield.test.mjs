@@ -4,11 +4,11 @@ import { yieldStep, initialYieldState } from '../scripts/lib/gpu-yield.mjs';
 
 const S = 1000;
 const MIN = 60 * S;
-const CFG = { minGapMs: 5 * S, graceMs: 20 * S, quietMs: 2 * MIN };
+const CFG = { minGapMs: 5 * S, quietMs: 2 * MIN };
 const game = { pid: 7, name: 'game.exe', memMb: 9000, usePct: 80 };
 
 // A tiny driver with an injected clock.
-function rig(mode = 'pause', cfg = CFG) {
+function rig(cfg = CFG) {
   let state = initialYieldState();
   let now = 100 * S;
   const r = {
@@ -16,7 +16,7 @@ function rig(mode = 'pause', cfg = CFG) {
     get now() { return now; },
     step(outside, o = {}, dt = 5 * S) {
       now += dt;
-      const res = yieldStep(state, { now, outside, fits: true, mode, ramFreeMb: 30000, jobMemMb: 8000, jobEnded: false, ...o }, cfg);
+      const res = yieldStep(state, { now, outside, fits: true, ramFreeMb: 30000, jobMemMb: 8000, jobEnded: false, ...o }, cfg);
       state = JSON.parse(JSON.stringify(res.state)); // the state must survive a file
       return res;
     },
@@ -26,7 +26,7 @@ function rig(mode = 'pause', cfg = CFG) {
 const actions = (rs) => rs.map((r) => r.action);
 
 test('one reading with an outside program never acts; the second does (pause)', () => {
-  const r = rig('pause');
+  const r = rig();
   assert.equal(r.step(game).action, 'none');
   const second = r.step(game);
   assert.equal(second.action, 'pause');
@@ -35,15 +35,8 @@ test('one reading with an outside program never acts; the second does (pause)', 
   assert.match(second.text, /2 minutes/);
 });
 
-test('mode stop: the second reading asks the job to stop', () => {
-  const r = rig('stop');
-  assert.equal(r.step(game).action, 'none');
-  assert.equal(r.step(game).action, 'ask-stop');
-  assert.equal(r.step(game).action, 'none'); // asked once only
-});
-
 test('readings closer than minGapMs count as one', () => {
-  const r = rig('pause');
+  const r = rig();
   assert.equal(r.step(game).action, 'none');
   assert.equal(r.step(game, {}, 1 * S).action, 'none');
   assert.equal(r.step(game, {}, 1 * S).action, 'none');
@@ -51,7 +44,7 @@ test('readings closer than minGapMs count as one', () => {
 });
 
 test('a quiet reading between two outside readings starts the count again', () => {
-  const r = rig('pause');
+  const r = rig();
   r.step(game);
   r.step(null);
   assert.equal(r.step(game).action, 'none');
@@ -59,7 +52,7 @@ test('a quiet reading between two outside readings starts the count again', () =
 });
 
 test('unknown neither counts nor resets', () => {
-  const r = rig('pause');
+  const r = rig();
   r.step(game);
   assert.equal(r.step('unknown').action, 'none');
   assert.equal(r.step('unknown').action, 'none');
@@ -67,7 +60,7 @@ test('unknown neither counts nor resets', () => {
 });
 
 test('after 2 minutes of only unknown the count starts over', () => {
-  const r = rig('pause');
+  const r = rig();
   r.step(game);
   r.step('unknown');
   r.step('unknown', {}, 2 * MIN);
@@ -76,35 +69,15 @@ test('after 2 minutes of only unknown the count starts over', () => {
 });
 
 test('unknown for under 2 minutes keeps the count', () => {
-  const r = rig('pause');
+  const r = rig();
   r.step(game);
   r.step('unknown');
   r.step('unknown', {}, 100 * S);
   assert.equal(r.step(game).action, 'pause');
 });
 
-test('mode stop: the job did not end within graceMs, so it is paused, never killed', () => {
-  const r = rig('stop');
-  r.step(game);
-  r.step(game);
-  assert.equal(r.step(game, {}, 10 * S).action, 'none');
-  const late = r.step(game, {}, 10 * S);
-  assert.equal(late.action, 'pause');
-  assert.match(late.text, /did not stop in time/);
-  assert.ok(!actions([late]).includes('kill'));
-});
-
-test('mode stop: a job that ended in time is not paused', () => {
-  const r = rig('stop');
-  r.step(game);
-  r.step(game);
-  assert.equal(r.step(game, { jobEnded: true }, 10 * S).action, 'none');
-  assert.equal(r.step(game, {}, 60 * S).action, 'none');
-  assert.equal(r.state.phase, 'ended');
-});
-
-function paused(mode = 'pause') {
-  const r = rig(mode);
+function paused() {
+  const r = rig();
   r.step(game);
   r.step(game);
   assert.equal(r.state.phase, 'paused');
@@ -188,7 +161,7 @@ test('after a resume the same rules start afresh', () => {
 });
 
 test('pausedMs is kept, also while paused, and adds up over pauses', () => {
-  const r = rig('pause');
+  const r = rig();
   r.step(game);
   r.step(game); // paused at t0
   assert.equal(r.state.pausedMs, 0);
@@ -217,7 +190,7 @@ test('pausedMs is final when the job ends while paused', () => {
 });
 
 test('text: every pause, resume and each step while paused has a plain sentence', () => {
-  const r = rig('pause');
+  const r = rig();
   r.step(game);
   const p = r.step(game);
   assert.ok(p.text.length > 20);
@@ -232,13 +205,13 @@ test('text: every pause, resume and each step while paused has a plain sentence'
 });
 
 test('text: a program name without .exe, and a program as a plain string', () => {
-  const r = rig('pause');
+  const r = rig();
   r.step('shooter.exe');
   assert.match(r.step('shooter.exe').text, /^shooter is using/);
 });
 
 test('text: low memory is mentioned only while paused and only below jobMemMb + 2048', () => {
-  const r = rig('pause');
+  const r = rig();
   assert.ok(!r.step(game, { ramFreeMb: 1000 }).text.includes('memory')); // not paused yet
   const p = r.step(game, { ramFreeMb: 1000 });
   assert.match(p.text, /short of memory/);
@@ -249,16 +222,16 @@ test('text: low memory is mentioned only while paused and only below jobMemMb + 
 });
 
 test('state is a plain JSON object and a rebuilt state gives the same answers', () => {
-  const a = rig('pause');
+  const a = rig();
   a.step(game);
   const copy = JSON.parse(JSON.stringify(a.state));
-  const inp = { now: a.now + 5 * S, outside: game, fits: true, mode: 'pause', ramFreeMb: 30000, jobMemMb: 8000, jobEnded: false };
+  const inp = { now: a.now + 5 * S, outside: game, fits: true, ramFreeMb: 30000, jobMemMb: 8000, jobEnded: false };
   assert.deepEqual(yieldStep(a.state, inp, CFG), yieldStep(copy, inp, CFG));
   assert.equal(yieldStep(undefined, inp, CFG).action, 'none');
 });
 
 test('a full day: game starts, job pauses, menu, game ends, job goes on, game starts again', () => {
-  const r = rig('pause');
+  const r = rig();
   const log = [];
   const go = (label, outside, o, dt) => {
     const res = r.step(outside, o, dt);
@@ -290,4 +263,35 @@ test('a full day: game starts, job pauses, menu, game ends, job goes on, game st
   go('again', game, {}, 5 * S);
   assert.deepEqual(log, ['load:pause', 'ended:resume', 'again:pause']);
   assert.equal(r.state.phase, 'paused');
+});
+
+test('a job holding under 1024 MB of card memory is never paused; 1024 is enough', () => {
+  const r = rig();
+  for (let i = 0; i < 5; i++) assert.equal(r.step(game, { jobMemMb: 1023 }).action, 'none');
+  assert.equal(r.state.phase, 'running');
+  assert.equal(r.step(game, { jobMemMb: 1024 }).action, 'pause'); // the count was kept
+  assert.equal(r.state.phase, 'paused');
+});
+
+test('a job whose card memory is not known is paused as before', () => {
+  const r = rig();
+  r.step(game, { jobMemMb: undefined });
+  assert.equal(r.step(game, { jobMemMb: undefined }).action, 'pause');
+});
+
+test('an already paused job is not affected by the 1024 MB rule: it stays paused and resumes after the quiet time', () => {
+  const r = paused();
+  assert.equal(r.step(game, { jobMemMb: 0 }).action, 'none'); // Windows moved its memory away
+  assert.equal(r.state.phase, 'paused');
+  assert.equal(r.step(null, { jobMemMb: 0 }).action, 'none');
+  assert.equal(r.step(null, { jobMemMb: 0 }, 2 * MIN).action, 'resume');
+});
+
+test('there is no stop mode: an old mode input is ignored and the way is pausing', () => {
+  const r = rig();
+  r.step(game, { mode: 'stop' });
+  const res = r.step(game, { mode: 'stop' });
+  assert.equal(res.action, 'pause');
+  assert.ok(!('askedAt' in r.state));
+  assert.ok(!['stopping'].includes(r.state.phase));
 });

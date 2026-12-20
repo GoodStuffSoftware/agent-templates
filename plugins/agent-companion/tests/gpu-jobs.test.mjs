@@ -190,3 +190,53 @@ test('bad memory values count as no card use', () => {
   assert.equal(gpuRecord(d, 'a').usedCard, false);
   assert.equal(gpuRecord(d, 'b').usedCard, false);
 });
+
+// ---- read faults and the root ------------------------------------------------
+
+function withReadFailures(failures, fn) {
+  const real = fs.readFileSync;
+  let left = failures;
+  fs.readFileSync = function patched(file, ...rest) {
+    if (String(file).endsWith(GPU_JOBS_FILE) && left > 0) {
+      left -= 1;
+      throw Object.assign(new Error('sharing violation'), { code: 'EBUSY' });
+    }
+    return real.call(this, file, ...rest);
+  };
+  try { return fn(); } finally { fs.readFileSync = real; }
+}
+
+test('file: a read that fails for a moment is tried again, nothing is forgotten', () => {
+  const d = tmp();
+  noteGpuRun(d, 'old', { memMb: 4000, at: T0 });
+  withReadFailures(2, () => assert.equal(noteGpuRun(d, 'new', { memMb: 2000, at: T0 + 1 }), true));
+  assert.equal(gpuRecord(d, 'old').needMb, 4000);
+  assert.equal(gpuRecord(d, 'new').needMb, 2000);
+});
+
+test('file: a file that cannot be read at all is left alone: nothing written, old entries stay', () => {
+  const d = tmp();
+  noteGpuRun(d, 'old', { memMb: 4000, at: T0 });
+  const before = fs.readFileSync(path.join(d, GPU_JOBS_FILE), 'utf8');
+  withReadFailures(100, () => assert.equal(noteGpuRun(d, 'new', { memMb: 2000, at: T0 + 1 }), false));
+  assert.equal(fs.readFileSync(path.join(d, GPU_JOBS_FILE), 'utf8'), before);
+  assert.equal(gpuRecord(d, 'old').needMb, 4000);
+  assert.equal(gpuRecord(d, 'new'), null);
+});
+
+test('file: a read that always fails gives no record, and does not throw', () => {
+  const d = tmp();
+  noteGpuRun(d, 'old', { memMb: 4000, at: T0 });
+  withReadFailures(100, () => assert.equal(gpuRecord(d, 'old'), null));
+});
+
+test('key: the same job from a subfolder or another worktree gives the same key', () => {
+  const k = (words, cwd, root) => gpuJobKey({ repo: 'proj', words, cwd, root });
+  const here = k(['python', 'src/train.py'], 'C:/work/proj', 'C:/work/proj');
+  assert.equal(k(['python', 'train.py'], 'C:/work/proj/src', 'C:/work/proj'), here);
+  assert.equal(k(['python', '../src/train.py'], 'C:/work/proj/tools', 'C:/work/proj'), here);
+  assert.equal(k(['python', 'C:\\work\\proj\\src\\train.py'], 'C:/work/proj/tools', 'C:/work/proj'), here);
+  assert.equal(k(['python', 'train.py'], 'C:/work/proj-wt/src', 'C:/work/proj-wt'), here);
+  assert.notEqual(k(['python', 'train.py'], 'C:/work/proj', 'C:/work/proj'), here); // another file, not the same job
+  assert.notEqual(k(['python', 'train.py'], 'D:/other/src', 'C:/work/proj'), here); // outside the root: kept absolute
+});

@@ -3,11 +3,13 @@
 // the readings and acts on the answer. The state is a plain JSON object.
 //
 //   yieldStep(state, input, cfg) -> { state, action, text }
-//   action: 'none' | 'ask-stop' | 'pause' | 'resume'
+//   action: 'none' | 'pause' | 'resume'
+// Pausing is the only way of giving way. A job whose own card memory (input jobMemMb) is under minJobMemMb is never paused:
+// pausing it would free nothing. A job that is already paused is not affected by that.
 
 export const YIELD_DEFAULTS = Object.freeze({
   minGapMs: 5000, // two readings count only when this far apart
-  graceMs: 20000, // time to save and exit after a stop request
+  minJobMemMb: 1024, // a job holding less card memory than this is not paused (it frees nothing)
   quietMs: 120000, // quiet time before a paused job goes on
   unknownResetMs: 120000, // only unreadable this long: the count starts over
   unknownResumeMs: 30 * 60000, // only unreadable this long while paused: go on
@@ -16,12 +18,11 @@ export const YIELD_DEFAULTS = Object.freeze({
 
 export function initialYieldState() {
   return {
-    phase: 'running', // running | stopping | paused | ended
+    phase: 'running', // running | paused | ended
     count: 0, // outside readings in a row
     lastCountAt: null,
     unknownSince: null,
     program: null,
-    askedAt: null,
     pausedAt: null,
     pausedBeforeMs: 0,
     pausedMs: 0,
@@ -56,7 +57,7 @@ function memoryNote(input, c) {
 export function yieldStep(state, input, cfg = {}) {
   const c = { ...YIELD_DEFAULTS, ...cfg };
   const s = { ...initialYieldState(), ...(state || {}) };
-  const { now, outside, fits, mode, jobEnded } = input;
+  const { now, outside, fits, jobEnded } = input;
   const out = (action, text = '') => ({ state: s, action, text });
 
   if (s.phase === 'ended') return out('none');
@@ -89,22 +90,8 @@ export function yieldStep(state, input, cfg = {}) {
       s.lastCountAt = now;
     }
     if (s.count < 2) return out('none');
-    if (mode === 'stop') {
-      s.phase = 'stopping';
-      s.askedAt = now;
-      return out(
-        'ask-stop',
-        `${who} is using the graphics card, so the job is asked to save its work and stop; it starts again later.`,
-      );
-    }
+    if (typeof input.jobMemMb === 'number' && input.jobMemMb < c.minJobMemMb) return out('none'); // nothing to free: the count stays
     return pause(s, now, out, `${who} is using the graphics card, so the job is paused and goes on ${span(c.quietMs)} after it stops.`, input, c);
-  }
-
-  if (s.phase === 'stopping') {
-    if (now - s.askedAt >= c.graceMs) {
-      return pause(s, now, out, `The job did not stop in time, so it is paused instead while ${who} uses the graphics card, and goes on ${span(c.quietMs)} after it stops.`, input, c);
-    }
-    return out('none');
   }
 
   // paused
@@ -155,6 +142,5 @@ function resume(s, now, out, text) {
   s.count = 0;
   s.lastCountAt = null;
   s.unknownSince = null;
-  s.askedAt = null;
   return out('resume', text);
 }

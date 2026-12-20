@@ -116,22 +116,25 @@ const normPath = (p) => {
   return parts.join('/');
 };
 
-function relativeScript(script, cwd) {
+// The script is resolved against cwd (when it is not absolute), then named relative to root (the checkout's top folder) when
+// it lies inside it. Started from a subfolder or from another worktree of the repository, the same job gives the same name.
+function relativeScript(script, cwd, root) {
   const s = String(script).replace(/\\/g, '/');
   const isAbs = /^([a-z]:)?\//i.test(s);
-  const norm = normPath(s).toLowerCase();
-  if (!isAbs) return norm;
-  const root = cwd ? normPath(cwd).toLowerCase() : '';
-  if (root && (norm === root || norm.startsWith(root + '/'))) return norm.slice(root.length + 1);
+  const norm = normPath(isAbs || !cwd ? s : `${String(cwd).replace(/\\/g, '/')}/${s}`).toLowerCase();
+  if (!isAbs && !cwd) return norm;
+  const top = root || cwd ? normPath(root || cwd).toLowerCase() : '';
+  if (top && (norm === top || norm.startsWith(top + '/'))) return norm.slice(top.length + 1);
   return norm;
 }
 
 /**
  * A key that is the same for the same job on the next run: repository,
  * program and first script or module. Arguments after it do not matter.
+ * root = the checkout's top folder (default: cwd); a relative script is taken from cwd.
  * Null when nothing sensible can be named.
  */
-export function gpuJobKey({ repo, words, cwd } = {}) {
+export function gpuJobKey({ repo, words, cwd, root } = {}) {
   let list = typeof words === 'string' ? splitWords(words) : Array.isArray(words) ? words.map(String) : [];
   list = list.filter((w) => w !== '');
   list = unwrap(list);
@@ -155,7 +158,7 @@ export function gpuJobKey({ repo, words, cwd } = {}) {
         i += r.valued.includes(w) ? 2 : 1;
         continue;
       }
-      target = relativeScript(w, cwd);
+      target = relativeScript(w, cwd, root);
       break;
     }
   }
@@ -176,9 +179,27 @@ function cleanEntry(e) {
   return { runs: num(e.runs) ?? 0, used: nums(e.used, 3), last: nums(e.last, 2), seen };
 }
 
+const READ_TRIES = 4;
+
+/** The file's text: '' when there is none, null when it exists but cannot be read (after a few tries, e.g. a sharing error). */
+function readText(dir) {
+  for (let attempt = 0; attempt < READ_TRIES; attempt++) {
+    try {
+      return fs.readFileSync(fileOf(dir), 'utf8');
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return '';
+      if (attempt < READ_TRIES - 1) sleepMs(20 * (attempt + 1));
+    }
+  }
+  return null;
+}
+
+/** The entries; {} when the file is missing or is not JSON; null when it could not be read (never write then). */
 function readAll(dir) {
+  const text = readText(dir);
+  if (text === null) return null;
   try {
-    const data = JSON.parse(fs.readFileSync(fileOf(dir), 'utf8'));
+    const data = JSON.parse(text);
     const src = data && typeof data === 'object' && data.jobs && typeof data.jobs === 'object' && !Array.isArray(data.jobs) ? data.jobs : {};
     const jobs = {};
     for (const [k, v] of Object.entries(src)) {
@@ -231,6 +252,7 @@ export function noteGpuRun(dir, key, { memMb = 0, at = Date.now() } = {}) {
   if (!key || !dir) return false;
   const mem = num(memMb) ?? 0;
   const jobs = readAll(dir);
+  if (jobs === null) return false; // the file exists but could not be read: write nothing, or everything is forgotten
   const e = jobs[key] || { runs: 0, used: [], last: [], seen: at };
   e.runs += 1;
   e.seen = at;
@@ -245,7 +267,7 @@ export function noteGpuRun(dir, key, { memMb = 0, at = Date.now() } = {}) {
 /** {needMb, usedCard, runs}, or null when nothing is known. */
 export function gpuRecord(dir, key) {
   if (!key || !dir) return null;
-  const e = readAll(dir)[key];
+  const e = readAll(dir)?.[key];
   if (!e) return null;
   const usedCard = e.used.length > 0;
   return { needMb: usedCard ? Math.max(...e.used) : 0, usedCard, runs: e.runs };
