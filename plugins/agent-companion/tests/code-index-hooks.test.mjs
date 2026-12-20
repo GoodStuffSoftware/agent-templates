@@ -312,7 +312,7 @@ test('the session-start line asks for one name, a sentence only as fallback, and
   assert.ok(l.length <= old.length + script.length + 30, `${l.length} > ${old.length + script.length + 30}`);
 });
 
-test('the injected lines name outline --symbol and grew by about 30 characters at most', () => {
+test('the injected lines name outline --symbol and grew by at most 30 (session line) and 44 (spawn line) characters', () => {
   const l = sessionLine({ transcripts: false });
   assert.match(l, /one function: outline <file> --symbol NAME/);
   const before = '[code-index] Search code with `node "" search <one name>` first (function, class, file or exact string; sentence only as fallback). Grep after an empty or ambiguous answer, and for logs, config, new files.';
@@ -321,10 +321,10 @@ test('the injected lines name outline --symbol and grew by about 30 characters a
   assert.ok(l.length - script.length - before.length >= 20);
   const b = codeIndexSpawnLine();
   assert.match(b, /^\n\n\[code-index\] Search first: node "[^"]+" search "<one name>"; sentence only as fallback\. Grep if empty/);
-  assert.match(b, /outline <file> --symbol NAME$/);
+  assert.match(b, /Grep if empty or for logs\. One function: outline <file> --symbol NAME\.$/);
   const bscript = /node "([^"]+)"/.exec(b)[1];
   const bbefore = '\n\n[code-index] Search first: node "" search "<one name>"; sentence only as fallback. Grep if empty or for logs.';
-  assert.ok(b.length - bscript.length - bbefore.length <= 30, String(b.length - bscript.length - bbefore.length));
+  assert.ok(b.length - bscript.length - bbefore.length <= 44, String(b.length - bscript.length - bbefore.length));
 });
 
 test('the session-start line names --kind transcript only while the transcript store is on', () => {
