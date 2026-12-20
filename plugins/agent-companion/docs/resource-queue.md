@@ -122,10 +122,10 @@ A request that names the `gpu` slot also looks at the graphics card before it st
 - **What the job waits for.** No outside program, and enough free card memory: the job's `gpuMemMb` (0 = not known, then half the card) plus 1 GB to spare. The status line names the reason. These two reasons are the real ones: a waiting job with such a reason lets younger gpu jobs pass. "Reading the graphics card" and a failed try do not; the oldest gpu job looks at the card first.
 - **How often it looks.** At most one reading every 15 s in the first 5 minutes of waiting for the card, then one every 60 s, shared by every waiting job. The first use figure needs two readings at least 5 s apart. Between two readings the last answer is reused.
 - **Without a reading.** A reading that fails three times in a row, or a machine with no card, lets the job start as before, with one line saying so. If readings succeed but never give a use figure, three in a row make the job decide on free memory alone, again with one line.
+
 #### A running job gives way
 
-The same rule holds after the job has started. If a program outside the queue, a game for example, starts to use the card, the queue pauses the job: it freezes the job's own processes and writes one line to the job's stderr that names the program. When the program has been gone for a short while, the queue resumes the job and writes a second line. The job then ends with its own exit code. The program outside is never touched. Pausing frees the card memory, but that memory moves into system RAM, so the PC needs enough free RAM for it. If it does not, the pause line says so. A cancel, Ctrl-C or an error while the job is paused ends the job and resumes anything the clean-up spared, so nothing stays frozen.
-
+The same rule holds after the job has started. If a program outside the queue, a game for example, starts to use the card, the queue pauses the job: it freezes the job's own processes and writes one line to the job's stderr that names the program. When the program has been gone for a short while, the queue resumes the job and writes a second line. The job then ends with its own exit code. The program outside is never touched. Pausing frees the card memory, but that memory moves into system RAM, so the PC needs enough free RAM for it. If it does not, the pause line says so. A cancel, Ctrl-C or an error while the job is paused ends the job and resumes anything the clean-up spared, so nothing stays frozen. The time a job spends paused does not count towards its time limits.
 
 ### When the ledger fails
 
