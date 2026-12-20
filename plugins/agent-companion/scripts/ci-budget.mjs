@@ -1913,7 +1913,7 @@ function grantBoxLease(ctx, s, lo, extra = {}) {
 
 function createLease(ctx, {
   kind, units, heavy = 0, label = '', waitedMs = 0, resources = {}, ramMb = 0, limits = null, monitored = false,
-  group = '', bindPid = 0, ukey = '', key2 = '', cls = '', expCpu = null, expRamMb = 0, expDurMs = null, tid = '',
+  group = '', bindPid = 0, ukey = '', key2 = '', cls = '', expCpu = null, expRamMb = 0, expDurMs = null, tid = '', overBound = false,
 }) {
   const id = newId();
   const file = join(ctx.dir, `lease-${id}.json`);
@@ -1925,6 +1925,7 @@ function createLease(ctx, {
     id, pid: bindPid > 0 ? bindPid : ctx.pid, startedAt: t0, heartbeatAt: t0, repo: ctx.repo, worktree: ctx.worktree, kind,
     units, heavy, heavyCost: ctx.heavyCost, label, ctl: CTL_VERSION,
   };
+  if (overBound) rec.overBound = t0; // let go over capacity after the bounded wait: the other waiters see it (older records have no mark and count as normal)
   if (tid) rec.tid = tid; // the ticket this lease came from, so a control aimed at the ticket can find the lease
   // A pid-bound lease (a daemon): it lives as long as `bindPid`, whoever wrote it. The wrapper's own
   // pid is kept for the record; no heartbeat is written and none is needed.
@@ -3141,6 +3142,40 @@ function noopRunLease(req) {
   };
 }
 
+// A gap between two polls counts in full as waiting up to the larger of this many poll intervals and SLEEP_GAP_MIN_MS (a busy PC
+// can delay a poll by many seconds; that is still waiting). Only what is beyond that is the PC asleep (or the process frozen),
+// and it is left out of the bounded wait like the time a reservation holds a job.
+const SLEEP_GAP_POLLS = 4;
+const SLEEP_GAP_MIN_MS = 60_000;
+// An unexpected (not transient) error in a poll: keep the place and poll on for this long without one good poll. Then the waiters
+// run unqueued one at a time, FAIL_OPEN_GAP_MS apart, through a marker file made exclusively in the ledger folder.
+const UNEXPECTED_WAIT_MS = 300_000;
+const FAIL_OPEN_GAP_MS = 60_000;
+const FAIL_OPEN_TURN_FILE = 'failopen.turn';
+// Can a file be created in the ledger folder? (the probe is removed again)
+function folderWritable(ctx) {
+  const p = join(ctx.dir, `.probe-${newId()}`);
+  try { (ctx.writeFile ?? writeFileSync)(p, ''); } catch { return false; }
+  tryUnlink(p);
+  return true;
+}
+// One waiter's turn to run unqueued: 'go' (the marker is made, so the next may go FAIL_OPEN_GAP_MS later), 'wait' (a marker
+// younger than that exists), or 'unwritable' (the folder refuses the marker). A marker older than the gap is stale and replaced.
+function claimFailOpenTurn(ctx) {
+  const file = join(ctx.dir, FAIL_OPEN_TURN_FILE);
+  for (let i = 0; i < 3; i += 1) {
+    try { (ctx.writeFile ?? writeFileSync)(file, JSON.stringify({ pid: ctx.pid, at: ctx.now() }), { flag: 'wx' }); return 'go'; } catch (err) {
+      if (err?.code !== 'EEXIST') return 'unwritable';
+      let at = 0;
+      try { at = num(JSON.parse(readFileSync(file, 'utf8')).at); } catch { try { at = statSync(file).mtimeMs; } catch { at = 0; } }
+      const age = ctx.now() - at;
+      if (age >= FAIL_OPEN_GAP_MS || age < -FAIL_OPEN_GAP_MS) { dropFile(file); continue; } // stale (or from a clock set back): replaced; of several, one rename wins
+      return 'wait';
+    }
+  }
+  return 'wait';
+}
+
 /**
  * Wait, in FIFO order, until every resource in the request is free at once, then
  * take them all in one lease (kind 'run'). Never holds part of a request while
@@ -3211,13 +3246,13 @@ export async function acquireResources(opts = {}) {
   // the stale rules reclaim it. Returning the lease we already hold is cheaper and safer than a second grant or a
   // lookup in the ledger: the lease object (heartbeat, tracker) exists only here, and nothing is written twice.
   let granted = null;
-  const grant = (units, s, extra = {}) => {
+  const grant = (units, s, extra = {}, mark = {}) => {
     const alive = req.bindPid > 0 && ctx.isAlive(req.bindPid);
     if (req.bindPid > 0 && !alive) ctx.log(`resource-queue: the bound pid ${req.bindPid} is not running any more; the lease belongs to this process instead.`);
     const held = heldAtGrant(ctx, s);
     const lease = createLease(ctx, {
       kind: 'run', units, label, waitedMs: ctx.now() - begin, resources: req.named, ramMb: req.ramMb, tid: id,
-      limits: opts.limits ?? null, monitored: Boolean(opts.monitored), group: req.group, bindPid: alive ? req.bindPid : 0,
+      limits: opts.limits ?? null, monitored: Boolean(opts.monitored), group: req.group, bindPid: alive ? req.bindPid : 0, ...mark,
       ...(req.box > 0 && liveOn(ctx) ? { ukey: keys.exact, key2: keys.coarse, cls, expCpu: exp ? exp.cpu : null, expRamMb: exp ? exp.ramMb : 0, expDurMs: exp?.durMs ?? null } : {}),
     });
     granted = lease;
@@ -3246,7 +3281,6 @@ export async function acquireResources(opts = {}) {
     } catch { /* best effort: the job queues unpaused */ }
   }
   let lastAnnounce = -Infinity; let lastPos = -1; let announced = false;
-  let exclusiveLogged = false;
   // cloud_test_hint_min: one line per wait, once the queue has held this job that long (0 = off).
   const hintMs = Math.max(0, Number(opt('cloud_test_hint_min', 10)) || 0) * 60_000; let hinted = false;
   let excluded = 0; let lastTick = begin; let lastPolicy = false; // time held or passed over does not count toward the bounded wait
@@ -3254,8 +3288,29 @@ export async function acquireResources(opts = {}) {
   let cpuHoldSince = null; let lastCpuHoldRow = -Infinity; // the cpu-hold record: first in line and held by cores only
   let ledgerFailSince = null; // first poll in the current run of transient ledger errors
   let lastSig = null; let pollDelay = ctx.pollMs; // waiter back-off: the base at the head or after a change, twice it otherwise
+  let lastPollStart = begin; // the gap between two polls: time the PC slept does not count as waiting
+  let boundMarked = false; let boundText = ''; // the ticket says it is past the bound; why the bounded wait still holds it back (logged when it changes)
+  let badSince = null; let badLogged = false; // first poll of the current run of unexpected errors; said once
+  // An unexpected error in a poll. True: keep the place and poll on. False: this waiter runs unqueued now (err.retriedMs is set).
+  const holdOnUnexpected = (err) => {
+    const t = ctx.now();
+    badSince ??= t;
+    err.retriedMs = t - badSince;
+    if (!folderWritable(ctx)) return false; // the folder itself cannot be written: as before, straight away
+    if (!badLogged) {
+      badLogged = true;
+      ctx.log(`resource-queue: the queue could not be read (${err.code || err.message}); keeping this job's place and trying again. `
+        + `If that lasts ${Math.round(UNEXPECTED_WAIT_MS / 60_000)} minutes, waiting jobs start without the queue one at a time, ${Math.round(FAIL_OPEN_GAP_MS / 1000)} s apart.`);
+    }
+    if (t - badSince < UNEXPECTED_WAIT_MS) return true;
+    return claimFailOpenTurn(ctx) === 'wait';
+  };
   try {
     for (;;) {
+      const pollStartAt = ctx.now(); // counted from the start of every poll try, failed ones too
+      const gap = pollStartAt - lastPollStart; lastPollStart = pollStartAt;
+      const gapMax = Math.max(SLEEP_GAP_POLLS * ctx.pollMs, SLEEP_GAP_MIN_MS);
+      if (!lastPolicy && gap > gapMax) excluded += gap - gapMax; // asleep, not waiting
       try { // per-poll guard (body not re-indented, to keep the diff small): a transient ledger error skips this poll and keeps the ticket
       // The sweep: every join and every poll evaluates the rules over every holder and ticket.
       let state = readState(ctx, { reclaim: true });
@@ -3346,8 +3401,13 @@ export async function acquireResources(opts = {}) {
       const waited = tickAt - begin - excluded;
       // Held or passed over by a reservation: the wait is the policy's, not the queue's, so it neither
       // goes over budget nor times out here; a hold and a reservation both end by their own clock (4 h at most).
-      let exclusiveWait = '';
-      if (!policy && waited >= maxWait) { // no unbounded wait: go on over budget, but never over an exclusive lane
+      let boundWait = '';
+      if (!policy && waited >= maxWait) { // no unbounded wait: go on over budget, but never over an exclusive lane, and one job at a time
+        if (!boundMarked) { // the others see on the ticket that this one is past the bound (the oldest of those goes first)
+          ticket.boundAt = ctx.now();
+          try { writeAtomic(ctx, ticketFile, ticket); boundMarked = true; } catch { /* the next poll tries again */ }
+        }
+        const nameOf = (x) => (x?.label ? `"${x.label}"` : 'another job');
         const over = withAdmit(ctx, () => {
           const s = readState(ctx, { reclaim: true });
           const mc = (s.tickets.find((q) => q.id === id) ?? ownStale(s, id))?.cancel;
@@ -3365,7 +3425,20 @@ export async function acquireResources(opts = {}) {
             }
           }
           if (blocked.length) return { blocked };
-          const l = grant(req.box, s, { overCapacity: true, overCap }); dropTicket();
+          // One at a time: the oldest waiter past the bound only (a paused or held one does not count), and only when no job that
+          // was let go over capacity is still running, or the last such start is a full bound ago.
+          // A waiter that could not start anyway (its exclusive lane is taken right now, or it is held or passed over) does not
+          // go first: one overdue job waiting for a busy lane must not keep the younger overdue jobs waiting without end.
+          const laneTaken = (q) => Object.entries(q.resources ?? {}).some(([name, u]) => {
+            const cap = capacityOf(ctx.rules, ctx.env, name);
+            return cap <= 1 && u > cap - (held[name] ?? 0);
+          });
+          const ahead = s.tickets.filter((q) => q.id !== id && num(q.boundAt) > 0 && !q.cancel && !passedOver(s, q) && !laneTaken(q)
+            && (num(q.createdAt) < begin || (num(q.createdAt) === begin && q.id < id))).sort((x, y) => num(x.createdAt) - num(y.createdAt));
+          if (ahead.length) return { ahead: ahead[0] };
+          const running = s.leases.filter((l) => num(l.overBound) > 0).sort((x, y) => num(y.overBound) - num(x.overBound));
+          if (running.length && ctx.now() - num(running[0].overBound) < maxWait) return { running: running[0] };
+          const l = grant(req.box, s, { overCapacity: true, overCap }, { overBound: true }); dropTicket();
           return { lease: l, overCap };
         });
         if (over.cancelled) throw cancelError(over.cancelled);
@@ -3376,12 +3449,16 @@ export async function acquireResources(opts = {}) {
             + `(CI_LOCAL_QUEUE_MAX_WAIT_MS=${ctx.queueMaxWaitMs}).`);
           return over.lease;
         }
-        if (over.stopped) exclusiveWait = '';
-        else exclusiveWait = `waiting past the ${Math.round(maxWait / 1000)} s bound for exclusive ${over.blocked.join(', ')}; an exclusive lane is never granted over capacity; `;
+        const bound = `${Math.round(maxWait / 1000)} s`;
+        if (over.stopped) boundWait = '';
+        else if (over.ahead) boundWait = `waiting past the ${bound} bound, but ${nameOf(over.ahead)} has waited longer and starts first; only one job at a time starts over capacity; `;
+        else if (over.running) boundWait = `waiting past the ${bound} bound, but ${nameOf(over.running)} was started over capacity and is still running; the next one starts when it ends, or ${bound} after that start; `;
+        else boundWait = `waiting past the ${bound} bound for exclusive ${over.blocked.join(', ')}; an exclusive lane is never granted over capacity; `;
       }
       if (!policy && waited >= ctx.timeoutMs) throw timeoutError();
-      if (pos !== lastPos || ctx.now() - lastAnnounce >= ctx.announceMs || (exclusiveWait && !exclusiveLogged)) {
-        if (exclusiveWait) exclusiveLogged = true;
+      if (!boundWait) boundText = '';
+      if (pos !== lastPos || ctx.now() - lastAnnounce >= ctx.announceMs || (boundWait && boundWait !== boundText)) {
+        boundText = boundWait;
         lastPos = pos; lastAnnounce = ctx.now(); announced = true;
         // Alerts ride on this tick: one machine-wide check a minute, at most one bounded cpu sample, no process spawned.
         maybeAlerts(ctx, state, {
@@ -3391,14 +3468,14 @@ export async function acquireResources(opts = {}) {
             return l && Number.isFinite(l.busy) ? { busy: l.busy, ageMs: Math.max(0, ctx.now() - (lastLoads.get(ctx)?.at ?? ctx.now())) } : null;
           },
         });
-        ctx.log(`resource-queue: waiting, position ${pos + 1} of ${state.tickets.length || 1} (needs ${wantsText(req)}): ${exclusiveWait}${shownNow.map((r) => r.text).join('; ')}`);
+        ctx.log(`resource-queue: waiting, position ${pos + 1} of ${state.tickets.length || 1} (needs ${wantsText(req)}): ${boundWait}${shownNow.map((r) => r.text).join('; ')}`);
       }
       if (hintMs > 0 && !hinted && waited >= hintMs) {
         hinted = true; // decided once: no registry means no git call, now or on a later poll
         const hint = cloudQueueHint(ctx.worktree, waited);
         if (hint) ctx.log(hint);
       }
-      ledgerFailSince = null;
+      ledgerFailSince = null; badSince = null; badLogged = false; // a good poll: all of the error handling starts over
       // The picture this poll saw: position, who holds and who waits, and which resources block. Volatile figures stay out.
       const sig = [pos, state.leases.map((l) => l.id).sort().join(','), state.tickets.map((q) => q.id).join(','),
         reasons.map((r) => `${r.resource ?? ''}:${r.kind ?? ''}`).join(',')].join('|');
@@ -3410,9 +3487,13 @@ export async function acquireResources(opts = {}) {
           return granted;
         }
         if (err.code !== 'EADMITLOST') { // a lost admit lock: nothing was created, the next poll takes a fresh turn
-          if (err.code === 'EBUDGETTIMEOUT' || err.code === 'ECANCELLED' || !isTransientFsError(err)) throw err;
-          ledgerFailSince ??= ctx.now();
-          if (ctx.now() - ledgerFailSince >= ctx.ledgerRetryMs) { err.retriedMs = ctx.now() - ledgerFailSince; throw err; }
+          if (err.code === 'EBUDGETTIMEOUT' || err.code === 'ECANCELLED') throw err;
+          if (!isTransientFsError(err)) { // unexpected: keep polling while it lasts (see holdOnUnexpected), then one waiter at a time
+            if (!holdOnUnexpected(err)) throw err;
+          } else {
+            ledgerFailSince ??= ctx.now();
+            if (ctx.now() - ledgerFailSince >= ctx.ledgerRetryMs) { err.retriedMs = ctx.now() - ledgerFailSince; throw err; }
+          }
         }
       }
       await ctx.delay(pollDelay);
