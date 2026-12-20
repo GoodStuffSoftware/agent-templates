@@ -22,7 +22,7 @@
 // windowsHide, and the whole build stops starting git calls past DEADLINE_MS (the hook timeout is 5 s); the transcript is streamed in
 // chunks once per write (twice per agent at most), never kept whole in memory.
 
-import { openSync, readSync, closeSync, fstatSync, mkdirSync, writeFileSync, readFileSync, existsSync, renameSync, unlinkSync } from 'node:fs';
+import { openSync, readSync, closeSync, fstatSync, statSync, mkdirSync, writeFileSync, readFileSync, existsSync, renameSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, isAbsolute, basename } from 'node:path';
 import { homedir } from 'node:os';
@@ -150,7 +150,7 @@ const VIEW_WHOLE = 2000;      // what a whole read counts for when files are ran
 const NUMBERED = new RegExp(`^\\s*(\\d+)[\\t${String.fromCharCode(0x2192)}]`, 'gm'); // "   12<tab>text" or "   12<arrow>text" in an edit result
 
 const normPath = (raw) => {
-  let s = String(raw).replace(/\\/g, '/');
+  let s = String(raw).replace(/\\/g, '/').replace(/(?<=.)\/{2,}/g, '/');
   if (process.platform === 'win32') { const m = /^\/([A-Za-z])\/(?=.)/.exec(s); if (m && existsSync(`${m[1]}:/`)) s = `${m[1]}:/${s.slice(3)}`; }
   return s.replace(/^[a-z]:/, (d) => d.toUpperCase());
 };
@@ -202,12 +202,40 @@ function editSpan(text) {
   return hi > 0 ? [lo, hi] : null;
 }
 
+// A Read sent without offset or limit may still have been cut (the read-cap hook cuts it to 300 lines, the harness to 2000), and the
+// transcript keeps the original input. So the range comes from the numbered lines of the result, and "whole" only when the result starts at
+// line 1 and the file has no more lines than the last one shown (counted now, for files up to 4 MB, before the deadline). Unsure: the range.
+const WHOLE_CHECK_MAX = 4 * 1024 * 1024;
+function fileLineCount(path) {
+  try {
+    if (statSync(path).size > WHOLE_CHECK_MAX) return null;
+    const t = readFileSync(path, 'utf8');
+    if (t.length === 0) return 0;
+    let n = 0;
+    for (let i = t.indexOf('\n'); i >= 0; i = t.indexOf('\n', i + 1)) n++;
+    return t.endsWith('\n') ? n : n + 1;
+  } catch { return null; }
+}
+function resolveReads(ops, text, deadline) {
+  return ops.map((o) => {
+    if (!o.unbounded) return o;
+    const span = editSpan(text.slice(0, 400000));
+    if (!span) return o; // not a numbered listing: nothing to go on, keep what the call asked for
+    const [lo, hi] = span;
+    if (lo === 1 && Date.now() <= deadline) {
+      const n = fileLineCount(o.path);
+      if (n !== null && n <= hi) return o;
+    }
+    return { k: 'view', path: o.path, a: lo, b: hi };
+  });
+}
+
 // Split a shell command into segments of words (an object in a segment is a redirect: { op, ignore }). Quotes are honoured; a backslash is
 // a plain character (Windows paths); heredoc bodies are cut out first.
 function stripHeredocs(cmd) {
   let s = cmd;
   for (let guard = 0; guard < 8; guard++) {
-    const m = /<<-?\s*(['"]?)([A-Za-z0-9_]+)\1/.exec(s);
+    const m = /(?<!<)<<(?!<)-?\s*(['"]?)([A-Za-z0-9_]+)\1/.exec(s);
     if (!m) break;
     const eol = s.indexOf('\n', m.index);
     if (eol < 0) { s = s.slice(0, m.index); break; }
@@ -457,7 +485,7 @@ export function scanTranscript(path, deadline = Infinity, { trial = false } = {}
           if (typeof f === 'string' && f && b.id) editUse.set(b.id, f);
         } else if (trial && b.id && b.name === 'Read' && typeof b.input.file_path === 'string' && okPath(b.input.file_path)) {
           const off = num(b.input.offset); const lim = num(b.input.limit);
-          const view = off === null && lim === null ? { whole: true } : { a: off || 1, b: lim ? (off || 1) + lim - 1 : Infinity };
+          const view = off === null && lim === null ? { whole: true, unbounded: true } : { a: off || 1, b: lim ? (off || 1) + lim - 1 : Infinity };
           pend.set(b.id, [{ k: 'view', path: b.input.file_path, ...view }]);
         } else if (trial && b.id && b.name === 'Grep' && typeof b.input.path === 'string' && okPath(b.input.path) && /\.[A-Za-z0-9]{1,8}$/.test(b.input.path)) {
           pend.set(b.id, [{ k: 'view', path: b.input.path, label: 'grep' }]);
@@ -470,7 +498,7 @@ export function scanTranscript(path, deadline = Infinity, { trial = false } = {}
         }
       } else if (b.type === 'tool_result' && b.tool_use_id) {
         const id = b.tool_use_id;
-        if (trial && pend.has(id)) { if (b.is_error !== true) applyOps(files, pend.get(id)); pend.delete(id); }
+        if (trial && pend.has(id)) { if (b.is_error !== true) applyOps(files, resolveReads(pend.get(id), resultText(b), deadline)); pend.delete(id); }
         if (editUse.has(id)) {
           if (b.is_error !== true) {
             const f = editUse.get(id); editedSet.set(f, (editedSet.get(f) || 0) + 1);

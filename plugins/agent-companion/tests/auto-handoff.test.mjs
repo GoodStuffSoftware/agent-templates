@@ -538,3 +538,60 @@ test('trial: the option is declared in plugin.json as a boolean, default true, l
   assert.equal(o.default, true);
   assert.match(o.description, /^Trial\./);
 });
+
+// --- 0.36.24 fixes: capped reads, /c/ paths, doubled separators, here-strings -----------------------------------------
+
+const listing = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => `${String(a + i).padStart(6)}\ttext ${a + i}`).join('\n');
+function scanWithFile(lineCount, shown, input = {}, fromLine = 1) {
+  const fx = makeFixture();
+  try {
+    const file = join(fx.dir, 'big.txt').replace(/\\/g, '/');
+    writeFileSync(file, `${Array.from({ length: lineCount }, (_, i) => `row ${i + 1}`).join('\n')}\n`);
+    const f = join(fx.dir, 'cap.jsonl');
+    writeFileSync(f, stepsTranscript([['Read', { file_path: file, ...input }, listing(fromLine, shown)]]));
+    return filesSection(scanTranscript(f, Infinity, { trial: true }).files).text.split('\n').filter((l) => l.includes('big.txt')).map((l) => l.replace(/^- .*big\.txt/, '- big.txt'));
+  } finally { fx.cleanup(); }
+}
+
+test('trial: a Read with no range that the cap cut short is listed by the lines it showed, not as whole', () => {
+  assert.deepEqual(scanWithFile(1000, 300), ['- big.txt | viewed 1-300']);
+});
+
+test('trial: a Read with no range that reached the last line is listed as whole', () => {
+  assert.deepEqual(scanWithFile(120, 120), ['- big.txt | viewed whole']);
+});
+
+test('trial: a Read with no range is listed by range when the file cannot be counted or the deadline has passed', () => {
+  const fx = makeFixture();
+  try {
+    const f = join(fx.dir, 'gone.jsonl');
+    writeFileSync(f, stepsTranscript([['Read', { file_path: join(fx.dir, 'missing.txt').replace(/\\/g, '/') }, listing(1, 40)]]));
+    assert.match(filesSection(scanTranscript(f, Infinity, { trial: true }).files).text, /viewed 1-40/);
+    const real = join(fx.dir, 'real.txt').replace(/\\/g, '/');
+    writeFileSync(real, 'a\nb\n');
+    writeFileSync(f, stepsTranscript([['Read', { file_path: real }, listing(1, 2)]]));
+    assert.match(filesSection(scanTranscript(f, 0, { trial: true }).files).text, /viewed 1-2/); // deadline already passed: not counted
+  } finally { fx.cleanup(); }
+});
+
+test('trial: a Git Bash /c/ path is the C: path when the drive exists (Windows) and stays as written when it does not', () => {
+  const got = lines([['Read', { file_path: '/c/wk/a.txt', offset: 1, limit: 5 }], ['Read', { file_path: '/q/wk/b.txt', offset: 1, limit: 5 }]]);
+  if (process.platform === 'win32') {
+    assert.ok(got.includes('- C:/wk/a.txt | viewed 1-5'), got.join('|'));
+    assert.ok(got.includes('- /q/wk/b.txt | viewed 1-5') || existsSync('q:/'), got.join('|'));
+  } else {
+    assert.ok(got.includes('- /c/wk/a.txt | viewed 1-5'), got.join('|'));
+  }
+});
+
+test('trial: a path with doubled backslashes inside quotes is one file, not two', () => {
+  const got = lines([sh('cat "C:\\\\wk\\\\dq.txt"'), ['Read', { file_path: 'C:\\wk\\dq.txt', offset: 1, limit: 5 }]]);
+  assert.deepEqual(got.filter((l) => l.includes('dq.txt')), ['- C:/wk/dq.txt | viewed whole']);
+});
+
+test('trial: a here-string is not a heredoc and does not hide the rest of the command', () => {
+  const got = lines([sh('cat <<< "x"\ncat /wk/after-here.txt')]);
+  assert.ok(got.some((l) => l.startsWith('- /wk/after-here.txt')), got.join('|'));
+  const real = lines([sh('cat <<eof > /wk/made.txt\nbody\neof\ncat /wk/after-doc.txt')]);
+  assert.ok(real.some((l) => l.startsWith('- /wk/after-doc.txt')), real.join('|'));
+});
