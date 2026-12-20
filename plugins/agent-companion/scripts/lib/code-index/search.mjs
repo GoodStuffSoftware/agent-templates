@@ -802,14 +802,6 @@ function searchNames(db, q, kind, ctx) {
   return { all, ambiguous, names: tried, plainOnly: !names.length };
 }
 
-/**
- * Did the search of the whole query already answer it? Only then does a several-word search skip the name search. A direct hit is:
- *  - a definition: every word of the query matched the symbol's own name or qualified name (not its file text), or
- *  - a file whose base name contains the whole query, or
- *  - for a query written in quotes ("exact phrase"): any text match, because the caller asked for that string.
- * Plain words that all occur somewhere in a file (README lines, comments, imports) are NOT a direct hit: a sentence matches scattered
- * text far more often than it names the thing asked about.
- */
 const TEST_PATH = /(^|\/)(tests?|__tests__|specs?)\/|\.(test|spec)\.[^/]+$|_test\.[^/]+$|(^|\/)test_[^/]+$/i;
 const DOC_PATH = /\.(md|mdx|rst|txt)$|(^|\/)docs?\//i;
 
@@ -840,6 +832,14 @@ function elsewhereOf(all, ambiguous, toks) {
   return Object.keys(out).length ? out : null;
 }
 
+/**
+ * Did the search of the whole query already answer it? Only then does a several-word search skip the name search. A direct hit is:
+ *  - a definition: every word of the query matched the symbol's own name or qualified name (not its file text), or
+ *  - a file whose base name contains the whole query, or
+ *  - for a query written in quotes ("exact phrase"): any text match, because the caller asked for that string.
+ * Plain words that all occur somewhere in a file (README lines, comments, imports) are NOT a direct hit: a sentence matches scattered
+ * text far more often than it names the thing asked about.
+ */
 function hasDirectHit(q, kind, defs, all, ambiguous) {
   if (defs.length || ambiguous) return true;
   if (all.some((h) => h.type === 'file' && h.tier <= 2)) return true;
