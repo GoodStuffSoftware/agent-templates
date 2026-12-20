@@ -8,18 +8,25 @@
 // --now <ISO time> (tests), --force (baseline: overwrite an existing one).
 //
 // FIGURE A, re-viewed tokens per successor. handoff-file.jsonl rows name a stopped worker (agent_id) and its auto record file
-// (...-<agent id 8 chars>-auto-handoff.md). The successor is a subagent of the same session whose first user message (its brief) holds that
-// file name. For each successor, the size of the tool results of Read, Grep, Edit, MultiEdit and shell reads (cat, head, tail, sed, Get-Content)
-// on files the predecessor had already read, grepped, edited or written, in characters, divided by CHARS_PER_TOKEN. A Grep counts only when its
-// path is that file itself; a shell command counts its whole result when any file it reads qualifies. Report n, mean and median.
+// (...-<agent id 8 chars>-auto-handoff.md). The successor is a subagent of the same session whose first user message (its brief) matches one of two
+// rules: (1) it holds that auto record file name; (2) it cites the path in the predecessor's own last "DONE: partial, handoff at <path>" line (the
+// full path, never a bare name). Rule 2 also covers workers that ended with that line but have no record row (found from the subagent starts of
+// the window). A successor counts once. The run reports how many successors each rule finds ("probable" links are not counted).
+// For each successor, the tokens of the tool results of Read, Grep, Edit, MultiEdit and shell reads (cat, head, tail, sed, Get-Content) on
+// files the predecessor had already read, grepped, edited or written. A Grep counts only when its path is that file itself; a shell command
+// counts its whole result when any file it reads qualifies. Tokens are measured, the same way for both weeks: per result, the growth in input
+// tokens (input + cache read + cache creation, less the previous turn's output) on the next assistant turn, shared among the results of that
+// turn by characters and clamped to 2..5 characters per token. A result with no usable usage falls back to FALLBACK_CHARS_PER_TOKEN, the mean
+// measured on the real data. Report n, mean and median.
 // FIGURE B, symbol reads, per 100 workers whose transcript was read:
 //   (1) calls of the code index `outline ... --symbol` in Bash or PowerShell commands;
-//   (2) APPROXIMATION of "read a whole file to change one function": a Read of a code file with no offset and no limit, then an Edit or
-//       MultiEdit of that file in the same agent with no other Read of it in between (one count per such pair).
+//   (2) APPROXIMATION of "read a whole file to change one function": a Read of a code file with no offset and no limit whose result is over
+//       WHOLE_READ_MIN_CHARS (10,000 characters, about 3,000 tokens), then an Edit or MultiEdit of that file in the same agent with no other
+//       Read of it in between (one count per such pair).
 // VERDICT: A passes at 20% or more fewer mean re-viewed tokens per successor than the baseline; B passes when symbol reads are above zero.
 // A failing: switch the trial option subagent_handoff_trial off and take the record change out. B failing: take the outline text out of the
-// injected line. Fewer than MIN_SUCCESSORS successors in the week: no verdict, check again a week later (the window then runs from the
-// baseline to now).
+// injected line. Both weeks need at least MIN_SUCCESSORS successors. A baseline under that records "no baseline yet", and `check` measures the
+// baseline week again until it qualifies; a check week under it gives no verdict (check again a week later, over the longer window).
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync, renameSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { spawnSync } from 'node:child_process';
@@ -27,7 +34,14 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateDir, telemetryDir, claudeDir } from '../hooks/lib/context.mjs';
 
-export const CHARS_PER_TOKEN = 2.4;
+// Tokens of one tool result come from the transcript: the growth in input tokens on the next assistant turn (see readTranscript), shared among
+// the results that turn follows, clamped to MIN_CHARS_PER_TOKEN..MAX_CHARS_PER_TOKEN. Only a result with no usable growth (usage missing,
+// context shrank, first turn) uses FALLBACK_CHARS_PER_TOKEN, the mean chars per token of the measured results on the real data (see README).
+export const FALLBACK_CHARS_PER_TOKEN = 2.5;
+export const MIN_CHARS_PER_TOKEN = 2;
+export const MAX_CHARS_PER_TOKEN = 5;
+// Figure B counts a whole-file read followed by an edit only when the read result is over this many characters (about 3,000 tokens).
+export const WHOLE_READ_MIN_CHARS = 10000;
 export const MIN_SUCCESSORS = 20;
 export const PASS_DROP = 0.2;
 export const DAY_MS = 864e5;
@@ -104,15 +118,45 @@ const SYMBOL_RE = /code-index[^\s"']*["']?\s+outline\b[^|;&\n]*--symbol\b/;
 export const isSymbolRead = (cmd) => SYMBOL_RE.test(String(cmd || ''));
 
 // ---------- one transcript ----------
-/** -> { uses: [{ id, name, files: [normalised], whole, symbol }], results: Map id -> chars, first: text of the first user message }. */
+const HANDOFF_DONE_RE = /DONE:\s*partial,\s*handoff at\s+(.+)/i;
+/** The path in a "DONE: partial, handoff at <path>" line of a text, or null. */
+export function handoffPathOf(text) {
+  const m = HANDOFF_DONE_RE.exec(String(text || '')); if (!m) return null;
+  const p = m[1].split(/\r?\n/)[0].trim().replace(/^[`'"*(]+/, '').replace(/[`'"*)\s.,;]+$/, '');
+  return p || null;
+}
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+
+/** -> { uses: [{ id, name, files: [normalised], whole, symbol }], results: Map id -> { chars, tokens (null: no usable usage) }, first: text of the
+ *  first user message, handoffPath: the path in the last "DONE: partial, handoff at" line of an assistant message (or null) }.
+ *  Tokens of a result: the growth in context (input + cache read + cache creation) on the next assistant turn, less the previous turn's output,
+ *  shared among the results that turn follows in proportion to their characters, clamped to 2..5 characters per token. */
 export async function readTranscript(file, { results = true } = {}) {
-  const uses = []; const res = new Map(); let first = null;
+  const uses = []; const res = new Map(); let first = null; let handoffPath = null;
+  let lastId = null; let lastCtx = null; let lastOut = 0; let pending = [];
+  const settle = (growth) => {
+    const total = pending.reduce((a, r) => a + r.chars, 0);
+    for (const r of pending) {
+      if (growth != null && growth > 0 && total > 0) r.tokens = clamp((growth * r.chars) / total, r.chars / MAX_CHARS_PER_TOKEN, r.chars / MIN_CHARS_PER_TOKEN);
+    }
+    pending = [];
+  };
   await eachLine(file, (line) => {
     const hasUse = line.includes('"tool_use"'); const hasRes = results && line.includes('"tool_result"');
-    if (!hasUse && !hasRes && first !== null) return;
+    const hasUsage = results && line.includes('"usage"'); const hasDone = line.includes('DONE: partial');
+    if (!hasUse && !hasRes && !hasUsage && !hasDone && first !== null) return;
     const o = tryJson(line); if (!o || !o.message) return;
     const c = o.message.content;
     if (first === null && o.type === 'user') first = textOf(c);
+    if (o.type === 'assistant') {
+      if (hasDone && Array.isArray(c)) for (const b of c) if (b && b.type === 'text') { const p = handoffPathOf(b.text); if (p) handoffPath = p; }
+      const u = o.message.usage;
+      if (results && u && typeof u === 'object') {
+        const ctx = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0); const out = u.output_tokens || 0;
+        if (o.message.id == null || o.message.id !== lastId) { settle(lastCtx == null ? null : ctx - lastCtx - lastOut); lastId = o.message.id; lastCtx = ctx; lastOut = out; }
+        else lastOut = Math.max(lastOut, out);
+      }
+    }
     if (!Array.isArray(c)) return;
     for (const b of c) {
       if (!b || typeof b !== 'object') continue;
@@ -124,31 +168,36 @@ export async function readTranscript(file, { results = true } = {}) {
         else continue;
         uses.push({ id: b.id, name: b.name, files: files.filter(Boolean).map(normPath), whole: b.name === 'Read' && inp.offset == null && inp.limit == null, symbol });
       } else if (b.type === 'tool_result' && results && b.tool_use_id) {
-        res.set(b.tool_use_id, textOf(b.content).length);
+        const r = { chars: textOf(b.content).length, tokens: null }; res.set(b.tool_use_id, r); pending.push(r);
       }
     }
   });
-  return { uses, results: res, first: first || '' };
+  settle(null);
+  return { uses, results: res, first: first || '', handoffPath };
 }
 
 const touched = (tr) => { const s = new Set(); for (const u of tr.uses) for (const f of u.files) s.add(f); return s; };
 
-/** Characters the successor spent on files the predecessor had already viewed or changed. */
-export function reviewedChars(pred, succ) {
-  const seen = touched(pred); let chars = 0;
+/** What the successor spent on files the predecessor had already viewed or changed -> { tokens, measured, fallback, mChars, mTokens }. */
+export function reviewedTokens(pred, succ) {
+  const seen = touched(pred); let tokens = 0; let measured = 0; let fallback = 0; let mChars = 0; let mTokens = 0;
   for (const u of succ.uses) {
     if (u.name === 'Write') continue;
-    if (u.files.some((f) => seen.has(f))) chars += succ.results.get(u.id) || 0;
+    if (!u.files.some((f) => seen.has(f))) continue;
+    const r = succ.results.get(u.id); if (!r) continue;
+    if (r.tokens != null) { tokens += r.tokens; measured++; mChars += r.chars; mTokens += r.tokens; } else { tokens += r.chars / FALLBACK_CHARS_PER_TOKEN; fallback++; }
   }
-  return chars;
+  return { tokens, measured, fallback, mChars, mTokens };
 }
-/** Figure B counts of one agent. */
+/** Figure B counts of one agent. A whole read counts only when its result is over WHOLE_READ_MIN_CHARS characters. */
 export function symbolCounts(tr) {
   let symbol = 0; let wholeEdit = 0; const pending = new Set();
   for (const u of tr.uses) {
     if (u.symbol) symbol++;
-    if (u.name === 'Read') { for (const f of u.files) { if (u.whole && CODE_EXT.has(extOf(f))) pending.add(f); else pending.delete(f); } }
-    else if (u.name === 'Edit' || u.name === 'MultiEdit') { for (const f of u.files) if (pending.delete(f)) wholeEdit++; }
+    if (u.name === 'Read') {
+      const big = ((tr.results.get(u.id) || {}).chars || 0) > WHOLE_READ_MIN_CHARS;
+      for (const f of u.files) { if (u.whole && big && CODE_EXT.has(extOf(f))) pending.add(f); else pending.delete(f); }
+    } else if (u.name === 'Edit' || u.name === 'MultiEdit') { for (const f of u.files) if (pending.delete(f)) wholeEdit++; }
   }
   return { symbol, wholeEdit };
 }
@@ -169,6 +218,11 @@ const agentFile = (sessions, session, agentId) => {
   return null;
 };
 const norm = (s) => String(s || '').replace(/\\/g, '/').toLowerCase();
+/** The spellings of a cited handoff path to look for in a lower-cased brief (slashes collapsed): c:/dir/f.md and /c/dir/f.md. A bare name never counts. */
+function citeForms(p) {
+  const n = String(p || '').trim() && normPath(p).replace(/\/+/g, '/'); if (!n || !n.includes('/')) return [];
+  const m = /^([a-z]):\/(.+)$/.exec(n); return m ? [n, `/${m[1]}/${m[2]}`] : [n];
+}
 
 async function jsonlRows(file, since, until, deadline, keep = () => true) {
   const rows = []; if (!existsSync(file)) return rows; let bad = 0;
@@ -188,55 +242,80 @@ export async function measure({ telemetry, projects, from, to, limitMs = DEFAULT
   const sessions = indexSessions(projects);
   const handoffs = await jsonlRows(join(telemetry, 'handoff-file.jsonl'), from, to, deadline, (o) => o.path && o.agent_id && o.session_id && o.found !== false);
   const byAgent = new Map(); for (const r of handoffs) byAgent.set(r.agent_id, r); // a repeated stop keeps the latest row
-  const firstLineCache = new Map();
+  const firstLineCache = new Map(); const used = new Set();
   const reviewed = []; let unmatched = 0; let noTranscript = 0;
-  for (const r of byAgent.values()) {
-    if (Date.now() > deadline) { partial = true; break; }
-    const want = norm(basename(String(r.path).replace(/\\/g, '/')));
-    const predFile = agentFile(sessions, r.session_id, r.agent_id);
-    if (!predFile) { noTranscript++; continue; }
-    let succFile = null;
-    for (const d of sessions.get(r.session_id) || []) {
+  const rule = { record: 0, cited: 0, citedOnly: 0, both: 0, citedExtra: 0 }; const tok = { measuredResults: 0, fallbackResults: 0, mChars: 0, mTokens: 0 };
+  const cachedFirst = (f) => { let t = firstLineCache.get(f); if (t === undefined) { t = norm(readFirstLine(f)).replace(/\/+/g, '/'); firstLineCache.set(f, t); } return t; };
+  /** Rule 1: the successor's brief names the auto record file (`want`). Rule 2: it cites the path in the predecessor's own "DONE: partial, handoff at" line. */
+  const findSuccessor = (session, agentId, want, cites) => {
+    let byRecord = null; let byCited = null;
+    for (const d of sessions.get(session) || []) {
       const dir = join(d, 'subagents'); let names = []; try { names = readdirSync(dir); } catch { continue; }
       for (const n of names) {
-        if (!/^agent-.+\.jsonl$/.test(n) || n === `agent-${r.agent_id}.jsonl`) continue;
-        const f = join(dir, n); let t = firstLineCache.get(f);
-        if (t === undefined) { t = norm(readFirstLine(f)); firstLineCache.set(f, t); }
-        if (t.includes(want)) { succFile = f; break; }
+        if (!/^agent-.+\.jsonl$/.test(n) || n === `agent-${agentId}.jsonl`) continue;
+        const f = join(dir, n); if (used.has(f)) continue; const t = cachedFirst(f);
+        const cited = cites.some((c) => t.includes(c));
+        if (!byRecord && want && t.includes(want)) byRecord = { f, cited, viaRecord: true }; else if (!byCited && cited) byCited = { f, cited: true, viaRecord: false };
       }
-      if (succFile) break;
     }
-    if (!succFile) { unmatched++; continue; }
+    return byRecord || byCited;
+  };
+  const scoreSuccessor = async (pred, hit, extra) => {
     try {
-      const pred = await readTranscript(predFile, { results: false });
-      const succ = await readTranscript(succFile, { results: true });
-      reviewed.push(reviewedChars(pred, succ) / CHARS_PER_TOKEN);
+      const succ = await readTranscript(hit.f, { results: true });
+      const rv = reviewedTokens(pred, succ); used.add(hit.f); reviewed.push(rv.tokens);
+      tok.measuredResults += rv.measured; tok.fallbackResults += rv.fallback; tok.mChars += rv.mChars; tok.mTokens += rv.mTokens;
+      if (hit.viaRecord) { rule.record++; if (hit.cited) { rule.cited++; rule.both++; } } else { rule.cited++; if (extra) rule.citedExtra++; else rule.citedOnly++; }
     } catch { unmatched++; }
+  };
+  for (const r of byAgent.values()) {
+    if (Date.now() > deadline) { partial = true; break; }
+    const predFile = agentFile(sessions, r.session_id, r.agent_id);
+    if (!predFile) { noTranscript++; continue; }
+    let pred; try { pred = await readTranscript(predFile, { results: false }); } catch { unmatched++; continue; }
+    const hit = findSuccessor(r.session_id, r.agent_id, norm(basename(String(r.path).replace(/\\/g, '/'))), citeForms(pred.handoffPath));
+    if (!hit) { unmatched++; continue; }
+    await scoreSuccessor(pred, hit, false);
   }
   const starts = await jsonlRows(join(telemetry, 'subagent-starts.jsonl'), from, to, deadline, (o) => o.agent_id && o.session_id);
   if (Date.now() > deadline) partial = true;
   starts.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-  let workers = 0; let symbol = 0; let wholeEdit = 0; const seenAgents = new Set();
+  let workers = 0; let symbol = 0; let wholeEdit = 0; const seenAgents = new Set(); const extraPreds = [];
   for (const s of starts) {
     if (seenAgents.has(s.agent_id)) continue; seenAgents.add(s.agent_id);
     if (Date.now() > deadline) { partial = true; break; }
     const f = agentFile(sessions, s.session_id, s.agent_id); if (!f) continue;
-    try { const c = symbolCounts(await readTranscript(f, { results: false })); workers++; symbol += c.symbol; wholeEdit += c.wholeEdit; } catch { /* unreadable transcript: not counted */ }
+    try {
+      const tr = await readTranscript(f, { results: true }); const c = symbolCounts(tr); workers++; symbol += c.symbol; wholeEdit += c.wholeEdit;
+      // a worker that ended "DONE: partial, handoff at <path>" with no auto record row: its successor can still be found by the cited path
+      if (tr.handoffPath && !byAgent.has(s.agent_id)) extraPreds.push({ session: s.session_id, agent: s.agent_id, pred: { uses: tr.uses }, cites: citeForms(tr.handoffPath) });
+    } catch { /* unreadable transcript: not counted */ }
+  }
+  for (const e of extraPreds) {
+    if (Date.now() > deadline) { partial = true; break; }
+    const hit = findSuccessor(e.session, e.agent, '', e.cites);
+    if (hit) await scoreSuccessor(e.pred, hit, true);
   }
   const per100 = (n) => workers ? round1((n * 100) / workers) : 0;
   return {
-    from: new Date(from).toISOString(), to: new Date(to).toISOString(), measuredAt: new Date(now).toISOString(), charsPerToken: CHARS_PER_TOKEN, partial,
-    A: { n: reviewed.length, meanTokens: round1(reviewed.length ? reviewed.reduce((a, b) => a + b, 0) / reviewed.length : 0), medianTokens: round1(median(reviewed)), handoffRows: byAgent.size, noTranscript, noSuccessor: unmatched, badLines: handoffs.bad || 0 },
+    from: new Date(from).toISOString(), to: new Date(to).toISOString(), measuredAt: new Date(now).toISOString(), partial,
+    A: {
+      tokenMethod: { measuredResults: tok.measuredResults, fallbackResults: tok.fallbackResults, fallbackCharsPerToken: FALLBACK_CHARS_PER_TOKEN, measuredCharsPerToken: tok.mTokens ? round1(tok.mChars / tok.mTokens) : null },
+      matched: rule,
+      n: reviewed.length, meanTokens: round1(reviewed.length ? reviewed.reduce((a, b) => a + b, 0) / reviewed.length : 0), medianTokens: round1(median(reviewed)), handoffRows: byAgent.size, noTranscript, noSuccessor: unmatched, badLines: handoffs.bad || 0,
+    },
     B: { startsInWindow: seenAgents.size, workers, symbolReads: symbol, symbolReadsPer100: per100(symbol), wholeReadThenEdit: wholeEdit, wholeReadThenEditPer100: per100(wholeEdit) },
   };
 }
 
 // ---------- verdict ----------
+/** A baseline counts only with at least MIN_SUCCESSORS successors and a complete run; otherwise it is "no baseline yet". */
+export const baselineQualified = (b) => !!b && !b.partial && !!b.A && b.A.n >= MIN_SUCCESSORS && b.A.meanTokens > 0;
 export function verdictOf(baseline, check) {
   const out = { at: check.measuredAt, status: 'no-verdict', A: null, B: null, follows: [] };
   if (check.partial) { out.reason = 'The time limit stopped the run, so the figures are partial. Check again a week later.'; return out; }
+  if (!baselineQualified(baseline)) { out.reason = `No baseline yet: the week before the trial had ${baseline && baseline.A ? baseline.A.n : 0} successors${baseline && baseline.partial ? ' (partial run)' : ''}, and ${MIN_SUCCESSORS} are needed. No verdict: check again a week later.`; return out; }
   if (check.A.n < MIN_SUCCESSORS) { out.reason = `Only ${check.A.n} successors in the window, fewer than ${MIN_SUCCESSORS}. No verdict: check again a week later.`; return out; }
-  if (!baseline || !(baseline.A.meanTokens > 0)) { out.reason = 'The baseline has no successors to compare with. No verdict.'; return out; }
   const change = (check.A.meanTokens - baseline.A.meanTokens) / baseline.A.meanTokens;
   const aPass = change <= -PASS_DROP; const bPass = check.B.symbolReads > 0;
   out.A = { pass: aPass, baselineMean: baseline.A.meanTokens, checkMean: check.A.meanTokens, change: Math.round(change * 1000) / 1000, needed: -PASS_DROP };
@@ -267,7 +346,7 @@ export async function runBaseline(o) {
   const now = o.now ?? Date.now(); const existing = readTrial(o.state);
   if (existing && existing.baseline && !o.force) return { ok: false, message: 'A baseline already exists; use --force to replace it.', trial: existing };
   const baseline = await measure({ ...o, from: now - 7 * DAY_MS, to: now + 1, now });
-  const trial = { schema: 1, baseline, check: null, verdict: null };
+  const trial = { schema: 1, baseline, baselineStatus: baselineQualified(baseline) ? 'ready' : 'no baseline yet', check: null, verdict: null };
   writeTrial(o.state, trial); return { ok: true, trial };
 }
 export async function runCheck(o) {
@@ -275,6 +354,10 @@ export async function runCheck(o) {
   if (!trial || !trial.baseline) return { ok: false, message: 'No baseline yet: run baseline first.' };
   const start = Date.parse(trial.baseline.measuredAt);
   if (now - start < 7 * DAY_MS) return { ok: false, message: 'Fewer than 7 days since the baseline.', trial };
+  if (!baselineQualified(trial.baseline)) { // keep trying: measure the same week again until it qualifies
+    const b = trial.baseline; const again = await measure({ ...o, from: Date.parse(b.from), to: Date.parse(b.to), now: start });
+    trial.baseline = { ...again, measuredAt: b.measuredAt }; trial.baselineStatus = baselineQualified(trial.baseline) ? 'ready' : 'no baseline yet';
+  }
   const check = await measure({ ...o, from: start, to: Math.min(now, start + 7 * DAY_MS * (trial.check ? 2 : 1)) + 1, now });
   trial.check = check; trial.verdict = verdictOf(trial.baseline, check);
   writeTrial(o.state, trial); return { ok: true, trial };
@@ -301,8 +384,8 @@ export function parseArgs(argv) {
   return o;
 }
 function summary(t) {
-  const f = (x, l) => `${l}: ${x.from.slice(0, 10)} to ${x.to.slice(0, 10)}${x.partial ? ' (partial)' : ''}\n  A re-viewed tokens per successor: n ${x.A.n}, mean ${x.A.meanTokens}, median ${x.A.medianTokens}\n  B per 100 workers (${x.B.workers} read): symbol reads ${x.B.symbolReadsPer100}, whole-file read then edit ${x.B.wholeReadThenEditPer100}`;
-  const lines = [f(t.baseline, 'baseline')]; if (t.check) lines.push(f(t.check, 'check'));
+  const f = (x, l) => `${l}: ${x.from.slice(0, 10)} to ${x.to.slice(0, 10)}${x.partial ? ' (partial)' : ''}\n  A re-viewed tokens per successor: n ${x.A.n} (by record name ${x.A.matched.record}, by cited handoff path ${x.A.matched.cited}), mean ${x.A.meanTokens}, median ${x.A.medianTokens}\n  B per 100 workers (${x.B.workers} read): symbol reads ${x.B.symbolReadsPer100}, whole-file read then edit ${x.B.wholeReadThenEditPer100}`;
+  const lines = [f(t.baseline, 'baseline')]; if (!baselineQualified(t.baseline)) lines.push(`  no baseline yet: ${t.baseline.A.n} successors, ${MIN_SUCCESSORS} needed`); if (t.check) lines.push(f(t.check, 'check'));
   if (t.verdict) lines.push(`verdict: ${t.verdict.status}. ${t.verdict.reason}`, ...t.verdict.follows);
   return lines.join('\n');
 }
