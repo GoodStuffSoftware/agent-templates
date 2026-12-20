@@ -63,3 +63,13 @@ test('telemetryTimes: a log that cannot be read is named, a missing one is not',
     assert.match(unread[0].file, /bash-exit\.jsonl$/);
   } finally { restore(); }
 });
+
+test('unread worker transcripts: never clean, the row says how many were unread', () => {
+  assert.equal(W.evaluate(M()).verdict, 'clean');
+  const m = { ...M(), unreadableWorkers: { n: 3, files: ['a.jsonl', 'b.jsonl', 'c.jsonl'] } };
+  assert.equal(W.evaluate(m).verdict, 'inconclusive');
+  const at = NOW + HOUR;
+  const installed = { plugins: { 'agent-companion@x': [{ version: '1.2.3', lastUpdated: iso(T) }] } };
+  W.tick({ at, installed, run: () => m, holdMinutes: 30 });
+  assert.match(W.status(at, { installed }), /3 worker transcripts could not be read/);
+});
