@@ -61,9 +61,11 @@ test('an overdue waiter blocked by an exclusive lane does not hold back a younge
   try {
     const lane = await w.acq({ resources: { 'app-e2e': 1 }, label: 'lane holder' });
     const a = await w.acq({ resources: { pool: 2 }, label: 'A' });
+    const t0 = w.t;
     const x = waiter(w, { maxWaitMs: BOUND, resources: { 'app-e2e': 1 }, label: 'X (lane)' }); w.t += 5; await settle();
     const y = waiter(w, { maxWaitMs: BOUND, resources: { pool: 1 }, label: 'Y (pool)' });
-    await until(() => y.at !== null, 'Y starts although the older X is overdue');
+    await until(() => y.at !== null, 'Y starts although the older X is overdue', 2000);
+    assert.ok(y.at - t0 < BOUND + 20_000, `Y went at its own bound (${y.at - t0} ms), not behind X`);
     assert.equal(x.at, null, 'X still waits for its lane');
     y.lease.release(); a.release(); lane.release();
     await x.p;
