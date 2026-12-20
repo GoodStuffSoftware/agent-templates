@@ -11,9 +11,10 @@
 // Only for a lease of the wrapper's own (not "already held", not bound to a pid), on Windows. Anything wrong in here is logged by the
 // controller and never changes the job or its exit code. Seams, all optional, in io.gpu: off, cfg, now, setTimer, clearTimer, readCard
 // (async ({maxAgeMs}) -> the shared sample), suspend, resume (a function or a list tried in order), ownProcesses, queuePids,
-// freeRamMb, table (async -> process rows), jobPids (async -> pids of the lease job, or null).
+// freeRamMb (default: the free system RAM in MB), table (async -> process rows), jobPids (async -> pids of the lease job, or null).
 
 import { readdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { freemem } from 'node:os';
 import { join } from 'node:path';
 import { createGpuRun, sideFile } from './gpu-run.mjs';
 import { takeSample } from './gpu-card.mjs';
@@ -139,7 +140,7 @@ export function startGpuWire({ io = {}, platform = process.platform, lease, nest
     run = createGpuRun({
       dir, leaseId: id, key, declared, needMb, readCard, ownProcesses, suspend, resume, queuePids,
       excludePids: [process.pid, helper()?.pid ?? 0],
-      ...(seam.freeRamMb ? { freeRamMb: seam.freeRamMb } : {}),
+      freeRamMb: typeof seam.freeRamMb === 'function' ? seam.freeRamMb : () => Math.round(freemem() / 1048576), // a pause moves the job's card memory into RAM
       ...(seam.cfg ? { cfg: seam.cfg } : {}),
       ...(seam.now ? { now: seam.now } : {}), ...(seam.setTimer ? { setTimer: seam.setTimer } : {}), ...(seam.clearTimer ? { clearTimer: seam.clearTimer } : {}),
       log: (text) => err(`resource-queue: ${text}`),

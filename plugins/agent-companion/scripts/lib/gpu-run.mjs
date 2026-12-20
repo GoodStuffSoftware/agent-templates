@@ -24,7 +24,7 @@
 // After stop() the step in progress makes no new contact except resuming (no pause, no top-up, no further reading), so stop()
 // takes at most: the contact in progress (callMs, or pauseCallMs for a suspend) + two resume rounds of pauseCallMs for each
 // resume function. With the default limits and two resume functions that is 20 s + 2 x 2 x 20 s = 100 s; usually far less.
-// The side file lease-<id>.gpu carries `entries`: [{pid, start}] every process frozen and not yet resumed. It is written BEFORE
+// The side file lease-<id>.gpu carries `pid` (the wrapper's own) and `entries`: [{pid, start}] every process frozen and not yet resumed. It is written BEFORE
 // a suspend call (listing what is about to be frozen), so a wrapper killed hard at any moment leaves a file that names every
 // process that may be frozen. When that write fails, nothing is frozen and the pause counts as failed.
 // Nothing is thrown to the caller; any error is logged once and the next reading tries again.
@@ -112,7 +112,7 @@ export function createGpuRun(opts = {}) {
     const t = now();
     const entries = heldEntries();
     const body = {
-      v: 1, at: t, phase: phase(), program: ys.program ?? null, text, pausedSince: frozenSince,
+      v: 1, at: t, pid: process.pid, phase: phase(), program: ys.program ?? null, text, pausedSince: frozenSince,
       pausedMs: Math.round(frozenNow(t)), memMb: Math.round(memMb), peakMb: Math.round(peakMb), undeclared, entries,
     };
     const sig = [body.phase, body.program, body.text, body.undeclared, body.pausedSince, entries.map(idOf).join(',')].join('|');

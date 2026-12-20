@@ -541,7 +541,7 @@ test('side file: the fields while running, paused and after the resume', async (
   r.run.start();
   await r.clock.advance(30 * S);
   let s = r.side();
-  assert.deepEqual(Object.keys(s).sort(), ['at', 'entries', 'memMb', 'pausedMs', 'pausedSince', 'peakMb', 'phase', 'program', 'text', 'undeclared', 'v']);
+  assert.deepEqual(Object.keys(s).sort(), ['at', 'entries', 'memMb', 'pausedMs', 'pausedSince', 'peakMb', 'phase', 'pid', 'program', 'text', 'undeclared', 'v']);
   assert.equal(s.v, 1);
   assert.equal(s.phase, 'running');
   assert.equal(s.pausedSince, null);
