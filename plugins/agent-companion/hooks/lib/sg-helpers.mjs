@@ -8,7 +8,6 @@ import {
   projectAgentRoots, resolveRoute, routeLayerTag, rungFor, tailRecords, telemetryDir, writeAndExit,
 } from './context.mjs';
 import { mergeLeadEffort } from './lead-effort-live.mjs';
-import { mergeRedoAlert } from './redo-alert.mjs';
 import { mergeKnowledgeNotice } from './knowledge-check.mjs';
 import { commitPendingReviewRound } from './sg-review-rounds.mjs';
 
@@ -55,7 +54,6 @@ export function allowWith(systemMessage, updatedInput, additionalContext) {
   commitPendingReviewRound(); // the spawn goes through: only now does a review count toward review_round_guard (lib/sg-review-rounds.mjs)
   if (updatedInput) updatedInput = sanitizeAgentInput(updatedInput);
   ({ systemMessage, additionalContext } = mergeLeadEffort(systemMessage, additionalContext)); // lead-effort live check (text only)
-  additionalContext = mergeRedoAlert(additionalContext); // redo alert (text only; lib/redo-alert.mjs)
   additionalContext = mergeKnowledgeNotice(additionalContext); // knowledge check notice, once per session (text only; lib/knowledge-check.mjs)
   // Text that is empty or only whitespace is no text. When there is nothing at
   // all to say or change, emit nothing: a bare {hookSpecificOutput:

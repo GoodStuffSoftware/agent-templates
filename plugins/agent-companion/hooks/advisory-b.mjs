@@ -9,7 +9,6 @@
 //   --event task-stop       ledger stop row (PostToolUse TaskStop)
 
 import { readStdin, opt, passthrough, callerIsSubagent, sessionIsSubagent, isCloudSession } from './lib/context.mjs';
-import { briefLedgerFields } from './lib/redo-alert.mjs';
 import { knowledgeSessionStart, knowledgePrompt, knowledgeAfterTool } from './lib/knowledge-hook.mjs';
 import { sharedResourcesNote, ensureLauncher, capacityNote } from './lib/resource-line.mjs';
 import { keepWarmToolNote, keepWarmPingNote, KEEP_WARM_MAX_DEFAULT_MIN } from './lib/keep-warm.mjs';
@@ -35,7 +34,7 @@ try {
     if (EVENT === 'worker-stop') await logLongRunSummary(p); // the "why" row of a worker that passed the long-run mark (lib/long-run.mjs)
     if (wantF14 || wantF10) {
       if (EVENT === 'worker-start') ledgerWrite(p.session_id, 'start', p);
-      else ledgerWrite(p.session_id, 'stop', p, Date.now(), { status: workerStatus(p), ...briefLedgerFields(p) });
+      else ledgerWrite(p.session_id, 'stop', p, Date.now(), { status: workerStatus(p) });
     }
     passthrough();
   }

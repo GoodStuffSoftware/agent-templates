@@ -86,13 +86,13 @@ test('the step-down value always differs from the base, and a base already at th
   assert.equal(holdoutChange(brev, 'brevity_telemetry', { type: 'boolean', default: true }, undefined), null);
 });
 
-test('shipped defaults: rate 0.10, the 15 listed features, self_review_parity declared on', () => {
+test('shipped defaults: rate 0.10, the 14 listed features, self_review_parity declared on', () => {
   const m = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig ?? JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).options;
   assert.equal(m.holdout_rate.default, 0.1);
   const list = m.holdout_features.default.split(',');
-  assert.equal(list.length, 15);
+  assert.equal(list.length, 14);
   for (const e of REGISTRY.filter((x) => x.holdout)) assert.ok(list.includes(e.id), e.id);
-  for (const f of ['checkpoint', 'git_brief', 'knowledge_capture', 'knowledge_check', 'poll_guard', 'question_dialog', 'redo_alert', 'self_review_parity', 'struggle_detector']) assert.ok(list.includes(f), f);
+  for (const f of ['checkpoint', 'git_brief', 'knowledge_capture', 'knowledge_check', 'poll_guard', 'question_dialog', 'self_review_parity', 'struggle_detector']) assert.ok(list.includes(f), f);
   assert.equal(m.self_review_parity.type, 'boolean');
   assert.equal(m.self_review_parity.default, true);
 });
@@ -280,4 +280,19 @@ test('a missing or broken registry fails open: context.mjs still loads, options 
       assert.deepEqual(JSON.parse(res.stdout), { guard: 'warn', held: [] }, variant);
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a saved holdout_features list that still names a retired feature is accepted: no error, no effect on the others', () => {
+  const { done } = sandbox();
+  try {
+    const s = heldId('brevity', 0.5);
+    process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE = '0.5';
+    process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_FEATURES = 'redo_alert,brevity';
+    resetSettingsHomeCache(); setHoldoutSessionForTests(s);
+    assert.deepEqual(sessionHoldouts(s).map((h) => h.feature), ['brevity']);
+    assert.equal(opt('redo_alert', true), true, 'an old explicit value changes nothing');
+  } finally {
+    for (const k of ['HOLDOUT_RATE', 'HOLDOUT_FEATURES']) delete process.env[`CLAUDE_PLUGIN_OPTION_${k}`];
+    done();
+  }
 });

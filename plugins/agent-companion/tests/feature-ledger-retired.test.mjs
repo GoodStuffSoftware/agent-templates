@@ -37,6 +37,12 @@ test('S10: the retired code-graph nudge text is charged to code_graph, whichever
   assert.deepEqual(attributeLines(null, nudge, 10), [['code_graph', 10]]);
 });
 
+test('the retired redo-alert note is charged to redo_alert, whichever hook delivered it', () => {
+  const note = 'third attempt at this task: re-brief it or move it up a rung instead of retrying';
+  assert.equal(attribute(null, note), 'redo_alert');
+  assert.equal(attribute('spawn-guard.mjs', note), 'redo_alert');
+});
+
 const scanOf = (injections) => ({
   sessions: new Map([['s1', { proj: 'projA', mainUnits: 50, subUnits: 50 }]]), injections,
   totalUnits: 100, files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [],

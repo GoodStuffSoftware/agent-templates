@@ -15,7 +15,6 @@ import { makeFixture, runHook, readJsonl, PLUGIN_ROOT } from './helpers.mjs';
 import { cleanGitEnv } from '../scripts/lib/git-env.mjs';
 import { holdoutFraction } from '../hooks/lib/holdout.mjs';
 import { KC_MARKER, KC_LEAD_NOTICE } from '../hooks/lib/knowledge-check.mjs';
-import { REDO_NOTE } from '../hooks/lib/redo-alert.mjs';
 import { openCodeDb, internName, closeDb } from '../scripts/lib/code-index/db.mjs';
 import { normPath } from '../scripts/lib/code-index/repos.mjs';
 import { indexDir } from '../hooks/lib/code-index-hook.mjs';
@@ -184,7 +183,7 @@ test('delegation_guard (hooks/delegation-guard.mjs): control warns at the thresh
 // ---- the features applied at a spawn: hooks/spawn-guard.mjs ----------------------------------------------------------
 // One hook serves several features, so each spawn session id is in the control arm of every other spawn feature: only the
 // feature under test differs between the held-out run and the control run.
-const SPAWN_FEATURES = ['self_review_parity', 'brevity', 'writer_split', 'redo_alert', 'knowledge_check', 'code_index'];
+const SPAWN_FEATURES = ['self_review_parity', 'brevity', 'writer_split', 'knowledge_check', 'code_index'];
 const spawnSid = (feature, held) => sidFor(feature, held, SPAWN_FEATURES);
 const RUNG = 'agent-companion:ac-sonnet-medium'; // a rung whose definition does not carry the self-review protocol
 const BUILD_BRIEF = 'TYPE: bounded-feature\nadd the flag';
@@ -297,37 +296,6 @@ test('writer_split (hooks/spawn-guard.mjs), with no list set: a session the hash
     const held = runSpawn(fx, spawnSid('writer_split', true), SIX, { cwd: repo });
     assert.doesNotMatch(held.ctx, /agent-companion \(writer split\)/);
   } finally { fx.cleanup(); }
-});
-
-// redo_alert: two earlier runs of the same brief (SubagentStop ledger rows), then a third spawn of it.
-const REDO_BRIEF = 'TYPE: bounded-feature\nROLE: writer\n\nThe upload client in src/net/uploader.ts gives up on the first network error. Add retry with exponential backoff (base 200 ms, factor 2, at most 5 attempts, jitter up to 20 percent) for connection resets and 502, 503 and 504 responses only; a 4xx must never be retried. Expose the attempt count in the returned result and log each retry at debug level through the existing logger. Cover the schedule, the 4xx case and the give-up case in tests/uploader.retry.test.mjs with a fake clock.';
-function seedEarlierRuns(fx) {
-  for (const agentId of ['h1', 'h2']) {
-    const sub = join(fx.dir, 'projects', 'p', 'earlier-lead', 'subagents');
-    mkdirSync(sub, { recursive: true });
-    writeFileSync(join(sub, `agent-${agentId}.jsonl`), JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: REDO_BRIEF }] } }) + '\n');
-    const r = runHook('hooks/advisory-b.mjs', {
-      session_id: 'earlier-lead', agent_id: agentId, agent_type: RUNG, transcript_path: join(fx.dir, 'projects', 'p', 'earlier-lead.jsonl'),
-      last_assistant_message: 'STATUS: partial\nthe rest',
-    }, { args: ['--event', 'worker-stop'] });
-    assert.equal(r.status, 0, r.stderr);
-  }
-}
-test('redo_alert (hooks/spawn-guard.mjs): a control spawn of a brief run twice before gets the note and a row, a held-out one does not', () => {
-  const fx = makeFixture();
-  try {
-    seedEarlierRuns(fx);
-    const ctl = runSpawn(fx, spawnSid('redo_alert', false), REDO_BRIEF);
-    assert.ok(ctl.ctx.includes(REDO_NOTE), ctl.ctx);
-    assert.equal(tele(fx, 'denials.jsonl').filter((d) => d.guard === 'redo-alert').length, 1);
-  } finally { fx.cleanup(); }
-  const fx2 = makeFixture();
-  try {
-    seedEarlierRuns(fx2);
-    const held = runSpawn(fx2, spawnSid('redo_alert', true), REDO_BRIEF);
-    assert.ok(!held.ctx.includes(REDO_NOTE));
-    assert.deepEqual(tele(fx2, 'denials.jsonl').filter((d) => d.guard === 'redo-alert'), []);
-  } finally { fx2.cleanup(); }
 });
 
 // ---- poll_guard: hooks/poll-guard.mjs, the advice (the Monitor loop deny reads its option without the holdout, on purpose) ----

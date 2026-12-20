@@ -8,7 +8,6 @@ import {
   modelTiers, opt, resolveRoute, taskTypeDef,
 } from './context.mjs';
 import { leadEffortLive } from './lead-effort-live.mjs';
-import { redoAlertCheck } from './redo-alert.mjs';
 import { callerSpawnRow, isParityType, writerFromCaller } from './self-review.mjs';
 
 export function resolveSpawnRoute({
@@ -43,7 +42,6 @@ export function resolveSpawnRoute({
   const callerModel = (callerMeta && callerMeta.model) || null;
   const callerEffort = p.effort?.level || (callerMeta && callerMeta.effort) || null;
   const leadLive = leadEffortLive({ sid, subagentCaller, callerEffort, isCanary }); // telemetry fields; text goes out via allowWith
-  redoAlertCheck({ p, brief, isCanary, enabled: opt('redo_alert', true) }); // held until an allow is emitted (allowWith)
   let writerInferred = null;     // the caller-derived writer, while it is the one in use
   let writerInferProblem = null; // why inference was tried and yielded no writer
   // What the calling subagent was seen running, for inference: its model only

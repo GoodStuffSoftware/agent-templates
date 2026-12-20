@@ -141,7 +141,7 @@ export const TEXT_FEATURE = [
   [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'], // kept for transcripts written before 0.36.1 (also the triage line)
   [/\[agent-companion\] subagent context:|\] subagent .* handed off: "DONE: partial/, 'subagent_handoff_limits'],
   [/\[agent-companion\] \d+ of \d+ steps used:|\[agent-companion\] Step \d+: the checkpoint your brief set/, 'step_budget'],
-  [/namegate guard/, 'namegate'], [/third attempt at this task/, 'redo_alert'],
+  [/namegate guard/, 'namegate'], [/third attempt at this task/, 'redo_alert'], // redo_alert retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it
   [/\[agent-companion: knowledge check\]|brief gets a knowledge check clause/, 'knowledge_check'],
   [/\[agent-companion\] One-wait rule for workers|\[agent-companion\] Refused: a second sleep, poll or watch loop/, 'worker_wait'],
   [/agent-companion \(writer split\)|\[code-index\] Read these line ranges/, 'writer_split'],

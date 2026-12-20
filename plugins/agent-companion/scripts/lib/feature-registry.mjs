@@ -106,10 +106,6 @@ export const REGISTRY = [
   // ends partial costs at least one follow-on spawn (a startup plus a few turns); conservative.
   { id: 'writer_split', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['writer_split*'], hooks: [], guards: [], cost: 'inject',
     saving: hold('writer spawns ending partial or at the handoff limit, held-out vs control'), benefit: null },
-  // unitsPer 1.0: one follow-on spawn of a redo is at least a startup plus a few turns (one 1.14 u rebuild at 200K opus);
-  // conservative estimate, replaced by the median units of such a spawn from the scan when available.
-  { id: 'redo_alert', class: T, holdout: ho('off', 'redo_followons', 1.0), options: ['redo_alert'], hooks: [], guards: ['redo-alert'], cost: 'inject',
-    saving: hold('further same-TYPE spawns after the alert point, held-out vs control'), benefit: null },
   // unitsPer 0.5: one operator correction costs about four cache-read turns of rework (4 x 0.13 u); conservative estimate.
   { id: 'struggle_detector', class: T, holdout: ho('off', 'corrections', 0.5, true), options: ['struggle_detector'], hooks: ['struggle-detector.mjs'], guards: [], cost: 'inject',
     saving: hold('flagged prompts after a fire and operator corrections per session, held-out vs control'), benefit: null },
@@ -240,6 +236,7 @@ export const RETIRED_FEATURES = [
   { id: 'compact_floor', since: '0.36.18', hooks: ['compact-floor.mjs'] },
   { id: 'mcp_failure', since: '0.36.18', hooks: ['mcp-failure.mjs'] },
   { id: 'status_checks', since: '0.36.18', hooks: ['chip-check.mjs', 'publish-check.mjs'] },
+  { id: 'redo_alert', since: '0.36.22', hooks: [] }, // no hook of its own: its note is found by the 'third attempt at this task' text in feature-ledger-lib.mjs
   { id: 'code_graph', since: '0.36.21', hooks: [] }, // no hook of its own: its nudge text is found by the [code-graph] marker in feature-ledger-lib.mjs
 ];
 
