@@ -7,7 +7,7 @@ A checkpoint offloads a main session's durable state into files that already exi
 1. A trigger asks the session to run the `checkpoint` skill: a whole-line `CHECKPOINT: account switch (session-sync)` in a prompt, a `mark_chapter` call (phase boundary, debounced), or the operator by hand.
 2. The skill runs `scripts/checkpoint.mjs record` (data record, `state/auto-handoff/lead-<sid8>-auto-handoff.md`, secrets redacted), rewrites `<scratchpad>/SESSION-STATE.md` whole, routes new decisions, rules and facts to the decision log, `remember` and project memory, then runs `checkpoint.mjs write`.
 3. `write` verifies every named file (exists, is a file, non-empty, not whitespace-only, written since `--since`; the skill passes the time it started, so a file from an earlier run fails; the 30 minute default applies only when `--since` is omitted). On failure it exits 2 and the previous marker stays untouched. On success it writes the marker atomically and prints `CHECKPOINT ok ...` and `COMPACT: safe=.. worthwhile=..`.
-4. Compaction: PreCompact first saves a checkpoint by itself (see Automatic checkpoint at PreCompact), then prints one pointer line into the summary instructions. SessionStart(`compact`) injects the marker's pointers and the tail of the state file.
+4. Compaction: PreCompact first saves a checkpoint by itself (see Automatic checkpoint at PreCompact), then prints one pointer line into the summary instructions. SessionStart(`compact`) injects the marker's pointers, and the tail of the state file only when `SESSION-STATE.md` is the marker's first file.
 
 An agent cannot run `/compact`; the operator or autocompact does.
 
@@ -23,7 +23,7 @@ An agent cannot run `/compact`; the operator or autocompact does.
 
 ## Automatic checkpoint at PreCompact
 
-Every compaction of a main session (manual or auto) saves a checkpoint with no model step, so the restore always has something to bring back. Never in a subagent. In order:
+Every compaction of a main session (manual or auto) saves a checkpoint with no model step, so the summary always points at a marker. Never in a subagent. In order:
 
 1. Write a fresh lead data record with the same builder as `checkpoint.mjs record` (secrets redacted), and verify it was written in this run.
 2. Read the marker. If a model-run checkpoint wrote it since this session's last compaction (or ever, if it has not compacted), it is richer: keep its `reason` and files, add the record, set `at` to now. If any older file is gone or empty, fall back to the next case.

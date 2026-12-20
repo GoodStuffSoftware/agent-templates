@@ -57,6 +57,7 @@ export function candidateSignal(dir = ledgerDir(), registry = REGISTRY) {
   const n = newestLedger(dir);
   if (!n) return null;
   let l; try { l = JSON.parse(readFileSync(n.file, 'utf8')); } catch { return null; }
+  if (l.totals?.incomplete) return null; // candidates drawn from figures that left files out are not reported
   const c = (l.features || []).filter((f) => f.deprecation?.candidate && registry.some((e) => e.id === f.id));
   if (!c.length) return null;
   return `${c.length} feature(s) are deprecation candidates in the ledger ending ${String(l.window?.until || '').slice(0, 10)}: ${c.map((f) => `${f.id} (${f.deprecation.reason})`).join('; ')}. Report: ${n.file.replace(/\.json$/, '.html')}`;

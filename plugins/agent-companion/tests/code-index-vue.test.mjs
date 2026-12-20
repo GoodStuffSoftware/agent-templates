@@ -198,3 +198,21 @@ test('an index built before .vue was a language gets the symbols from the refill
     } finally { closeDb(db); }
   } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
 });
+
+test('the status line counts .vue as a file the refill fills, not one that waits, when only the JavaScript grammar is ready', { skip: skipDb }, async () => {
+  const js = fakeInstall(['javascript']);
+  const root = mkdtempSync(join(tmpdir(), 'ci-vue-state-'));
+  const repo = join(root, 'repo');
+  mkdirSync(repo, { recursive: true });
+  writeFileSync(join(repo, 'Card.vue'), '<template><p/></template>\n<script>\nfunction openCard() {}\n</script>\n');
+  git(repo, 'init', '-q'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'x');
+  const db = openCodeDb({ path: join(root, 'code.db') });
+  try {
+    await reindexView(db, repo, { parser: { name: 'old', languageFor: (p) => (p.endsWith('.vue') ? 'vue' : null), parse: async () => null } });
+    const { symbolsState } = await import('../scripts/lib/code-index/symbols-state.mjs');
+    const s = symbolsState(db, { dir: js, cfg: loadPins() });
+    assert.equal(s.waiting, 0, 'the refill takes .vue with the JavaScript grammar');
+    assert.equal(s.pending, 1);
+    assert.equal(s.state, 'filling');
+  } finally { closeDb(db); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); rmSync(js, { recursive: true, force: true }); }
+});

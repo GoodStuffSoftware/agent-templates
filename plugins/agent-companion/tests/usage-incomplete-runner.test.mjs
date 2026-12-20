@@ -343,3 +343,16 @@ test('a truncated mark stored by an older version (no fingerprint) loads and is 
     assert.deepEqual(s.run().computed, [], 'no fingerprint to compare with: left alone');
   } finally { fx.cleanup(); }
 });
+
+test('more unread transcripts than the mark lists: a readable transcript that keeps growing does not retry the day', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx, [D[2]]);
+    const at = manySessions(s, D[2], 25);
+    s.run();
+    writeFileSync(at(24), `${boundary('many-24', `${D[2]}T10:30:00Z`)}\n`);
+    assert.deepEqual(s.run().computed, [D[2]], 'it became readable: retried');
+    writeFileSync(at(24), `${boundary('many-24', `${D[2]}T10:30:00Z`)}\n${boundary('many-24', `${D[2]}T10:40:00Z`)}\n`);
+    assert.deepEqual(s.run().computed, [], 'it only grew: left alone');
+  } finally { fx.cleanup(); }
+});

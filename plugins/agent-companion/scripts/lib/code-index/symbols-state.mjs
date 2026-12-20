@@ -4,7 +4,7 @@
 import { grammarStatus, noNet, readParseFailures } from './grammars.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { refillCounts, refillUnreadable } from './indexer.mjs';
+import { refillCounts, refillUnreadable, workLanguages } from './indexer.mjs';
 
 /** Above this many waiting rows nobody checks which are unreadable (one lstat each, on every search): the fill is clearly still running. */
 export const UNREADABLE_CHECK_MAX = 1000;
@@ -26,7 +26,7 @@ const when = (ms, now = Date.now()) => {
 export function symbolsState(db, { dir, cfg, now = Date.now(), repoIds = null, unreadableMax = UNREADABLE_CHECK_MAX } = {}) {
   const g = grammarStatus({ cfg, dir });
   // Only rows a live folder holds count. repoIds (a search passes the repositories it searched) narrows that to their folders.
-  const raw = refillCounts(db, g.languages, { repoIds, reread: false });
+  const raw = refillCounts(db, workLanguages(g), { repoIds, reread: false });
   // Rows the last complete fill pass found no readable file for (their file changed, moved or is gone) cannot be filled now: they are not "to go"
   // (the note comes from index-worker.mjs fillState). That note is a total over all repositories, so for one repository's count the same rows are found
   // again with the refill's own selection (indexer.mjs refillUnreadable, one lstat per row); it does not read the note, so an old note is harmless.
