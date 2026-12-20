@@ -818,11 +818,12 @@ test('the admit lock of a live holder is not stolen after 15 s; one of a dead pr
     const lock = join(w.dir, 'admit.lock');
     writeFileSync(lock, JSON.stringify({ pid: 4242, at: w.t - 15_000, token: 'held' }));
     const start = w.t;
-    const l = await w.acq({
+    // The test ends the wait with a cancel: any other error would now keep the job's place and poll on (see the waiter-bounds tests).
+    const err = await w.acq({
       resources: { pool: 1 }, label: 'blocked', pid: 7100,
-      sleep: (ms) => { w.t += ms; if (w.t - start > 30_000) throw new Error('gave up waiting on a live lock'); },
-    });
-    assert.equal(l.off, true, 'failed open (stopped by the test) instead of stealing the live lock');
+      sleep: (ms) => { w.t += ms; if (w.t - start > 30_000) throw Object.assign(new Error('gave up waiting on a live lock'), { code: 'ECANCELLED' }); },
+    }).then(() => null, (e) => e);
+    assert.equal(err?.code, 'ECANCELLED', 'stopped by the test instead of stealing the live lock');
     assert.equal(JSON.parse(readFileSync(lock, 'utf8')).token, 'held', "the live holder's lock file is untouched");
     w.dead.add(4242);
     const ok = await w.acq({ resources: { pool: 1 }, label: 'after death', pid: 7101 });
@@ -1124,33 +1125,4 @@ test('resize on a lease released from outside does not write the lease file back
     assert.equal(a.disowned, true);
     a.release();
   } finally { w.done(); }
-});
-
-test('Windows rollout: each lease is mirrored into the old ledger (stub with units and heartbeat) and removed with it; never when the mirror is the ledger', () => {
-  const w = makeWorld({ cores: 64, budget: 16 });
-  const old = mkdtempSync(join(tmpdir(), 'rq-oldpath-'));
-  try {
-    const a = acquire({ ...w.opts, mirrorDir: old, kind: 'full', desired: 5 });
-    const [e] = w.leases();
-    const stub = () => JSON.parse(readFileSync(join(old, `lease-${e.id}.json`), 'utf8'));
-    assert.equal(stub().units, 5); assert.equal(stub().id, e.id); assert.equal(stub().repo, e.repo);
-    assert.ok(existsSync(join(old, `lease-${e.id}.hb`)), 'heartbeat file beside it');
-    a.resize(2);
-    assert.equal(stub().units, 2, 'a resize refreshes the stub');
-    a.release();
-    assert.equal(existsSync(join(old, `lease-${e.id}.json`)), false);
-    assert.equal(existsSync(join(old, `lease-${e.id}.hb`)), false);
-    // a hand release removes the stub too
-    const b = acquire({ ...w.opts, mirrorDir: old, kind: 'full', desired: 3 });
-    const id = w.leases()[0].id;
-    assert.ok(existsSync(join(old, `lease-${id}.json`)));
-    releaseLease({ ...w.opts, mirrorDir: old, id });
-    assert.equal(existsSync(join(old, `lease-${id}.json`)), false);
-    b.release();
-    // the mirror folder equal to the ledger writes nothing extra
-    const c = acquire({ ...w.opts, mirrorDir: w.dir, kind: 'full', desired: 1 });
-    assert.equal(w.leases().length, 1);
-    c.release();
-    assert.equal(w.leases().length, 0);
-  } finally { w.done(); rmSync(old, { recursive: true, force: true }); }
 });

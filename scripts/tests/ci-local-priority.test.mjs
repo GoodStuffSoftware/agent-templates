@@ -4,6 +4,7 @@
 // test runs a copy of ci-local over two tiny probe test files in a throwaway tree.
 
 import test from 'node:test';
+import { copyPluginFiles } from './plugin-copy.mjs';
 import assert from 'node:assert/strict';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync,
@@ -100,10 +101,7 @@ test('the suite processes and their children inherit the below-normal priority s
     mkdirSync(join(root, 'old-locks'));
     writeFileSync(join(tree, 'scripts', 'ci-local.mjs'), readFileSync(join(REPO, 'scripts', 'ci-local.mjs')));
     mkdirSync(join(tree, 'plugins', 'agent-companion', 'scripts'), { recursive: true });
-    for (const rel of [['scripts', 'ci-budget.mjs'], ['scripts', 'lib', 'resource-rules.mjs'], ['scripts', 'lib', 'reaper.mjs'], ['scripts', 'lib', 'run-control.mjs'], ['scripts', 'lib', 'lease-tmp.mjs'], ['scripts', 'lib', 'win-proc.mjs'], ['scripts', 'lib', 'is-main.mjs'], ['scripts', 'lib', 'live-capacity.mjs'], ['scripts', 'lib', 'queue-alerts.mjs'], ['hooks', 'lib', 'context.mjs'], ['hooks', 'lib', 'holdout.mjs'], ['hooks', 'lib', 'hook-io.mjs'], ['hooks', 'lib', 'cloud-runners.mjs'], ['hooks', 'lib', 'routing-profile.mjs'], ['config', 'resource-rules.json']]) {
-      mkdirSync(dirname(join(tree, 'plugins', 'agent-companion', ...rel)), { recursive: true });
-      writeFileSync(join(tree, 'plugins', 'agent-companion', ...rel), readFileSync(join(REPO, 'plugins', 'agent-companion', ...rel)));
-    }
+    copyPluginFiles(join(REPO, 'plugins', 'agent-companion'), join(tree, 'plugins', 'agent-companion')); // the entry files and every file they import
     for (const f of ['human.mjs', 'results.mjs']) {
       writeFileSync(join(tree, 'scripts', 'ci-reporters', f), readFileSync(join(REPO, 'scripts', 'ci-reporters', f)));
     }

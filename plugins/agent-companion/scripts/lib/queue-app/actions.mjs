@@ -269,12 +269,15 @@ export function decorateView(view, status, { enabled }) {
   return view;
 }
 
+/** Whether an agent session started this process: Claude Code sets CLAUDECODE or CLAUDE_CODE_SESSION_ID in the programs it runs. */
+export const startedByAgent = (env) => Boolean(env && (env.CLAUDECODE || env.CLAUDE_CODE_SESSION_ID));
+
 /**
  * Whether the page may carry controls. View only when an agent session started the app, so an agent cannot move jobs in the real
  * queue; the exception is a queue of its own (CI_BUDGET_DIR pointing away from the default folder). A normal terminal has them.
  */
 export function controlMode(env, defaultDir, dir, { realpath = realpathSync.native } = {}) {
-  const agent = Boolean(env.CLAUDECODE || env.CLAUDE_CODE_SESSION_ID);
+  const agent = startedByAgent(env);
   if (!agent) return { enabled: true, why: '', end: { enabled: true, why: '', only: null } };
   // A queue of its own: the folder is known, and is not the real one, inside it or holding it, however it is spelled. Not known = not own.
   const a = canonDir(dir, realpath); const b = canonDir(defaultDir, realpath);
@@ -386,7 +389,7 @@ export function createActions({ dir, readStatus, now = Date.now, log = null, ops
     const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
     if (b.action === 'end') return doEnd(b);
     if (Object.hasOwn(RUN_ACTIONS, b.action)) return doRunning(b);
-    const action = ACTIONS[b.action] ? b.action : null;
+    const action = Object.hasOwn(ACTIONS, b.action) ? b.action : null;
     if (!action) return { ok: false, code: 'bad-request', message: 'That action is not known.' };
     if (ACTIONS[action].global) return doGlobal(action, b);
     if (typeof b.id !== 'string' || !ID_RE.test(b.id)) return { ok: false, code: 'bad-request', message: 'That job number is not valid.' };

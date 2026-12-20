@@ -452,12 +452,14 @@ if (typeof document !== 'undefined') (() => {
       setText(sum.querySelector('.project'), job.project && job.project !== label ? job.project : '');
       const extra = namedOf(job);
       const tag = sum.querySelector('.tag');
-      const note = job.state !== 'running' && job.state !== 'waiting' ? job.state : '';
+      // A running job paused for a program outside the queue: the view's sentence stands where the state would be.
+      const gpuText = kind === 'running' && job.gpuPause && typeof job.gpuPause.text === 'string' && job.state === 'running' ? job.gpuPause.text : '';
+      const note = gpuText || (job.state !== 'running' && job.state !== 'waiting' ? job.state : '');
       setText(sum.querySelector('.slotcount'), slotsText(job) || (note ? extra.join(', ') : ''));
       const tagText = note || extra.join(', ');
       setText(tag, tagText);
       setHidden(tag, !tagText);
-      setClass(tag, note ? (job.state === 'paused' ? 'tag warn' : 'tag bad') : 'tag');
+      setClass(tag, note ? (gpuText || job.state === 'paused' ? 'tag warn' : 'tag bad') : 'tag');
       const lead = sum.querySelector('.lead');
       const since = kind === 'running' ? job.startedAt : job.queuedAt;
       setText(sum.querySelector('.time'), since !== null && since !== undefined && now !== null ? fmtDur(now - since) : '');
@@ -479,13 +481,13 @@ if (typeof document !== 'undefined') (() => {
         factRow(li, 'why', why.textContent, reasons.length > 1);
       }
       // A pause is already said by the mark and the reason; the State line is for the other odd states.
-      factRow(li, 'state', job.state === 'running' || job.state === 'waiting' || job.state === 'paused' ? '' : stateWords(job.state), Boolean(note) && job.state !== 'paused');
+      factRow(li, 'state', gpuText || (job.state === 'running' || job.state === 'waiting' || job.state === 'paused' ? '' : stateWords(job.state)), Boolean(gpuText) || (Boolean(note) && job.state !== 'paused'));
       setText(fact(li, 'session'), job.session || 'not known');
       setText(fact(li, 'worktree'), job.worktree || 'not known');
       setText(fact(li, 'resources'), resourcesText(job));
       setText(fact(li, 'pid'), job.pid === null || job.pid === undefined ? 'not known' : String(job.pid));
       setText(fact(li, 'when'), since ? fmtClock(since, true) : 'not known');
-      setText(fact(li, 'idle'), job.idleMs === null || job.idleMs === undefined ? 'not known' : `${fmtDur(job.idleMs)} ago`);
+      setText(fact(li, 'idle'), gpuText ? 'paused on purpose, not idle' : job.idleMs === null || job.idleMs === undefined ? 'not known' : `${fmtDur(job.idleMs)} ago`);
       if (kind === 'waiting') updateControls(li, job, now);
       else updateRunControls(li, job, now);
     };
@@ -1041,9 +1043,13 @@ if (typeof document !== 'undefined') (() => {
     const records = Array.isArray(view.cancels) ? view.cancels : [];
     for (const [id, e] of Array.from(app.cancelling)) {
       if (!own && view.at !== e.lastAt) { e.reads += 1; e.lastAt = view.at; }
-      const r = running.find((j) => j.id === id);
+      const r = running.find((j) => j.id === id || (e.kind === 'waiting' && j.tid === id)); // a waiting job's id is its ticket; its lease carries it as tid
       const w = waiting.find((j) => j.id === id);
-      const say = (text) => app.msgs.set(id, { ok: false, text, at: Date.now(), act: 'cancel' });
+      const say = (text) => { // a job that started under its own lease id has a row keyed by that id: the line goes there too
+        const m = { ok: false, text, at: Date.now(), act: 'cancel' };
+        app.msgs.set(id, m);
+        if (r && r.id !== id) app.msgs.set(r.id, m);
+      };
       const here = r || w;
       if (here) { // where the job is, and when it began, for the result line and its record
         const list = r ? running : waiting;

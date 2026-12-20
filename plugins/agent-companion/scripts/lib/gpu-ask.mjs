@@ -1,0 +1,152 @@
+// gpu-ask.mjs: before `resource-queue.mjs run` queues a command, find out whether the command will load the graphics card, so the
+// run can ask for the `gpu` slot by itself. Two sources: the command (gpu-command.mjs reads its words and, for a Python script, the
+// script and the modules it imports) and the job's own past runs (gpu-jobs.mjs, keyed by repository, program and first script).
+// Never throws and never waits for long: the command is read within about 100 ms, whatever it names.
+
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { gpuCommand, gpuOffInText, winPath, RUN_LIMITS, SERVER_OFF } from './gpu-command.mjs';
+import { gpuJobKey, gpuRecord } from './gpu-jobs.mjs';
+import { scanCommand, wordsOf, stripPrefix, psScanText } from '../../hooks/lib/resource-gate.mjs';
+import { projectLabel } from '../ci-budget.mjs';
+
+export const ASK_MS = 100;
+const MAX_DEPTH = 3;
+const baseName = (w) => String(w ?? '').replace(/\\/g, '/').split('/').pop().replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();
+const OFF_VALUE = /^\s*(?:-1)?\s*$/;
+
+/** The checkout's top folder: the nearest folder at or above `cwd` that holds `.git` (a folder, or a file in a linked worktree). */
+export function checkoutRoot(cwd, exists = existsSync) {
+  let d = resolve(cwd);
+  for (let i = 0; i < 40; i += 1) {
+    if (exists(join(d, '.git'))) return d;
+    const up = dirname(d);
+    if (up === d) break;
+    d = up;
+  }
+  return resolve(cwd);
+}
+
+const quote = (t) => (/^[\w@%+=:,./-]+$/.test(t) ? t : `'${String(t).replace(/'/g, `'\\''`)}'`);
+
+/** The command as the one text the gate reads (the same form classFromCommand builds). */
+export function commandText(command, shell) {
+  return shell || command.length === 1 ? String(command[0]) : command.map((t) => quote(String(t).replace(/\\/g, '/'))).join(' ');
+}
+
+/** The text a shell wrapper runs (bash -c, cmd /c, powershell -Command), or null. */
+function innerText(w) {
+  const cmd = baseName(w[0]);
+  const args = w.slice(1);
+  if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(cmd)) {
+    const i = args.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a));
+    return i >= 0 && args[i + 1] !== undefined ? args[i + 1] : null;
+  }
+  if (cmd === 'cmd') {
+    const i = args.findIndex((a) => /^\/{1,2}[ck]$/i.test(a));
+    return i >= 0 ? args.slice(i + 1).join(' ') : null;
+  }
+  if (cmd === 'powershell' || cmd === 'pwsh') {
+    const i = args.findIndex((a) => /^-(?:c|command)$/i.test(a));
+    return i >= 0 ? args.slice(i + 1).join(' ') : null;
+  }
+  return null;
+}
+
+/**
+ * Every plain command inside the text: segments split as the gate splits them, shell wrappers opened up to MAX_DEPTH.
+ * A leading `cd <dir>` moves the folder for what follows. Returns [{ raw, words, cwd }].
+ */
+function leaves(text, cwd, depth, out, platform) {
+  let here = cwd;
+  for (const seg of scanCommand(text).segments) {
+    const raw = wordsOf(seg.text);
+    if (!raw.length) continue;
+    const { words } = stripPrefix(raw);
+    if (!words.length) continue;
+    const head = baseName(words[0]);
+    if ((head === 'cd' || head === 'pushd') && words[1] && !words[1].startsWith('-')) { here = resolve(here, winPath(words[1], platform)); continue; }
+    const inner = depth < MAX_DEPTH ? innerText(words) : null;
+    if (inner !== null) leaves(inner, here, depth + 1, out, platform);
+    else out.push({ raw, words: words.map((x) => winPath(x, platform)), cwd: here }); // Git Bash writes C:/x as /c/x
+  }
+  return out;
+}
+
+// Commands that only set the stage; a line is never remembered under one of them.
+const HOUSEKEEPING = new Set([
+  'echo', 'printf', 'cd', 'pushd', 'popd', 'pwd', 'test', '[', '[[', 'export', 'set', 'unset', 'source', '.', 'mkdir', 'cp', 'mv', 'rm', 'cat', 'tee',
+  'sleep', 'true', 'false', 'exit', 'git', 'ls', 'touch', 'type', 'head', 'tail', 'grep', 'wait', 'read', 'eval', 'env', 'date', 'time', 'timeout', 'nohup',
+]);
+
+/**
+ * The key a command line is remembered under: the first command that names a script, else the first one that is not housekeeping,
+ * else none. It depends on the line only, so the same line gives the same key on every run.
+ */
+function jobKey(found, exists) {
+  let second = null;
+  for (const lf of found) {
+    let key = null;
+    try { key = gpuJobKey({ repo: projectLabel(lf.cwd), words: lf.words, cwd: lf.cwd, root: checkoutRoot(lf.cwd, exists) }) ?? null; } catch { key = null; }
+    if (!key) continue;
+    if (key.split('|')[2]) return key;
+    if (second === null && !HOUSEKEEPING.has(baseName(lf.words[0]))) second = key;
+  }
+  return second;
+}
+
+const mbText =(mb) => `${(mb / 1024).toFixed(1)} GB`;
+
+/**
+ * What `run` should know about the command's use of the card.
+ * in: { command: string[], shell, cwd, env, dir (ledger folder), noGpu, declared (the request already names gpu), now, deps }
+ * out: { ask: boolean, key, needMb, why, server, record }
+ *   ask   - add the `gpu` slot (the command uses the card, or its record says it did); false when declared or a server
+ *   key   - the job's key for the ledger of past runs, or null
+ *   needMb - the card memory to wait for: the record's, else 0 (the caller puts --gpu-mem in front)
+ *   source - 'command' (the guess; --no-gpu turns it off) or 'record' (past runs; --no-gpu does not)
+ *   why   - one plain line saying why `ask` is true
+ */
+export function askGpu({ command, shell = '', cwd = process.cwd(), env = process.env, dir = '', noGpu = false, declared = false, now = Date.now, deps = {} } = {}) {
+  const out = { ask: false, key: null, needMb: 0, why: '', server: false, record: null, source: '' };
+  if (!Array.isArray(command) || !command.length) return out;
+  const t0 = now();
+  const text0 = commandText(command, shell);
+  const text = shell === 'powershell' ? psScanText(text0) : text0;
+  const found = leaves(text, cwd, 0, [], deps.platform ?? process.platform);
+  if (!found.length) return out;
+  const envOff = Object.prototype.hasOwnProperty.call(env, 'CUDA_VISIBLE_DEVICES') && OFF_VALUE.test(String(env.CUDA_VISIBLE_DEVICES ?? ''));
+  const textOff = envOff || gpuOffInText(text0);
+
+  let hit = null; let offBy = '';
+  // --no-gpu drops the guess from the command, but a server is still a server and an explicit off switch still counts.
+  if (!declared) {
+    for (const lf of found) {
+      const left = ASK_MS - (now() - t0);
+      if (left <= 0) break;
+      const g = gpuCommand(lf.words, { rawWords: lf.raw, cwd: lf.cwd, textOff, limits: { ...RUN_LIMITS, ms: Math.max(5, left) }, ...(deps.read ? { read: deps.read, stat: deps.stat } : {}) });
+      if (g.gpu) { if (!noGpu) { hit = { lf, why: g.why }; break; } } else if (g.off === SERVER_OFF) out.server = true;
+      else if (g.off) offBy = g.off;
+    }
+  }
+  if (hit) out.server = false;
+
+  out.key = jobKey(found, deps.exists);
+
+  if (out.key && dir) {
+    try { out.record = (deps.record ?? gpuRecord)(dir, out.key); } catch { out.record = null; }
+  }
+  out.needMb = out.record?.usedCard ? out.record.needMb : 0;
+
+  if (out.server) return out; // a server is left alone, whatever the record says
+  const recordYes = Boolean(out.record?.usedCard) && !offBy;
+  if (declared) return out;
+  if (hit) {
+    out.ask = true; out.source = 'command';
+    out.why = `this command uses the graphics card (${hit.why}), so it also takes the gpu slot`;
+  } else if (recordYes) {
+    out.ask = true; out.source = 'record';
+    out.why = `this job used ${mbText(out.record.needMb)} of the graphics card last time, so it also takes the gpu slot`;
+  }
+  return out;
+}

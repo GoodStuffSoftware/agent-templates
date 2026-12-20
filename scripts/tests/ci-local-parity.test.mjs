@@ -20,6 +20,7 @@
 // Run from the repo root:  node --test scripts/tests/*.test.mjs
 
 import test from 'node:test';
+import { copyPluginFiles } from './plugin-copy.mjs';
 import assert from 'node:assert/strict';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, readdirSync,
@@ -225,10 +226,7 @@ function buildThrowawayRepo() {
   ].join('\n'));
   writeFileSync(join(repo, 'scripts', 'ci-local.mjs'), readFileText(SCRIPT));
   mkdirSync(join(repo, 'plugins', 'agent-companion', 'scripts'), { recursive: true });
-  for (const rel of [['scripts', 'ci-budget.mjs'], ['scripts', 'lib', 'resource-rules.mjs'], ['scripts', 'lib', 'reaper.mjs'], ['scripts', 'lib', 'run-control.mjs'], ['scripts', 'lib', 'lease-tmp.mjs'], ['scripts', 'lib', 'win-proc.mjs'], ['scripts', 'lib', 'is-main.mjs'], ['scripts', 'lib', 'live-capacity.mjs'], ['scripts', 'lib', 'queue-alerts.mjs'], ['hooks', 'lib', 'context.mjs'], ['hooks', 'lib', 'holdout.mjs'], ['hooks', 'lib', 'hook-io.mjs'], ['hooks', 'lib', 'cloud-runners.mjs'], ['hooks', 'lib', 'routing-profile.mjs'], ['config', 'resource-rules.json']]) { // ci-local imports it
-    mkdirSync(dirname(join(repo, 'plugins', 'agent-companion', ...rel)), { recursive: true });
-    writeFileSync(join(repo, 'plugins', 'agent-companion', ...rel), readFileText(join(dirname(SCRIPT), '..', 'plugins', 'agent-companion', ...rel)));
-  }
+  copyPluginFiles(join(dirname(SCRIPT), '..', 'plugins', 'agent-companion'), join(repo, 'plugins', 'agent-companion')); // the entry files and every file they import
   // ci-local runs node --test suites through its own reporters, resolved
   // next to itself; without them the suite would fail at once and the kill
   // below would land on an already-finished run.

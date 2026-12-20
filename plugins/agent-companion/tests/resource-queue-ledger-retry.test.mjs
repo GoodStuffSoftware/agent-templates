@@ -74,10 +74,12 @@ test('EPERM that outlasts the window fails open, writes a bypass row and says ho
   } finally { restore(); w.done(); }
 });
 
-test('a non-transient error fails open at once, without waiting out the window', async () => {
+// A non-transient error elsewhere keeps the place for a while (resource-queue-waiter-bounds.test.mjs); a ledger folder that
+// cannot be written at all, as here, fails open at once.
+test('a non-transient error in a folder that cannot be written fails open at once, without waiting out the window', async () => {
   const w = makeWorld({ ledgerRetryMs: 60_000 });
   const restore = patchFs('writeFileSync', (real, args) => {
-    if (onAdmitLock(args)) throw fault('ENOSPC');
+    if (onAdmitLock(args) || String(args[0]).includes('.probe-')) throw fault('ENOSPC');
     return real(...args);
   });
   try {
@@ -113,7 +115,7 @@ test('the ticket create retries a transient error with backoff, then queues norm
 test('the ticket create and the mkdir fail open after the window, each naming its site', async () => {
   const w = makeWorld({ ledgerRetryMs: 3000 });
   let restore = patchFs('writeFileSync', (real, args) => {
-    if (String(args[0]).includes('ticket-') && args[2]?.flag === 'wx') throw fault('EACCES');
+    if (String(args[0]).includes('ticket-') && args[2]?.flag === 'wx') throw fault('EPERM');
     return real(...args);
   });
   try {
@@ -126,7 +128,7 @@ test('the ticket create and the mkdir fail open after the window, each naming it
   try {
     assert.equal((await w.acq({ box: 1, label: 'mkdir' })).off, true);
     const rows = bypassRows(w);
-    assert.deepEqual(rows.map((r) => [r.site, r.code]), [['ticket-create', 'EACCES'], ['mkdir', 'EBUSY']]);
+    assert.deepEqual(rows.map((r) => [r.site, r.code]), [['ticket-create', 'EPERM'], ['mkdir', 'EBUSY']]);
     assert.ok(rows.every((r) => r.retried_ms >= 3000));
   } finally { restore(); w.done(); }
 });
