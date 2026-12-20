@@ -2,7 +2,8 @@
 // plain git (hooks/lib/handoff-limit.mjs). Default-deny, strict: shellHandoffCheck says whether a command only writes or reads the worker's own
 // files (its auto record and the one deliverable its brief names). briefDeliverable finds that deliverable. The shell's real quoting rules are
 // parsed here; anything not recognised is refused with a reason. Platform-dependent code takes `platform` ('win32', else posix) and does its
-// own path work on strings (no node:path), so the Windows rules run the same on Linux. Nothing here touches the disk.
+// own path work on strings (no node:path), so the Windows rules run the same on Linux. The only disk access: briefDeliverable asks whether a folder exists.
+import { existsSync } from 'node:fs';
 
 // --- Paths ---------------------------------------------------------------------------------------------------
 // A comparison key for an absolute path, or null when it is not one this code can name safely (relative, UNC, drive-relative, a `..`, a trailing
@@ -47,12 +48,12 @@ const BARE = /^[A-Za-z0-9_.,:@%+=/-]$/; // all a word outside quotes may hold; n
 const WHY = {
   '`': 'a backtick', '(': '( ) (subshell)', ')': '( ) (subshell)', '{': '{ } (brace expansion or group)', '}': '{ } (brace expansion or group)',
   '*': 'a wildcard', '?': 'a wildcard', '[': 'a wildcard', ']': 'a wildcard', '~': '~ (home expansion)', '#': '# (a comment)', '!': '! outside quotes',
-  '\r': 'a carriage return (write the command with plain line ends)',
-  '\\': 'a backslash outside quotes (the shell drops it, so a path written with them names another file: quote the path or use /)',
+  '\r': 'a carriage return (use plain line ends)',
+  '\\': 'a backslash outside quotes (quote the path or use /)',
 };
-const NO_VAR = '$ here (only $F or ${F} of a one-letter variable assigned earlier in the command, not ${F:-x}, $Fx or an unassigned name)';
+const NO_VAR = '$ here: only $F or ${F}, a one-letter variable set earlier in the command';
 const VAR = /^\$(?:([A-Za-z])(?![A-Za-z0-9_])|\{([A-Za-z])\})/;
-const HEREDOC = /<<[ \t]*(["'])([A-Za-z_][A-Za-z0-9_]*)\1(?=$|[ \t\n;&])/y;
+const HEREDOC = /<<[ \t]*(["'])([A-Za-z_][A-Za-z0-9_]*)\1/y;
 const VALUE = /^[^\s'"*?[\]{}~$`!()<>|&;#]+$/; // what a variable may hold: no blank, quote, glob or shell character
 const MAX_COMMAND = 60000;
 
@@ -137,7 +138,7 @@ function tokenize(s) {
       if (pend) { // the heredoc body: up to the first line that is exactly the delimiter; what follows is commands again
         const lines = s.slice(i + 1).split('\n');
         const k = lines.indexOf(pend);
-        if (k < 0) no(`the heredoc has no closing line holding only ${pend} (a line ending in a carriage return does not count)`);
+        if (k < 0) no(`the heredoc needs a closing line holding only ${pend}`);
         i += lines.slice(0, k + 1).join('\n').length;
         pend = null;
       }
@@ -147,7 +148,7 @@ function tokenize(s) {
       end('&&');
       i += 1;
     } else if (c === '|') {
-      if ('|&'.includes(s[i + 1] || ' ')) no('|| or |&');
+      if ('|&'.includes(s[i + 1] || ' ')) no('|| and |& are not allowed (use ; or &&)');
       end('|');
     } else if (c === '>') {
       if (w) no('a redirect glued to the word before it (put a space before >)');
@@ -159,7 +160,9 @@ function tokenize(s) {
     } else if (c === '<') {
       HEREDOC.lastIndex = i;
       const m = !w && !pend ? HEREDOC.exec(s) : null;
-      if (!m) no("< is accepted only as one heredoc per line with a quoted delimiter: <<'EOF' (no <, <<<, <<-, unquoted delimiter or text glued to it)");
+      if (!m) no("< only as <<'EOF': one heredoc per line, a quoted delimiter (no <, <<<, <<-)");
+      const nx = s[i + m[0].length] || '\n';
+      if (!' \t\n;&'.includes(nx)) no(nx === '\r' ? WHY['\r'] : 'text glued to the heredoc delimiter (put a space after it)');
       pend = m[2];
       cmd.doc = true;
       i += m[0].length - 1;
@@ -181,13 +184,13 @@ const CMDS = {
   tail: { opt: /^-\d+$/, val: { '-n': /^\+?\d+$/, '-c': D }, file: true },
   wc: { opt: /^-[lcw]+$/, file: true },
   sed: { opt: /^-n$/, need: '-n', pre: [/^(?:\d+|\d+,(?:\d+|\$))p$/], file: true },
-  grep: { opt: /^-(?:[nicEFo]+|[ABC]\d+)$/, val: { '-A': D, '-B': D, '-C': D }, pre: [/^[^-]/], file: true },
+  grep: { opt: /^-(?=.)[nicEFo]*(?:[ABC]\d+)?$/, val: { '-A': D, '-B': D, '-C': D }, pre: [/^[^-]/], file: true },
   ls: { opt: /^-(?:l|la)$/, file: true },
 };
-const FILTERS = { // after a reader and a pipe; none takes a file
-  cut: { opt: /^-c[0-9,-]+$/, val: { '-c': /^[0-9,-]+$/ } },
-  head: { opt: /^-\d+$/, val: { '-n': D } },
-  tail: { opt: /^-\d+$/, val: { '-n': D } },
+const FILTERS = { // after a reader and a pipe; none takes a file, each takes exactly one count option
+  cut: { opt: /^-c[0-9,-]+$/, val: { '-c': /^[0-9,-]+$/ }, one: true },
+  head: { opt: /^-\d+$/, val: { '-n': D }, one: true },
+  tail: { opt: /^-\d+$/, val: { '-n': D }, one: true },
 };
 export const WRITE_SHAPES = "echo or printf with literal text, then >> <file> (or > <deliverable>); or cat >> <file> <<'EOF' with the closing EOF on its own line";
 
@@ -210,7 +213,8 @@ function args(name, spec, ws) {
   const rest = ws.slice(i).map((x) => x.v);
   const pre = spec.pre || [];
   if (spec.need && !opts.includes(spec.need)) no(`${name} needs ${spec.need}`);
-  if (rest.length !== pre.length + (spec.file ? 1 : 0) || pre.some((re, k) => !re.test(rest[k]))) no(`${name}: the words after its options are not the shape allowed (exactly ${pre.length ? 'one script or pattern and ' : ''}one file)`);
+  if (spec.one && opts.length !== 1) no(`${name} behind a pipe needs exactly one count (-N, -n N, or cut -c list)`);
+  if (rest.length !== pre.length + (spec.file ? 1 : 0) || pre.some((re, k) => !re.test(rest[k]))) no(`${name}: wrong shape after the options (exactly ${pre.length ? 'one script or pattern and ' : ''}one file)`);
   return rest.slice(pre.length);
 }
 
@@ -224,7 +228,8 @@ function judge(st, own, platform) {
   const spec = Object.hasOwn(CMDS, name) ? CMDS[name] : null;
   const h = first.words[0];
   if (!spec) no(h && /^[A-Za-z_][A-Za-z0-9_]*=/.test(h.v) ? 'an assignment other than a lone one-letter F="literal", or one in front of a command' : `${h ? h.v : 'a redirect'} is not a command allowed here (echo, printf, cat, tail, wc, sed -n, grep, ls on your own files)`);
-  const which = (v) => (samePath(v, own.record, platform, { msysA: true }) ? 'record' : samePath(v, own.deliverable, platform, { msysA: true }) ? 'deliverable' : null);
+  const m = { msysA: true, msysB: true }; // the command and the brief may both spell C:\x as /c/x
+  const which = (v) => (samePath(v, own.record, platform, m) ? 'record' : samePath(v, own.deliverable, platform, m) ? 'deliverable' : null);
   if (first.redir || first.doc) {
     if (more.length) no('a pipe after a write');
     const shape = name === 'cat' ? first.doc && first.redir && first.words.length === 1 : spec.text && first.redir && !first.doc;
@@ -279,30 +284,56 @@ const WRITE_CUES = [
   /^\s*(?:[-*>]\s*)*\**\s*(?:the\s+)?(?:(?:detail|output|deliverable|report|findings?)(?:\s+(?:file|path))?|(?:plan|review)\s+(?:file|path))\s*\**\s*[:=]\s*$/i,
   /\b(?:write|save|create)\s*$/i, // "Write <path>": the verb straight before the path
   /\b(?:output|deliverable|report)\s+(?:is|will be|=)\s+(?:the\s+)?(?:(?:plan|detail|review)\s+)?(?:file)?$/i,
+  new RegExp(`\\b(?:write|save|put)\\b.*\\band\\s+(?:(?:the|your|a)\\s+)?${NOUN}\\s+(?:to|in|into|at)\\s*$`, 'i'), // "Write A to x and the plan to <path>"
 ];
 const TRIM_TAIL = /[.:;!,)\]]+$/;
+const REL = /(?<![A-Za-z0-9_.~\\/<>-])(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]*[A-Za-z0-9_]\.md(?![A-Za-z0-9_])/g;
+const WHERE = /^\s*(?:in|into|under|inside|next to|beside|alongside)\s/i; // "REVIEW-a.md in that folder"
 
-export function briefDeliverable(brief, platform = process.platform) {
+// With a third argument `{ cwd, exists }` (exists defaults to fs.existsSync) a relative name is read too: one with a folder part joins cwd; a
+// bare one joins the one absolute folder its own sentence or the sentence directly before names (a path to a file there counts as its folder
+// only when the name is followed by "in|next to ..."). Either way the folder must exist. Without it, only absolute paths count.
+export function briefDeliverable(brief, platform = process.platform, opts = null) {
   try {
     const text = String(brief || '').slice(0, 200000);
-    const writes = new Set();
+    const win = platform === 'win32';
+    const { cwd = null, exists = existsSync } = opts || {};
+    const cuts = [0]; // sentence starts
+    for (const m of text.matchAll(/[.!?](?=\s)|\n/g)) cuts.push(m.index + 1);
+    const folderNear = (at, cue) => { // the one absolute folder named in the sentence holding `at` and the one before it
+      const k = cuts.findLastIndex((c) => c <= at);
+      let j = k - 1;
+      while (j > 0 && !text.slice(cuts[j], cuts[j + 1]).trim()) j -= 1;
+      const found = new Map();
+      for (const f of text.slice(cuts[Math.max(j, 0)], cuts[k + 1] ?? text.length).matchAll(PATH_G)) {
+        let p = f[0].replace(TRIM_TAIL, '').replace(/[\\/]+$/, '');
+        if (/\.[A-Za-z0-9]+$/.test(p)) { if (!cue) continue; p = p.replace(/[\\/][^\\/]*$/, ''); }
+        if (pathKey(p, platform, true)) found.set(pathKey(p, platform, true), p);
+      }
+      return found.size === 1 ? [...found.values()][0] : null;
+    };
+    const writes = new Map(); // key -> { spelling, ids }
     const inputs = new Set();
-    for (const m of text.matchAll(PATH_G)) {
+    for (const m of [...text.matchAll(PATH_G), ...(opts ? text.matchAll(REL) : [])]) {
       const p = m[0].replace(TRIM_TAIL, '');
-      if (!NAME.test(p.slice(Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')) + 1))) continue;
-      const key = pathKey(p, platform, true);
-      if (!key) continue;
+      const at = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+      if (!NAME.test(p.slice(at + 1))) continue;
+      const rel = !/^(?:[A-Za-z]:|[\\/])/.test(p);
+      let full = rel ? null : p;
+      if (rel) {
+        const q = win ? p.replace(/\\/g, '/') : p;
+        const cut = q.lastIndexOf('/');
+        const dir = cut < 0 ? folderNear(m.index, WHERE.test(text.slice(m.index + p.length, m.index + p.length + 40))) : cwd && pathKey(cwd, platform) && (win ? cwd.replace(/\\/g, '/') : cwd).replace(/\/+$/, '') + '/' + q.slice(0, cut);
+        if (dir && exists(dir)) full = `${dir}/${q.slice(cut + 1)}`;
+      }
+      const key = full && pathKey(full, platform, true);
+      const ids = rel ? [`name:${p.slice(at + 1).toLowerCase()}`, key] : [key];
       const line = text.slice(text.lastIndexOf('\n', m.index - 1) + 1, m.index);
       const before = line.split(/[.!?;]\s+/).pop().replace(/[\s"'`(<[]+$/, '');
-      if (INPUT_CUE.test(before) || NOT.test(before)) { inputs.add(key); continue; }
-      if (WRITE_CUES.some((re) => re.test(before))) writes.add(key);
+      if (INPUT_CUE.test(before) || NOT.test(before)) ids.forEach((i) => i && inputs.add(i));
+      else if (key && WRITE_CUES.some((re) => re.test(before)) && !writes.has(key)) writes.set(key, { full, ids });
     }
-    const ok = [...writes].filter((k) => !inputs.has(k));
-    if (ok.length !== 1) return null;
-    for (const m of text.matchAll(PATH_G)) { // the spelling the brief used: the first one whose key is the file
-      const p = m[0].replace(TRIM_TAIL, '');
-      if (pathKey(p, platform, true) === ok[0]) return pathKey(p, platform, false) ? p : null;
-    }
-    return null;
+    const ok = [...writes.values()].filter((w) => !w.ids.some((i) => i && inputs.has(i)));
+    return ok.length === 1 ? ok[0].full : null;
   } catch { return null; }
 }

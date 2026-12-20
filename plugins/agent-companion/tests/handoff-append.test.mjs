@@ -79,7 +79,7 @@ test('refused: a pipe, background job, ||, expansion, glob, home, subshell, brac
   refuses(sub('echo a >> {R} | cat'), /after a write/);
   refuses(sub('cat {R} | sed s/a/b/'), /after a pipe only/);
   refuses(sub('cat {R} | tee {D}'), /after a pipe only/);
-  refuses(sub('cat {R} | head {D}'), /option|shape/);
+  refuses(sub('cat {R} | head {D}'), /count|shape/);
   refuses(sub('cat {R} | cut -f1'), /option/);
   refuses(sub('echo a | cat'), /pipe/);
   refuses(sub('echo a >> {R} &'), /lone &/);
@@ -116,7 +116,7 @@ test('refused: redirects other than the allowed ones', () => {
   refuses(sub("cat <<< hello >> {R}"), /heredoc|</);
   refuses(sub("cat >> {R} <<-'E'\nx\nE"), /heredoc|</);
   refuses(sub('cat >> {R} <<EOF\nx\nEOF'), /quoted delimiter/);
-  refuses(sub("cat >> {R} <<'EOF'x\nbody\nEOF"), /quoted delimiter/);
+  refuses(sub("cat >> {R} <<'EOF'x\nbody\nEOF"), /glued/);
   refuses(sub("cat >> {R} <<'two words'\nbody\ntwo words"), /quoted delimiter/);
   refuses(sub("cat >> {R} <<'A' <<'B'\nx\nA\ny\nB"), /one heredoc per line/);
   refuses(sub('echo a >> {R} >'), /no file|redirect/);
@@ -160,7 +160,7 @@ test('refused: any other command, git, cd, an assignment in front, a built-up co
   refuses(sub('tee {R}'), /not a command/);
   refuses(sub('sort {R}'), /not a command/);
   refuses(sub('cp {R} {D}'), /not a command/);
-  refuses(sub('echo a >> {R}; ls'), /ls: the words/);
+  refuses(sub('echo a >> {R}; ls'), /ls: wrong shape/);
 });
 
 test('refused: two different files read, a file that is not an own file, a third path', () => {
@@ -207,7 +207,7 @@ test('variables: only a one-letter name assigned earlier in the command, to a pl
   refuses(sub('echo ${F:-x} >> {R}'), /\$ here/);
   refuses(sub('F=a; echo $Fx >> {R}'), /\$ here/);
   refuses(sub('F=a; echo $F_x >> {R}'), /\$ here/);
-  refuses(sub('echo $G >> {R}'), /\$ here/);
+  refuses(sub('echo $G >> {R}'), /not assigned/);
   refuses(sub('echo "$F" >> {R}; F={R}'), /not assigned earlier/);
   refuses(sub('F={R}; echo "$G" >> $F'), /not assigned earlier/);
   refuses(sub('F={R}; echo $1 >> $F'), /\$ here/);
