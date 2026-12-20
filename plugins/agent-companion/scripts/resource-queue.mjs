@@ -78,7 +78,7 @@ const USAGE = [
   '       resource-queue.mjs sweep',
   '       resource-queue.mjs reap --dry-run [--json]    show which leftover processes of finished leases would be stopped (stops nothing, writes nothing)',
   '       resource-queue.mjs push-light <repo folder> <file> [<file>...] | --list | --remove <repo folder>    approve a repository\'s pre-push hook as light (no end-to-end slot) while those files stay as read',
-  '       resource-queue.mjs app [--no-open]    open the live queue page in its own window (read only; it closes itself after the window does; --no-open prints the address instead)',
+  '       resource-queue.mjs app [--no-open] [--open]    open the live queue page in its own window (read only; it closes itself after the window does; --no-open prints the address instead, which is also the default when an agent session started it; --open forces the window)',
   '       resource-queue.mjs install-launcher',
 ].join('\n');
 
@@ -620,11 +620,20 @@ export async function runUnderQueue({
     await waitForControl(control, { exit: io.controlExit ?? ((c) => process.exit(c)) });
     if (control?.gaveUp) { const note = giveUpNote(control.left); if (note) err(note); }
   };
-  // At an orderly end (Windows): take kill-on-close off the job Node made for the wrapper's children, so programs the reaper
-  // spared (and what they run) outlive this wrapper. Never throws, waits at most 2 s, changes no exit code. Tests `sampler.job`,
-  // not `.on`: after failed reads `on` is false but the processes are still members. Stand-in helpers may lack keepMembers.
-  const keepSurvivors = async () => {
+  // At an orderly end (Windows), only when the release-time reap spared something: take kill-on-close off the job Node made for the
+  // wrapper's children, so the spared programs (and what they run) outlive this wrapper; without it a spared program dies when the
+  // job closes (live proof, Windows). With nothing spared or the process table unread, the job keeps kill-on-close, so a leftover the
+  // reap missed still ends with the wrapper. With the reaper off no program is a member of the job to begin with (live proof: nothing
+  // is ended, whether or not this runs), so a program started detached or by a shell outlives the wrapper either way. `force` skips
+  // the test (the throw path, where no release has run). Runs after lease.release() (that is when the spared are known), before the
+  // helper closes.
+  // Never throws, waits at most 2 s, changes no exit code. Tests `sampler.job`, not `.on`: after failed reads `on` is false but
+  // the processes are still members. Stand-in helpers may lack keepMembers.
+  const keepSurvivors = async (force = false) => {
     if (!sampler.job) return;
+    // A cancel ends the programs itself (its record holds the ones it spared); the release reap then has no tree left to count.
+    const cancelSpared = Array.isArray(sparedFresh) && sparedFresh.length > 0;
+    if (!force && !(Number(lease?.sparedAtRelease) > 0) && !cancelSpared) return;
     let timer = null;
     try {
       await Promise.race([
@@ -781,15 +790,15 @@ export async function runUnderQueue({
     await readSpared(); // the last reading that still works: the helper closes next
     sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
     if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the job's processes may live on: neither limit stays
-    await keepSurvivors(); // orderly end: the spared programs must outlive this wrapper
-    sampler.job = null; // the job handle lives in the helper: closing it ends it, and the lease job (no limits of its own) just stops being watched
-    sampler.helper?.close();
     clearTimeout(abort.timer);
     for (const [s, h] of handlers) process.off(s, h);
     const cap = tmpCapture(jobPids);
     const wasCancelled = Boolean(control?.cancelled); const cancelAt = control?.cancelAt ?? null;
     writeCancelRecord();
-    if (!lease?.bound) lease?.release();
+    if (!lease?.bound) lease?.release(); // the reap at release stops the leftovers and counts what it spared
+    await keepSurvivors(); // orderly end: the spared programs (only those: see above) must outlive this wrapper
+    sampler.job = null; // the job handle lives in the helper: closing it ends it, and the lease job (no limits of its own) just stops being watched
+    sampler.helper?.close();
     tmpFinish(cap);
     controlEnd();
     return wasCancelled ? cancelRunExit(cancelAt, err) : code;
@@ -798,7 +807,7 @@ export async function runUnderQueue({
     await readSpared();
     writeCancelRecord(); // a throw after a cancel: the ledger's exit hook releases the lease later, so the record goes first
     if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the Slow down limit does not outlive the wrapper
-    if (childEnded) await keepSurvivors(); // still running: it ends with this wrapper, as before
+    if (childEnded) await keepSurvivors(true); // still running: it ends with this wrapper, as before
     controlEnd();
     throw e;
   }

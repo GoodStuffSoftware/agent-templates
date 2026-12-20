@@ -342,7 +342,7 @@ function runningJobs(status) {
       if (!job) {
         const stuck = h.stuck != null || obj(h.progress).stuck === true;
         job = {
-          id, label: cleanLabel(h.label), project: str(h.project) || str(h.repo), session: str(h.session), worktree: str(h.worktree),
+          id, tid: str(h.tid), label: cleanLabel(h.label), project: str(h.project) || str(h.repo), session: str(h.session), worktree: str(h.worktree),
           resources: {},
           state: str(h.stale) ? 'stale' : h.alive === false ? 'stale' : stuck ? 'stuck' : 'running',
           startedAt: num(h.startedAt), position: null, paused: false, blockedBy: [],

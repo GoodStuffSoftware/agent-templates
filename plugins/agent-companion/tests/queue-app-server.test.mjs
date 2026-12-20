@@ -445,7 +445,7 @@ test('openWindow spawns detached with no input and never throws on a missing pro
 test('run: --no-open prints the address and opens nothing; the default opens and prints no key', async () => {
   const lines = []; const errs = []; const opened = [];
   const fakeStart = async () => ({ pageUrl: 'http://127.0.0.1:4242/#k=SECRETKEY', url: 'http://127.0.0.1:4242/' });
-  const io = { out: (l) => lines.push(l), err: (l) => errs.push(l), startInBackground: fakeStart, openWindow: (u) => opened.push(u) };
+  const io = { out: (l) => lines.push(l), err: (l) => errs.push(l), startInBackground: fakeStart, openWindow: (u) => opened.push(u), env: {} };
   assert.equal(await run(['--no-open'], io), 0);
   assert.deepEqual(opened, []);
   assert.match(lines[0], /http:\/\/127\.0\.0\.1:4242\/#k=SECRETKEY/);
@@ -454,6 +454,28 @@ test('run: --no-open prints the address and opens nothing; the default opens and
   assert.deepEqual(opened, ['http://127.0.0.1:4242/#k=SECRETKEY']);
   assert.doesNotMatch(lines.join('\n'), /SECRETKEY/, 'the key is not echoed when a window opens');
   assert.equal(errs.length, 0);
+});
+
+test('run: an agent session gets the address and one line saying why; --open forces the window; an operator gets the window', async () => {
+  const fakeStart = async () => ({ pageUrl: 'http://127.0.0.1:4242/#k=SECRETKEY', url: 'http://127.0.0.1:4242/' });
+  const go = async (argv, env) => {
+    const lines = []; const opened = [];
+    const code = await run(argv, { out: (l) => lines.push(l), err() {}, startInBackground: fakeStart, openWindow: (u) => opened.push(u), env });
+    return { code, lines, opened };
+  };
+  for (const env of [{ CLAUDECODE: '1' }, { CLAUDE_CODE_SESSION_ID: 'x' }]) {
+    const r = await go([], env);
+    assert.equal(r.code, 0);
+    assert.deepEqual(r.opened, [], 'no window for an agent');
+    assert.match(r.lines[0], /SECRETKEY/);
+    assert.match(r.lines[1], /^No window opened, because an agent session started it/);
+  }
+  const forced = await go(['--open'], { CLAUDECODE: '1' });
+  assert.deepEqual(forced.opened, ['http://127.0.0.1:4242/#k=SECRETKEY']);
+  assert.equal(forced.lines.length, 1);
+  const flagged = await go(['--no-open'], {});
+  assert.match(flagged.lines[1], /because of --no-open/);
+  assert.deepEqual((await go([], {})).opened.length, 1, 'an operator terminal still opens the window');
 });
 
 test('run: a bad option is exit 2 with usage, and a failed start is exit 1 with a plain message', async () => {
@@ -586,7 +608,7 @@ test('resource-queue app --no-open: returns at once, the server goes on in the b
 test('resource-queue usage lists the app verb; an unknown option to app is exit 2', () => {
   const u = spawnSync(process.execPath, [RQ], { windowsHide: true, encoding: 'utf8' });
   assert.equal(u.status, 2);
-  assert.match(u.stderr, /resource-queue\.mjs app \[--no-open\]/);
+  assert.match(u.stderr, /resource-queue\.mjs app \[--no-open\] \[--open\]/);
   const b = spawnSync(process.execPath, [RQ, 'app', '--bogus'], { windowsHide: true, encoding: 'utf8' });
   assert.equal(b.status, 2);
 });

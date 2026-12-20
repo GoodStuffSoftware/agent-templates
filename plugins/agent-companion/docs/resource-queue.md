@@ -492,10 +492,10 @@ The queue page shows the queue live in its own window and lets you steer it: mov
 ### Open it
 
 ```text
-node ~/.claude/agent-companion/bin/resource-queue.mjs app [--no-open]
+node ~/.claude/agent-companion/bin/resource-queue.mjs app [--no-open] [--open]
 ```
 
-This is the [stable launcher](#the-stable-launcher-path); `scripts/queue-app.mjs` takes the same options. The command starts a small server in the background and returns at once. It opens the page as a browser app window (Edge or Chrome with `--app`, else your default browser). With `--no-open` it prints the address instead. `--foreground` runs the server in the terminal until Ctrl-C.
+This is the [stable launcher](#the-stable-launcher-path); `scripts/queue-app.mjs` takes the same options. The command starts a small server in the background and returns at once. It opens the page as a browser app window (Edge or Chrome with `--app`, else your default browser). With `--no-open` it prints the address instead. It does the same, and says why, when an agent session started it; `--open` forces the window. `--foreground` runs the server in the terminal until Ctrl-C.
 
 - **It ends by itself.** The server stops 10 seconds after the last window closes, or after 60 seconds if no window ever opened. Start it again with the same command.
 - **It listens only on this computer.** The address is `127.0.0.1` with a free port. Every request must carry a random key made at start, and requests whose host or origin is not the app's own are refused. The key lives in memory and in the address given to the window (after the `#`, which a browser never sends); it is written to no file or log.
