@@ -105,14 +105,19 @@ try {
     const pend = readPendingMessages(p.session_id);
     if (!pend || !Array.isArray(pend.ids)) passthrough();
     if (pend.background && !pend.ids.length) {
-      // A clear that ran in the background: its output names the leads. Read it when its path is known; an unread or empty-of-ids output is a reminder, once.
-      let ids = []; let text = '';
-      try { if (pend.outputPath) { text = readFileSync(pend.outputPath, 'utf8'); ids = withoutSelf(idsFromOutput(text), p.session_id); } } catch { /* not finished or unreadable */ }
+      // A clear that ran in the background: its output names the leads. Only a readable output can say whether any lead was held, so:
+      // no known output path = nothing to check (the agent was told when the clear started); output not there yet = wait; output empty = the
+      // clear has not finished: one reminder; output with no lead named = nothing was held, done; output with leads = the usual check below.
+      if (typeof pend.outputPath !== 'string' || !pend.outputPath) { settlePendingMessages(p.session_id, null); passthrough(); }
+      let text = null;
+      try { text = readFileSync(pend.outputPath, 'utf8'); } catch { /* not there yet or unreadable */ }
+      if (text === null) passthrough();
+      const ids = withoutSelf(idsFromOutput(text), p.session_id);
       if (ids.length) { settlePendingMessages(p.session_id, { ids }); pend.ids = ids; }
-      else if (text.trim()) { settlePendingMessages(p.session_id, null); passthrough(); } // finished, and no lead is named
+      else if (text.trim()) { settlePendingMessages(p.session_id, null); passthrough(); }
       else {
         if (pend.blocked) passthrough();
-        if (!settlePendingMessages(p.session_id, { blocked: true })) passthrough();
+        if (!settlePendingMessages(p.session_id, { blocked: true })) passthrough(); // not recorded: never risk a second block
         process.stdout.write(JSON.stringify({ decision: 'block', reason: backgroundClearInstruction(pend.outputPath) }));
         process.exit(0);
       }
