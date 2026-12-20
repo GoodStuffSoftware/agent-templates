@@ -359,7 +359,7 @@ Written by `hooks/coordinator-gate.mjs` (option `coordinator_message_gate`, 0.31
 | `session_id` | string | the sending (child) session |
 | `tool_name` | string | `SendMessage` or `mcp__ccd_session_mgmt__send_message` |
 | `mode` | string | `block` or `warn` (`off` writes nothing) |
-| `decision` | string | `allow` (tagged), `deny` (untagged, `block`) or `warn` (untagged, sent anyway) |
+| `decision` | string | `allow` (tagged), `warn` (untagged, sent anyway; the default mode) or `deny` (untagged, `block` mode) |
 | `tag` | string or null | the tag the message opened with, upper case; null when untagged |
 | `target` | string | how the coordinator was addressed: `session-id`, `address` or `name` |
 

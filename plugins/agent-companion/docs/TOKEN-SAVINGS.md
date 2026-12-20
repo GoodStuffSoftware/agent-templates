@@ -60,7 +60,7 @@ Everything in context is re-read on each turn, so a token kept out saves many ti
 | Feature and options | What it does | Default | Off | Measured (maintainer's setup) | Report |
 |---|---|---|---|---|---|
 | Brevity contract: `brevity`, `brevity_peer`, `brevity_reinforce`, `brevity_stop_gate` | A reporting contract appended to every spawn brief. | on, stop gate off | `brevity` false | No saving stated | `brevity.mjs` (reports configuration only) |
-| Coordinator message gate: `coordinator_message_gate` | A child's message to its coordinator needs a tag line. | block | `coordinator_message_gate` off | Metric: estimator, final denies times a coordinator wake-up's cost (`coordinator-messages.jsonl`). | Feature ledger |
+| Coordinator message gate: `coordinator_message_gate` | A child's message to its coordinator should carry a tag; untagged ones are sent with a note naming the tags (`block` refuses them). | warn | `coordinator_message_gate` off | Metric: estimator, final denies (`block` mode only; none in the default `warn`) times a coordinator wake-up's cost (`coordinator-messages.jsonl`). | Feature ledger |
 | Scope tripwire: `scope_tripwire` | Denies unrequested new files. | on | `scope_tripwire` false | 113 denials | Log only, no report script yet |
 | Redo alert: `redo_alert` | Flags repeated redo. | on | `redo_alert` false | 391 rows. Metric: holdout, further same-type spawns after the alert. | Feature ledger |
 | Runaway check: `runaway_turns` (300), `runaway_usd` | Flags a runaway spawn to the lead. | on | Set the limits to 0 | Proposed: merge. The recorder moves into telemetry; the lead notice joins the session budget notice. | Feature ledger |
