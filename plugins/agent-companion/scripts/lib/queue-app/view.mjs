@@ -144,6 +144,19 @@ function labelOfPid(status, pid) {
   return '';
 }
 
+// The graphics-card part of a ticket's blockedReason (the pieces are joined with "; "): what is left after the pieces that name
+// another resource or a slot of the gpu name. Empty when there is none.
+function cardTextOf(text, blocked) {
+  if (!text) return '';
+  const others = blocked.filter((r) => r !== 'gpu');
+  const parts = text.split('; ').filter((p) => p && !/^gpu (\d+\/\d+ held|is reserved)|^this request |^queued behind|^paused by|^Stopped by|^RAM /.test(p)
+    && !others.some((r) => p.startsWith(`${r} `)));
+  const t = parts.join('; ').trim();
+  if (!/graphics card/i.test(t)) return '';
+  const cap = t[0].toUpperCase() + t.slice(1);
+  return `${cap}${/[.!]$/.test(cap) ? '' : '.'}`;
+}
+
 // Plain sentences for why one waiting ticket waits. Reads blockedBy (resource names) and the text of
 // blockedReason, which is the only place the queue says whom a ticket waits behind.
 function reasonsFor(q, status, byName, at) {
@@ -174,8 +187,13 @@ function reasonsFor(q, status, byName, at) {
   } else if (blocked.includes('queue')) {
     out.push('Waiting behind an earlier job that has waited a long time and goes first.');
   }
+  const slotText = /(?:^|; )gpu \d+\/\d+ held/.test(text);
   for (const r of blocked) {
     if (r === 'hold' || r === 'queue') continue;
+    if (r === 'gpu') { // the ticket carries the reason text of its wait for the graphics card (gpu-wait.mjs cardWait)
+      const card = cardTextOf(text, blocked);
+      if (card) { out.push(card); if (!slotText) continue; }
+    }
     if (r === 'stop' || r === 'operator-stop') {
       const until = num(obj(status.stop).until);
       const said = /until (\d{1,2}:\d{2}\s?[AP]M)/i.exec(text);
@@ -230,6 +248,18 @@ function reasonsFor(q, status, byName, at) {
   return out;
 }
 
+
+// ---- a running job paused because a program outside the queue uses the graphics card. Read from the holder's `gpu` field
+// ({phase, program, pausedMs, pausedSince, memMb}, null or missing when the job has none). Returns { text, program, ms } while paused, else null.
+export function gpuPauseOf(h, at) {
+  const g = obj(obj(h).gpu);
+  if (g.phase !== 'paused') return null;
+  const program = cleanLabel(g.program).slice(0, 80);
+  const since = num(g.pausedSince);
+  const ms = since !== null && at !== null ? Math.max(0, at - since) : num(g.pausedMs);
+  const how = ms !== null ? ` (${minutesText(ms)})` : '';
+  return { text: program ? `Paused: ${program} is using the graphics card${how}` : `Paused: another program is using the graphics card${how}`, program, ms };
+}
 
 // ---- what a running job can be asked to do. Read from the lease's .ctl (the queue puts it in the holder as `control`; absent when the
 // wrapper never wrote one: a version that cannot be stopped or slowed down here). No pause: it is not built.
@@ -328,7 +358,7 @@ export function cancelsOf(status) {
   return out;
 }
 
-function runningJobs(status) {
+function runningJobs(status, at) {
   const jobs = new Map();
   const holders = new Map();
   for (const r of arr(status.resources)) {
@@ -346,7 +376,7 @@ function runningJobs(status) {
           resources: {},
           state: str(h.stale) ? 'stale' : h.alive === false ? 'stale' : stuck ? 'stuck' : 'running',
           startedAt: num(h.startedAt), position: null, paused: false, blockedBy: [],
-          idleMs: num(h.idleMs) ?? num(h.heartbeatAgeMs), pid: num(h.pid), control: null,
+          idleMs: num(h.idleMs) ?? num(h.heartbeatAgeMs), pid: num(h.pid), control: null, gpuPause: null,
         };
         jobs.set(id, job);
       }
@@ -358,6 +388,9 @@ function runningJobs(status) {
   const list = [...jobs.values()];
   for (const j of list) {
     j.control = runControlOf(holders.get(j.id));
+    j.gpuPause = gpuPauseOf(holders.get(j.id), at);
+    // A paused job is not stuck: it waits for the card on purpose (a lost process still shows as stale).
+    if (j.gpuPause && j.state === 'stuck') j.state = 'running';
     // box first, then the named slots by name, so every row lists them the same way
     const { [BOX]: box, ...rest } = j.resources;
     j.resources = { ...(box !== undefined ? { [BOX]: box } : {}), ...Object.fromEntries(Object.entries(rest).sort(([a], [b]) => a.localeCompare(b))) };
@@ -427,7 +460,7 @@ export function buildQueueView({ status, busyCores, cores, now, loadLimit = null
     name: r.name, capacity: num(r.capacity), held: num(r.held),
     holders: arr(r.holders).map((h) => ({ label: nameOf(h), project: str(obj(h).project) || str(obj(h).repo) })),
   })).sort((a, b) => a.name.localeCompare(b.name));
-  base.running = runningJobs(s);
+  base.running = runningJobs(s, at);
   base.waiting = waitingJobs(s, byName, at);
   base.cancels = cancelsOf(s);
   // New jobs stopped by the operator: { until, notCovered } while the stop lasts (notCovered: waiting jobs of an older version the stop does not hold).
