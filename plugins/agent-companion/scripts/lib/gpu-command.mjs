@@ -21,6 +21,12 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 export const LIMITS = Object.freeze({ files: 12, fileBytes: 256 * 1024, totalBytes: 1024 * 1024, ms: 25 });
 export const RUN_LIMITS = Object.freeze({ files: 60, fileBytes: 512 * 1024, totalBytes: 4 * 1024 * 1024, ms: 400 });
 
+/** Git Bash writes C:/x as /c/x; on Windows that is the drive path (elsewhere the word is left as it is). */
+export function winPath(p, platform = process.platform) {
+  const s = String(p);
+  return platform === 'win32' && /^\/[a-zA-Z](?:\/|$)/.test(s) ? `${s[1].toUpperCase()}:${s.slice(2) || '/'}` : s;
+}
+
 const baseName = (w) => String(w ?? '').replace(/\\/g, '/').split('/').pop().replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();
 const isFlag = (w) => /^-/.test(String(w));
 const ASSIGN = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
@@ -532,7 +538,8 @@ function findWhy(cmd, w, args, raw, opts, viaRunner, st = {}) {
       if (isFlag(a)) { if (PY_VALUE_FLAGS.has(a)) i += 1; continue; }
       if (fromFlag) return fromFlag;
       if (!/\.pyw?$/i.test(a)) return '';
-      return inspectScript(isAbsolute(a) ? a : resolve(cwd, a), cwd, deps, lim, st);
+      const sp = winPath(a);
+      return inspectScript(isAbsolute(sp) ? sp : resolve(cwd, sp), cwd, deps, lim, st);
     }
     return fromFlag;
   }

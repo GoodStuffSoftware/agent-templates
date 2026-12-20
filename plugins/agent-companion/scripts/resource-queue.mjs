@@ -937,13 +937,13 @@ const wordQuote = (t) => (/^[\w@%+=:,./-]+$/.test(t) ? t : `'${String(t).replace
  * A hand-wrapped `node --test <whole suite>` then gets the suite's box, RAM and hold limit instead of one unit.
  * Fails open: any error, an unknown class or no heavy class keeps the one-unit default.
  */
-export function classFromCommand(command, shell, rules, { classify = classifyCommand, err = () => {}, cwd = process.cwd() } = {}) {
+export function classFromCommand(command, shell, rules, { classify = classifyCommand, err = () => {}, cwd = process.cwd(), dropGpu = false } = {}) {
   try {
     const text = shell || command.length === 1 ? String(command[0]) : command.map((t) => wordQuote(String(t).replace(/\\/g, '/'))).join(' ');
     const found = classify(text, { cwd, shell: shell || 'bash' });
     const id = found?.heavy?.[0]?.class;
     const klass = id ? classOf(rules, id) : null;
-    if (!klass) return null;
+    if (!klass || (dropGpu && id === 'gpu')) return null; // --no-gpu: a guessed gpu class is dropped
     err(`resource-queue: no --resource given; sized as class ${id} (box ${Math.max(0, Math.trunc(klass.box ?? 0))})`);
     return id;
   } catch { return null; }
@@ -1007,7 +1007,7 @@ export async function cli(argv, io = {}) {
         }
       }
       if (!resources.length && !cls && !bindPid && command.length) {
-        cls = classFromCommand(command, shell, rules, { classify: io.classify, err });
+        cls = classFromCommand(command, shell, rules, { classify: io.classify, err, dropGpu: noGpu });
       }
       // The graphics card: --gpu-mem, the command itself and the job's past runs decide whether `gpu` is asked for too (lib/gpu-ask.mjs).
       // Any fault in this check costs one line and the job runs as it would have.
@@ -1021,7 +1021,7 @@ export async function cli(argv, io = {}) {
           if (a.ask && !declaredGpu) {
             if (!resources.length && !cls) resources.push({ name: BOX, units: 1 }); // the default box unit stays when gpu is the only name given
             resources.push({ name: 'gpu', units: 1 });
-            err(`resource-queue: ${a.why}${noGpu ? '' : ' (--no-gpu turns the guess off)'}.`);
+            err(`resource-queue: ${a.why}${noGpu || a.source !== 'command' ? '' : ' (--no-gpu turns the guess off)'}.`);
           }
         } catch (e) {
           err(`resource-queue: could not check whether the command uses the graphics card (${e?.message ?? e}); running it as asked.`);
