@@ -282,7 +282,7 @@ const NOT = /n't\b|\b(?:not|never)\b/i; // a negation in the sentence before the
 const NOT_AFTER = /^[\s()"'*]*(?:(?:is|are|was|were)\s+not\b|(?:isn|aren|wasn|weren)'t\b|not\s+(?:wanted|needed|required)\b|no need\b)/i; // "Write it to <path> is NOT wanted": a negation right after the path
 const NOUN = '(?:it|detail|details|detailed notes|plan|review|findings?|notes?|results?|report|output|analysis|answer|deliverable|write-?up)';
 const WRITE_CUES = [
-  new RegExp(`\\b(?:write|writes|save|saves|put|puts|append|store|place)\\s+(?:(?:your|the|all|a|an|my|its|this|that|full|final|longer|longer|detailed|short|full)\\s+)*${NOUN}(?:\\s+(?:file|document|doc))?(?:\\s+so far)?\\s+(?:to|in|into|at)\\s*:?\\s*$`, 'i'),
+  new RegExp(`\\b(?:write|writes|save|saves|put|puts|append|store|place)\\s+(?:(?:your|the|all|a|an|my|its|this|that|full|final|longer|detailed|short)\\s+)*${NOUN}(?:\\s+(?:file|document|doc))?(?:\\s+so far)?\\s+(?:to|in|into|at)\\s*:?\\s*$`, 'i'),
   new RegExp(`\\b${NOUN}\\s+(?:go|goes|belong|belongs)\\s+(?:to|in|into)\\s*:?\\s*$`, 'i'),
   /^\s*(?:[-*>]\s*)*\**\s*(?:the\s+)?(?:detail\s+(?:file|path)|(?:output|report|deliverable)(?:\s+(?:file|path))?|(?:full|longer)\s+(?:notes|findings))\s*\**\s*[:=]\s*$/i, // a label that names the output; Plan file, Review file, Detail and Findings label inputs as often
   /\b(?:write|save|create)\s*$/i, // "Write <path>": the verb straight before the path
