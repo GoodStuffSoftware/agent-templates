@@ -237,9 +237,10 @@ export async function autofillAndModelNotes({
   let inheritBlock = inheritMode === 'block' && bothInherited
     && !!callerAlias && isPremium(callerModel)
     && typeWeight === null && !weightWasDeclared;
-  // The built-in web-fetch agent has no model or effort of its own and only ever reads pages: refusing it
-  // sends every first use back for a retry with a model. Under block the guard fills in the lookup route's
-  // model through updatedInput and lets it run (the same table row a `TYPE: lookup` brief gets). Any other
+  // The built-in web-fetch agent carries its own model (Haiku, per its Claude Code definition) and only ever
+  // reads pages: refusing it sends every first use back for a retry with a model. Under block the guard pins
+  // the lookup route's model through updatedInput and lets it run, which keeps it on the lookup route (the same
+  // table row a `TYPE: lookup` brief gets) instead of the lead's model. Any other
   // spawn that would be blocked still is, and warn mode is untouched.
   if (inheritBlock && input.subagent_type === 'web-fetch') {
     try {

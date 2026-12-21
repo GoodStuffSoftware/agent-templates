@@ -35,6 +35,7 @@ import {
 } from './lib/repo-discovery.mjs';
 import { projectAgentDrift, driftCounts } from './lib/agent-drift.mjs';
 import { churnVerdict, churnFreshness } from './lib/session-churn.mjs';
+import { countsAsInherited } from './lib/spawn-ran-model.mjs';
 import { runReleaseWatch } from './lib/release-watch.mjs';
 import { ossWatchDetector } from './lib/oss-watch.mjs';
 import { launchCheckup } from './lib/daily-checkup.mjs';
@@ -590,13 +591,15 @@ const recent = spawns.filter((s) => Date.parse(s.at) > dayAgo);
 const isUnroutedPremium = (s) => /fable|opus/i.test(s.model || '')
   && (typeof s.routed === 'boolean' ? s.routed === false : true);
 const premium = recent.filter(isUnroutedPremium);
-const inherited = recent.filter((s) => s.model === '(inherited)');
+// A built-in type that carries its own model (web-fetch) counts only when the model it RAN was premium: its row says
+// '(inherited)', but the harness ran Haiku. See lib/spawn-ran-model.mjs.
+const inherited = recent.filter((s) => s.model === '(inherited)' && countsAsInherited(s));
 // A spawn can name its model and still inherit the lead's EFFORT (no effort in
 // its definition; every built-in type) — the guard records that as
 // spawn_effort_source 'inherited'. inherited_model_spawns cannot see it. 'inherited' means
 // "the harness chose the effort", not "the lead's effort": since Claude Code 2.1.317 a
 // subagent on a model different from the session's takes that model's saved or default effort.
-const inheritedEffort = recent.filter((s) => s.spawn_effort_source === 'inherited');
+const inheritedEffort = recent.filter((s) => s.spawn_effort_source === 'inherited' && countsAsInherited(s));
 
 next.spawnTotal = spawns.length;
 if (recent.length) {

@@ -2,6 +2,13 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.25 — 2026-12-21
+
+### Fixed
+
+- **Spawn guard misses the lead's model after a large attachment.** When a big attachment ended the lead's transcript, the guard could not tell which model the lead ran and let a spawn with no model through under `inherit_guard: block`; it now reads further back (up to 4 MB) to find it.
+- **Inherited-model counts include web-fetch spawns that ran Haiku.** The scout's inherited model and effort counts now count a built-in web-fetch spawn only when it ran Opus or Fable, so the figure no longer includes spawns that ran on Haiku.
+
 ## 0.36.24 — 2026-12-20
 
 **Changed: a stopped worker's handoff record lists the files it read and changed, a one-week trial measures whether that helps, and one function can be read on its own.**
