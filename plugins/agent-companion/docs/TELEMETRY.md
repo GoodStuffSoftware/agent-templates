@@ -187,7 +187,7 @@ whose.
 | `desc_len` | number \| null | the description's length, or null |
 | `caller_is_subagent` | boolean | true when the payload carries `agent_id` (the caller is itself a subagent) |
 | `caller_agent_id` | string \| null | `agent_id` of the caller, when it is a subagent |
-| `caller_model` | string \| null | the CALLER's own model, read from the last assistant record of the caller's transcript (bounded tail-read). The harness writes the CURRENT assistant turn to the transcript only after PreToolUse hooks return, so this is the model of the caller's PREVIOUS turn. A spawn made on a session's very first turn therefore logs `null`, and a `/model` switch shows up one turn late. |
+| `caller_model` | string \| null | the CALLER's own model, read from the last assistant record of the caller's transcript (bounded tail-read). The harness writes the CURRENT assistant turn to the transcript only after PreToolUse hooks return, so this is the model of the caller's PREVIOUS turn. When the last 128 KB holds no model (a large attachment at the end), the lead's lookup reads back up to 4 MB, so the null rate is lower from 0.36.25. A spawn made on a session's very first turn therefore logs `null`, and a `/model` switch shows up one turn late. |
 | `caller_effort` | string \| null | the CALLER's effort, what v1's `effort` field held |
 | `spawn_effort` | string \| null | the SPAWNED agent's own effort: the agent definition's frontmatter effort if it has one; null if the resolved model takes no effort parameter (a legacy id such as Haiku 4.5; every current tier takes one); otherwise the caller's effort (built-in types run at the caller's effort) |
 | `spawn_effort_source` | `definition` \| `guard-fill` \| `inherited` \| `none` | which rule produced `spawn_effort`. `guard-fill` (`project_effort_fill`): a project agent named a model but no effort, or a built-in type (0.31.43) was spawned with no effort, and the guard set the spawn's `effort` from the routing table or the model's default; `silent_fixes` then holds `effort_filled:<effort>` and `effort_definition` is null |
@@ -1238,7 +1238,7 @@ depth but is not one.
 subagent transcript, `<session>/subagents/agent-<agent_id>.meta.json`, that
 names the `Agent` call which started it (`toolUseId`), its `spawnDepth`, and
 for a nested agent its `parentAgentId`. The spawn guard reads only
-`toolUseId` from it (the `review_recursion_guard` lookup) and logs every
+`toolUseId` from it (the `review_recursion_guard` lookup); the calibration scout also reads its `model` to tell what a web-fetch spawn ran and logs every
 spawn's own `tool_use_id`, so a row can be joined to the agent it started.
 Logging depth itself from the sidecar is still open.
 

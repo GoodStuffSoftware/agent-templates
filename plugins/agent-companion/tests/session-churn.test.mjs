@@ -411,3 +411,88 @@ test('scanChurn: a transcript that fails halfway is not scanned, its partial row
     assert.equal(merged.find((r) => r.session_id === 'sess-bad').requests, 9, 'the stored row survives');
   } finally { fx.cleanup(); }
 });
+
+// The detectors count the model a spawn RAN: a built-in web-fetch row says '(inherited)' but runs Haiku.
+function sidecar(root, sessionId, toolUseId, model) {
+  const d = join(root, 'proj-a', sessionId, 'subagents');
+  mkdirSync(d, { recursive: true });
+  writeFileSync(join(d, `agent-${toolUseId}.meta.json`), JSON.stringify({ agentType: 'web-fetch', toolUseId, model, modelNotNamed: true }));
+}
+function detectWith(fx, root) {
+  const d = runScript('scripts/detect.mjs', [], { cwd: fx.dir, env: { AGENT_COMPANION_CI_STATUS_NO_GH: '1', AGENT_COMPANION_TRANSCRIPTS_ROOT: root }, timeout: 60000 });
+  assert.equal(d.status, 0, d.stderr);
+  return d.json.signals;
+}
+const inheritedRow = (type, id) => ({ subagent_type: type, tool_use_id: id, model: '(inherited)', spawn_effort_source: 'inherited', caller_model: 'claude-opus-5-5' });
+
+test('web-fetch that ran Haiku under an Opus lead is not counted by either inherited detector', () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    sidecar(root, 'sess-s', 'toolu_haiku', 'claude-haiku-5-5');
+    writeSpawns([inheritedRow('web-fetch', 'toolu_haiku')]);
+    const sigs = detectWith(fx, root);
+    assert.equal(sigs.find((x) => x.kind === 'inherited_model_spawns'), undefined);
+    assert.equal(sigs.find((x) => x.kind === 'inherited_effort_spawns'), undefined);
+  } finally { fx.cleanup(); }
+});
+
+test('web-fetch that ran Opus is counted by both inherited detectors', () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    sidecar(root, 'sess-s', 'toolu_opus', 'claude-opus-5-5');
+    writeSpawns([inheritedRow('web-fetch', 'toolu_opus')]);
+    const sigs = detectWith(fx, root);
+    assert.match(sigs.find((x) => x.kind === 'inherited_model_spawns').detail, /^1 spawn/);
+    assert.match(sigs.find((x) => x.kind === 'inherited_effort_spawns').detail, /^1 spawn/);
+  } finally { fx.cleanup(); }
+});
+
+test('web-fetch with no subagent record is not counted', () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    mkdirSync(root, { recursive: true });
+    writeSpawns([inheritedRow('web-fetch', 'toolu_none')]);
+    const sigs = detectWith(fx, root);
+    assert.equal(sigs.find((x) => x.kind === 'inherited_model_spawns'), undefined);
+    assert.equal(sigs.find((x) => x.kind === 'inherited_effort_spawns'), undefined);
+  } finally { fx.cleanup(); }
+});
+
+test('a spawn of any other type is counted as before, record or not', () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    sidecar(root, 'sess-s', 'toolu_gp', 'claude-haiku-5-5');
+    writeSpawns([inheritedRow('general-purpose', 'toolu_gp'), inheritedRow('Explore', 'toolu_x')]);
+    const sigs = detectWith(fx, root);
+    assert.match(sigs.find((x) => x.kind === 'inherited_model_spawns').detail, /^2 spawn/);
+    assert.match(sigs.find((x) => x.kind === 'inherited_effort_spawns').detail, /^2 spawn/);
+  } finally { fx.cleanup(); }
+});
+
+test('web-fetch that names a non-premium model and inherits effort is not counted as inherited effort', () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    sidecar(root, 'sess-s', 'toolu_named', 'claude-haiku-5-5');
+    writeSpawns([{ ...inheritedRow('web-fetch', 'toolu_named'), model: 'claude-haiku-5-5' }]);
+    const sigs = detectWith(fx, root);
+    assert.equal(sigs.find((x) => x.kind === 'inherited_effort_spawns'), undefined);
+    assert.equal(sigs.find((x) => x.kind === 'inherited_model_spawns'), undefined);
+  } finally { fx.cleanup(); }
+});
+
+test('an unreadable subagent record is reported as unread and the row is not counted', () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    mkdirSync(join(root, 'proj-a', 'sess-s', 'subagents', 'agent-bad.meta.json'), { recursive: true }); // a directory cannot be read as a file
+    writeSpawns([inheritedRow('web-fetch', 'toolu_bad')]);
+    const sigs = detectWith(fx, root);
+    assert.equal(sigs.find((x) => x.kind === 'inherited_model_spawns'), undefined);
+    assert.ok(sigs.find((x) => x.kind === 'telemetry_unread'));
+  } finally { fx.cleanup(); }
+});

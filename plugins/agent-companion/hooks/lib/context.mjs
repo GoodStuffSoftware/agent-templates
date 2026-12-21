@@ -3454,15 +3454,38 @@ export function tailRecords(path, { bytes = 131072, filter = () => true, max = I
 // tail-read above. `model` comes from `message.model`; `effort` is the
 // record's own TOP-LEVEL `effort` field (distinct from `message.model`, which
 // lives one level down). Returns null when the transcript is missing, empty,
-// or has no assistant record in the tail window.
-export function lastAssistantMeta(path) {
+// or has no assistant record in the tail window. With `deep: true` (the spawn
+// guard's lead lookup only) a miss in that window is retried with the larger
+// windows below; every other caller keeps the single 128 KB pass.
+// `tail` is injectable so a test can count which windows were read.
+export const DEEP_TAIL_WINDOWS = [1024 * 1024, 4 * 1024 * 1024];
+export function lastAssistantMeta(path, { deep = false, tail = tailRecords } = {}) {
   if (!path) return null;
-  const records = tailRecords(path, { filter: (line) => line.includes('"type":"assistant"') });
-  if (!records.length) return null;
-  const last = records[records.length - 1];
-  const model = last && last.message && typeof last.message.model === 'string' ? last.message.model : null;
-  const effort = last && typeof last.effort === 'string' ? last.effort : null;
-  return { model, effort };
+  const pick = (records) => {
+    if (!records.length) return null;
+    const last = records[records.length - 1];
+    const model = last && last.message && typeof last.message.model === 'string' ? last.message.model : null;
+    const effort = last && typeof last.effort === 'string' ? last.effort : null;
+    return { model, effort };
+  };
+  const filter = (line) => line.includes('"type":"assistant"');
+  const first = pick(tail(path, { filter }));
+  if (!deep || (first && first.model)) return first;
+  // The 128 KB window held no model (no assistant record, or the last one names none), which a large
+  // attachment or blob at the end of the transcript causes. Read further back (1 MB, then the 4 MB cap),
+  // only after the cheap pass found nothing, so a normal transcript never pays for the larger reads. A
+  // re-read that would be no larger than the file is skipped: a small file is read once.
+  let size;
+  try { size = statSync(path).size; } catch { return first; }
+  let prev = 131072;
+  for (const bytes of DEEP_TAIL_WINDOWS) {
+    if (size <= prev) break;
+    const records = tail(path, { bytes, filter }).filter((r) => r && r.message && typeof r.message.model === 'string');
+    const found = pick(records);
+    if (found) return found;
+    prev = bytes;
+  }
+  return first;
 }
 
 // The Claude Code BUILD a transcript was written under. Every non-queue

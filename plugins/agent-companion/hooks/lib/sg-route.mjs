@@ -38,7 +38,7 @@ export function resolveSpawnRoute({
   // transcript tail-read is the fallback for payload shapes that don't. The
   // model is the caller's PREVIOUS turn's (null on its first turn).
   const callerTranscript = callerTranscriptPath(p);
-  const callerMeta = callerTranscript ? lastAssistantMeta(callerTranscript) : null;
+  const callerMeta = callerTranscript ? lastAssistantMeta(callerTranscript, { deep: !subagentCaller }) : null;
   const callerModel = (callerMeta && callerMeta.model) || null;
   const callerEffort = p.effort?.level || (callerMeta && callerMeta.effort) || null;
   const leadLive = leadEffortLive({ sid, subagentCaller, callerEffort, isCanary }); // telemetry fields; text goes out via allowWith
