@@ -9,6 +9,8 @@
 //   ranModel(row, { root })   -> { model } | null   (null: no record found or it names no model)
 //   countsAsInherited(row, o) -> boolean
 //
+// Only the top-level subagents/ folder is searched: the records under subagents/workflows/ carry no toolUseId, so
+// they cannot be joined to a row. Pass a Map as `cache` to look each row up once per run.
 // Only types in OWN_MODEL_BUILTINS are looked up; every other spawn counts exactly as its row says. Files are
 // read with readLinesCounted: one that cannot be read is added to the caller's `unread` list, not dropped silently.
 import { readdirSync } from 'node:fs';
@@ -28,10 +30,18 @@ function readMeta(file, unread) {
   } catch { return null; } // not JSON (half-written): no record
 }
 
-export function ranModel(row, { root, unread } = {}) {
+export function ranModel(row, { root, unread, cache } = {}) {
   const sid = row && row.session_id;
   const id = row && row.tool_use_id;
   if (!sid || !id || /[\\/]/.test(String(sid))) return null;
+  const key = `${sid}|${id}`;
+  if (cache && cache.has(key)) return cache.get(key);
+  const found = scan(String(sid), id, root, unread);
+  if (cache) cache.set(key, found);
+  return found;
+}
+
+function scan(sid, id, root, unread) {
   const base = transcriptsRoot(root);
   let projects;
   try { projects = readdirSync(base); } catch { return null; }

@@ -249,7 +249,7 @@ export async function autofillAndModelNotes({
         model = lookup.model;
         updatedInput = { ...input, model };
         inheritBlock = false;
-        missingModelNote = `agent-companion: spawn of web-fetch named no model; set model=${model} from the routing table's lookup route, so it does not inherit the lead's ${leadLabel || callerAlias}.`;
+        missingModelNote = `agent-companion: spawn of web-fetch named no model; set model=${model} from the routing table's lookup route, as an explicit pin (a web-fetch spawn runs its own model, not the lead's ${leadLabel || callerAlias}).`;
       }
     } catch { /* table unreadable: the block stands */ }
   }

@@ -3470,15 +3470,22 @@ export function lastAssistantMeta(path, { deep = false, tail = tailRecords } = {
   };
   const filter = (line) => line.includes('"type":"assistant"');
   const first = pick(tail(path, { filter }));
-  if (first || !deep) return first;
-  // The 128 KB window held no assistant record, which a large attachment or blob at the end of the
-  // transcript causes. Read further back (1 MB, then the 4 MB cap), only after the cheap pass found
-  // nothing, so a normal transcript never pays for the larger reads.
+  if (!deep || (first && first.model)) return first;
+  // The 128 KB window held no model (no assistant record, or the last one names none), which a large
+  // attachment or blob at the end of the transcript causes. Read further back (1 MB, then the 4 MB cap),
+  // only after the cheap pass found nothing, so a normal transcript never pays for the larger reads. A
+  // re-read that would be no larger than the file is skipped: a small file is read once.
+  let size;
+  try { size = statSync(path).size; } catch { return first; }
+  let prev = 131072;
   for (const bytes of DEEP_TAIL_WINDOWS) {
-    const found = pick(tail(path, { bytes, filter }));
+    if (size <= prev) break;
+    const records = tail(path, { bytes, filter }).filter((r) => r && r.message && typeof r.message.model === 'string');
+    const found = pick(records);
     if (found) return found;
+    prev = bytes;
   }
-  return null;
+  return first;
 }
 
 // The Claude Code BUILD a transcript was written under. Every non-queue

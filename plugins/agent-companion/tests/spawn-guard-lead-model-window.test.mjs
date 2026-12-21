@@ -5,7 +5,7 @@
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, decisionOf } from './helpers.mjs';
 import { lastAssistantMeta, tailRecords, DEEP_TAIL_WINDOWS } from '../hooks/lib/context.mjs';
@@ -99,5 +99,66 @@ test('guard verdicts: a lead whose last line is a 140 KB attachment gets the ver
       assert.deepEqual(b, a, toolInput.subagent_type);
     }
     assert.equal(spawn(heavy, { subagent_type: 'general-purpose', prompt: 'look around' }).decision, 'deny', 'the premium lead is still refused');
+  } finally { fx.cleanup(); }
+});
+
+test('the 4 MB read finds a model about 2 MB back', () => {
+  const fx = makeFixture();
+  try {
+    const p = join(fx.dir, 'twomb.jsonl');
+    const big = attachment(1024 * 1024 - 100);
+    writeFileSync(p, `${assistant('claude-opus-5-5', 'xhigh')}\n${Array(2).fill(big).join('\n')}\n`);
+    const c = counting();
+    const m = lastAssistantMeta(p, { deep: true, tail: c.tail });
+    assert.equal(m.model, 'claude-opus-5-5');
+    assert.equal(m.effort, 'xhigh');
+    assert.deepEqual(c.windows, [131072, ...DEEP_TAIL_WINDOWS]);
+  } finally { fx.cleanup(); }
+});
+
+test('a file smaller than the first window is read once', () => {
+  const fx = makeFixture();
+  try {
+    const p = join(fx.dir, 'small.jsonl');
+    writeFileSync(p, `${JSON.stringify({ type: 'user' })}\n`);
+    const c = counting();
+    assert.equal(lastAssistantMeta(p, { deep: true, tail: c.tail }), null);
+    assert.deepEqual(c.windows, [131072]);
+  } finally { fx.cleanup(); }
+});
+
+test('a last assistant record with no model starts the deep read, and an older record with a model is found', () => {
+  const fx = makeFixture();
+  try {
+    const p = join(fx.dir, 'nomodel.jsonl');
+    const bare = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [] } });
+    writeFileSync(p, `${assistant('claude-opus-5-5', 'xhigh')}\n${attachment(140 * 1024)}\n${bare}\n`);
+    assert.equal(lastAssistantMeta(p).model, null, 'the plain lookup is unchanged');
+    const m = lastAssistantMeta(p, { deep: true });
+    assert.equal(m.model, 'claude-opus-5-5');
+  } finally { fx.cleanup(); }
+});
+
+test('guard verdicts: a SUBAGENT caller with a 140 KB final attachment gets the verdict it gets with no readable model', () => {
+  const fx = makeFixture();
+  try {
+    let n = 0;
+    const spawnFrom = (subTranscript) => {
+      n += 1;
+      const lead = join(fx.dir, `lead${n}.jsonl`);
+      writeFileSync(lead, `${assistant('claude-sonnet-5-5', 'medium')}\n`);
+      const dir = join(fx.dir, `lead${n}`, 'subagents');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'agent-sub1.jsonl'), subTranscript);
+      const res = runHook('hooks/spawn-guard.mjs', {
+        session_id: 'sess-window-sub', agent_id: 'sub1', agent_type: 'general-purpose', cwd: fx.dir, transcript_path: lead,
+        tool_input: { run_in_background: true, name: `s${n}`, isolation: 'worktree', subagent_type: 'general-purpose', prompt: 'look around' },
+      }, { env: { CLAUDE_PLUGIN_OPTION_INHERIT_GUARD: 'block' } });
+      assert.equal(res.status, 0, res.stderr);
+      return { decision: decisionOf(res.json), reason: res.json?.hookSpecificOutput?.permissionDecisionReason || '', updated: res.json?.hookSpecificOutput?.updatedInput?.model ?? null };
+    };
+    const unreadable = spawnFrom(`${attachment(140 * 1024)}\n`);
+    const heavy = spawnFrom(`${assistant('claude-opus-5-5', 'xhigh')}\n${attachment(140 * 1024)}\n`);
+    assert.deepEqual(heavy, unreadable);
   } finally { fx.cleanup(); }
 });

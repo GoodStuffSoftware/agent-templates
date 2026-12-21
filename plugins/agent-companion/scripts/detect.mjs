@@ -593,13 +593,14 @@ const isUnroutedPremium = (s) => /fable|opus/i.test(s.model || '')
 const premium = recent.filter(isUnroutedPremium);
 // A built-in type that carries its own model (web-fetch) counts only when the model it RAN was premium: its row says
 // '(inherited)', but the harness ran Haiku. See lib/spawn-ran-model.mjs.
-const inherited = recent.filter((s) => s.model === '(inherited)' && countsAsInherited(s, { unread: jsonlUnread }));
+const ranCache = new Map(); // one sidecar lookup per row, shared by both detectors
+const inherited = recent.filter((s) => s.model === '(inherited)' && countsAsInherited(s, { unread: jsonlUnread, cache: ranCache }));
 // A spawn can name its model and still inherit the lead's EFFORT (no effort in
 // its definition; every built-in type) — the guard records that as
 // spawn_effort_source 'inherited'. inherited_model_spawns cannot see it. 'inherited' means
 // "the harness chose the effort", not "the lead's effort": since Claude Code 2.1.317 a
 // subagent on a model different from the session's takes that model's saved or default effort.
-const inheritedEffort = recent.filter((s) => s.spawn_effort_source === 'inherited' && countsAsInherited(s, { unread: jsonlUnread }));
+const inheritedEffort = recent.filter((s) => s.spawn_effort_source === 'inherited' && countsAsInherited(s, { unread: jsonlUnread, cache: ranCache }));
 
 next.spawnTotal = spawns.length;
 if (recent.length) {
@@ -607,7 +608,7 @@ if (recent.length) {
   // severity 'info' keeps it in the scout output but out of the hand-off's unacknowledged list.
   const cleanDay = premium.length === 0 && inherited.length === 0;
   sig('spawn_activity',
-    `${recent.length} spawns/24h; ${premium.length} unrouted premium; ${inherited.length} with no explicit model`,
+    `${recent.length} spawns/24h; ${premium.length} unrouted premium; ${inherited.length} with no explicit model (a web-fetch spawn counts only when it ran Opus or Fable)`,
     premium.length > (baseline.premiumPerDay ?? 0) * 2 ? 'spend-deep-dive' : 'none',
     cleanDay ? 'info' : undefined);
 }

@@ -4,6 +4,8 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 
 ## 0.36.25 — 2026-12-21
 
+**Fixed: the spawn guard finds the lead's model after a large attachment, and the scout stops counting Haiku web-fetch spawns as inherited.**
+
 ### Fixed
 
 - **Spawn guard misses the lead's model after a large attachment.** When a big attachment ended the lead's transcript, the guard could not tell which model the lead ran and let a spawn with no model through under `inherit_guard: block`; it now reads further back (up to 4 MB) to find it.

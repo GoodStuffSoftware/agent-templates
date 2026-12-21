@@ -472,3 +472,27 @@ test('a spawn of any other type is counted as before, record or not', () => {
     assert.match(sigs.find((x) => x.kind === 'inherited_effort_spawns').detail, /^2 spawn/);
   } finally { fx.cleanup(); }
 });
+
+test('web-fetch that names a non-premium model and inherits effort is not counted as inherited effort', () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    sidecar(root, 'sess-s', 'toolu_named', 'claude-haiku-5-5');
+    writeSpawns([{ ...inheritedRow('web-fetch', 'toolu_named'), model: 'claude-haiku-5-5' }]);
+    const sigs = detectWith(fx, root);
+    assert.equal(sigs.find((x) => x.kind === 'inherited_effort_spawns'), undefined);
+    assert.equal(sigs.find((x) => x.kind === 'inherited_model_spawns'), undefined);
+  } finally { fx.cleanup(); }
+});
+
+test('an unreadable subagent record is reported as unread and the row is not counted', () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    mkdirSync(join(root, 'proj-a', 'sess-s', 'subagents', 'agent-bad.meta.json'), { recursive: true }); // a directory cannot be read as a file
+    writeSpawns([inheritedRow('web-fetch', 'toolu_bad')]);
+    const sigs = detectWith(fx, root);
+    assert.equal(sigs.find((x) => x.kind === 'inherited_model_spawns'), undefined);
+    assert.ok(sigs.find((x) => x.kind === 'telemetry_unread'));
+  } finally { fx.cleanup(); }
+});
