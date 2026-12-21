@@ -224,7 +224,8 @@ test('transcript with no assistant record in the tail window: caller_model/calle
     const transcriptPath = join(dir, 'no-assistant-in-tail.jsonl');
 
     // A real assistant record exists, but it is followed by enough filler to
-    // push it entirely out of the 128 KB tail-read window.
+    // push it out of every window the spawn guard reads: 128 KB, then 1 MB,
+    // then the 4 MB cap (a miss in the first widens the read).
     const earlyAssistant = JSON.stringify({
       type: 'assistant',
       message: { role: 'assistant', model: 'claude-should-be-out-of-window', content: [{ type: 'text', text: 'old' }] },
@@ -232,8 +233,8 @@ test('transcript with no assistant record in the tail window: caller_model/calle
       timestamp: '2026-09-18T09:00:00.000Z',
     });
     const fillerLine = JSON.stringify({ type: 'user', message: { role: 'user', content: 'x'.repeat(200) }, timestamp: '2026-09-18T09:30:00.000Z' });
-    // ~200KB of filler lines, comfortably over the 128KB tail-read window.
-    const fillerCount = Math.ceil((200 * 1024) / (fillerLine.length + 1));
+    // ~5 MB of filler lines, comfortably over the 4 MB cap of the deepest window.
+    const fillerCount = Math.ceil((5 * 1024 * 1024) / (fillerLine.length + 1));
     const filler = Array.from({ length: fillerCount }, () => fillerLine);
 
     writeFileSync(transcriptPath, `${[earlyAssistant, ...filler].join('\n')}\n`);
