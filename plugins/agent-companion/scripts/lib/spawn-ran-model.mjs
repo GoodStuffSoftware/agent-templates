@@ -10,27 +10,25 @@
 //   countsAsInherited(row, o) -> boolean
 //
 // Only types in OWN_MODEL_BUILTINS are looked up; every other spawn counts exactly as its row says. Files are
-// read with readLines, and the record is skipped when it is larger than a few KB (it is a few hundred bytes).
-import { readdirSync, statSync } from 'node:fs';
+// read with readLinesCounted: one that cannot be read is added to the caller's `unread` list, not dropped silently.
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { readLines } from './read-lines.mjs';
+import { readLinesCounted } from './read-lines.mjs';
 import { transcriptsRoot } from './transcripts.mjs';
 
 export const OWN_MODEL_BUILTINS = new Set(['web-fetch']);
 const PREMIUM = /opus|fable/i;
-const MAX_META_BYTES = 64 * 1024;
 
-function readMeta(file) {
+function readMeta(file, unread) {
+  let text = '';
+  for (const line of readLinesCounted(file, { unread })) text += line + '\n';
   try {
-    if (statSync(file).size > MAX_META_BYTES) return null;
-    let text = '';
-    for (const line of readLines(file)) text += line + '\n';
     const meta = JSON.parse(text);
     return meta && typeof meta === 'object' ? meta : null;
-  } catch { return null; }
+  } catch { return null; } // not JSON (half-written): no record
 }
 
-export function ranModel(row, { root } = {}) {
+export function ranModel(row, { root, unread } = {}) {
   const sid = row && row.session_id;
   const id = row && row.tool_use_id;
   if (!sid || !id || /[\\/]/.test(String(sid))) return null;
@@ -43,7 +41,7 @@ export function ranModel(row, { root } = {}) {
     try { files = readdirSync(dir); } catch { continue; }
     for (const f of files) {
       if (!f.endsWith('.meta.json')) continue;
-      const meta = readMeta(join(dir, f));
+      const meta = readMeta(join(dir, f), unread);
       if (meta && meta.toolUseId === id) {
         return typeof meta.model === 'string' && meta.model ? { model: meta.model } : null;
       }
