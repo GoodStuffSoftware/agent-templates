@@ -2,6 +2,15 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.27 — 2026-12-22
+
+**Changed: agent-companion says less at session start and in delegation reminders, stops counting temporary files as new scope, and drops two features that were already off.**
+
+- **Changed: the session-start git line is only the git state.** It no longer adds a second clause telling the model how to refresh it.
+- **Fixed: temporary files no longer count as new files.** Scratch files written under the temp folder no longer trip the new-file warning, while a project that itself lives there still counts its own files.
+- **Changed: the delegation reminder in warn mode is short.** It names the call, the count, the threshold and the agent to spawn, and block mode reads as before.
+- **Removed: the worker step limit and lesson recall.** Both were already off; their code and options are gone, and a setting that still names them is ignored.
+
 ## 0.36.26 — 2026-12-22
 
 **Changed: Opus 5.6 and Sonnet 5.6 are the current models, with their own prices, and a worker handed back by a newer Claude Code is no longer logged as asked to hand off.**
