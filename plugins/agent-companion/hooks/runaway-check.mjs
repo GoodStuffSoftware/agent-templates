@@ -25,7 +25,7 @@
 // Silent on every path except one: a worker past the soft limit that ends with no completed STATUS and no handoff file gets ONE
 // `decision: block` asking it to write the handoff first (handoffStopGuard below; once per agent id). Fails open.
 
-import { readStdin, opt, passthrough, appendLog } from './lib/context.mjs';
+import { readStdin, opt, passthrough, appendLog, parseSemver, semverBelow, sessionBuildVersion, tailRecords } from './lib/context.mjs';
 import {
   HANDOFF_LOG, handoffThreshold, handoffConfig, handoffActive, handoffReturnPath, handoffReturn, nearLimit, handoffContinueText, finalIsComplete, readHandoffEvidence, endGuardText, handoffRow,
 } from './lib/handoff-limit.mjs';
@@ -152,6 +152,21 @@ function handoffReturnCheck(p, path) {
   queueNotice(p.session_id, handoffContinueText(p.agent_type, p.agent_id, file, model));
 }
 
+// 0.36.26: Claude Code 2.1.354 and later ignore a SubagentStop block on a worker that reports through SubagentHandback (a worker that ends in plain text can still be
+// blocked). The `end-block` row says the worker was asked, so it is written only when the ask can land; the returned verdict is the same either way. A transcript with no
+// readable build, or whose last turn is not a handback, keeps logging as before.
+const HANDBACK_BLOCK_IGNORED_FROM = [2, 1, 354];
+function blockCanTakeEffect(path) {
+  try {
+    const build = parseSemver(sessionBuildVersion(path));
+    if (!build || semverBelow(build, HANDBACK_BLOCK_IGNORED_FROM)) return true;
+    const last = tailRecords(path, { filter: (line) => line.includes('"type":"assistant"') }).pop();
+    const content = last && last.message && last.message.content;
+    const viaHandback = Array.isArray(content) && content.some((b) => b && b.type === 'tool_use' && b.name === 'SubagentHandback');
+    return !viaHandback;
+  } catch { return true; }
+}
+
 // The one thing this hook can say to a worker: a worker past the soft limit that ends with no completed STATUS and no handoff file is
 // asked ONCE to write the handoff first (decision: block, then it ends again). The claim per agent id means a second end is never blocked.
 function handoffStopGuard(p, path) {
@@ -165,7 +180,7 @@ function handoffStopGuard(p, path) {
   const ev = evidenceFor(p, path); // the same reading the lead's notice uses: a handed-off final message, or a handoff file the worker wrote, ends the guard
   if (namesHandoff(msg) && handoffReturnPath(msg, p.cwd, ev)) return null;
   if (ev.written.size > 0 || !claimOnce(`handoff-end-block-${p.agent_id}`)) return null;
-  appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'end-block', soft));
+  if (blockCanTakeEffect(path)) appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'end-block', soft));
   const brief = readBrief(path);
   const deliverable = payloadDeliverable(p, brief);
   return { decision: 'block', reason: endGuardText(noticeVariant(brief, p.agent_type), opt('subagent_auto_handoff', true) !== false ? existingAutoHandoff(p, brief) : null, deliverable) };
