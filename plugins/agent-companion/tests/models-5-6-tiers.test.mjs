@@ -43,12 +43,33 @@ test('a 5.6 run is not flagged as a stale generation', async () => {
   assert.deepEqual(r.mismatches, []);
 });
 
-test('a 5.5 run is now a stale generation, with the build recorded', async () => {
-  const r = await runOne('claude-opus-5-5', '2.1.353');
+test('a 5.5 run on a build that never offered 5.6 is not flagged', async () => {
+  for (const [model, version] of [['claude-opus-5-5', '2.1.353'], ['claude-opus-5-5', '2.1.280'], ['claude-sonnet-5-5', '2.1.300']]) {
+    const r = await runOne(model, version);
+    assert.equal(r.matched, 1, model + version);
+    assert.deepEqual(r.mismatches, [], model + version);
+  }
+});
+
+test('a 5.5 run on 2.1.354 or later is a stale generation, with the build recorded', async () => {
+  for (const version of ['2.1.354', '2.2.0']) {
+    const r = await runOne('claude-opus-5-5', version);
+    assert.equal(r.mismatches.length, 1, version);
+    assert.equal(r.mismatches[0].kind, 'stale_generation');
+    assert.equal(r.mismatches[0].supersededBy, 'Opus 5.5');
+    assert.equal(r.mismatches[0].buildVersion, version);
+  }
+});
+
+test('Opus 5 two generations back stays flagged on a build that offered 5.5', async () => {
+  const r = await runOne('claude-opus-5', '2.1.300');
   assert.equal(r.mismatches.length, 1);
   assert.equal(r.mismatches[0].kind, 'stale_generation');
-  assert.equal(r.mismatches[0].supersededBy, 'Opus 5.5');
-  assert.equal(r.mismatches[0].buildVersion, '2.1.353');
+});
+
+test('Sonnet 5.6 thinking is always on, as the docs say', () => {
+  assert.match(tiers.tiers.sonnet.resolvesTo.thinking, /always on/);
+  assert.deepEqual(tiers.aliasResolution.previousGeneration, ['opus-5-5', 'sonnet-5-5']);
 });
 
 test('a pinned 5.6 is current, never superseded', () => {

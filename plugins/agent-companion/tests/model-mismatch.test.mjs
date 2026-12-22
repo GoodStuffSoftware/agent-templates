@@ -36,7 +36,7 @@ test('a denied review-round row is not a spawn: it is neither matched nor counte
     ].join('\n') + '\n');
     subagentTranscript(dir, 'sess-den', 'agent-a.jsonl', {
       headTs: '2026-09-23T12:00:02.000Z', version: '2.1.290',
-      tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-6',
+      tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-5',
     });
     const result = await scanModelMismatches({ now, transcriptsRoot: join(dir, 'proj') });
     assert.equal(result.matched, 1);
@@ -54,7 +54,7 @@ test('correct resolution: same alias, current-generation id — no finding', asy
       `${spawnRow('2026-09-23T12:00:00.000Z', 'sess-ok', 'opus')}\n`);
     subagentTranscript(dir, 'sess-ok', 'agent-a.jsonl', {
       headTs: '2026-09-23T12:00:02.000Z', version: '2.1.290',
-      tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-6',
+      tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-5',
     });
     const result = await scanModelMismatches({ now, transcriptsRoot: join(dir, 'proj') });
     assert.equal(result.matched, 1);
@@ -72,7 +72,7 @@ test('gross alias mismatch: sonnet requested, opus actually ran', async () => {
       `${spawnRow('2026-09-23T12:00:00.000Z', 'sess-gross', 'sonnet')}\n`);
     subagentTranscript(dir, 'sess-gross', 'agent-a.jsonl', {
       headTs: '2026-09-23T12:00:02.000Z', version: '2.1.290',
-      tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-6',
+      tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-5',
     });
     const result = await scanModelMismatches({ now, transcriptsRoot: join(dir, 'proj') });
     assert.equal(result.mismatches.length, 1);
@@ -180,13 +180,13 @@ test('near-simultaneous spawns in one session are matched by closest global pair
     // for row2, but also row1's OWN nearest candidate (1.015s < 400s).
     subagentTranscript(dir, 'sess-batch', 'agent-a.jsonl', {
       headTs: '2026-09-23T12:00:01.015Z', version: '2.1.290',
-      tailTs: '2026-09-23T12:00:03.000Z', model: 'claude-opus-5-6',
+      tailTs: '2026-09-23T12:00:03.000Z', model: 'claude-opus-5-5',
     });
     // Candidate B: really row1's transcript (sonnet) — 400s from row1, the
     // only thing left once A is correctly claimed by row2.
     subagentTranscript(dir, 'sess-batch', 'agent-b.jsonl', {
       headTs: '2026-09-23T12:06:40.000Z', version: '2.1.290',
-      tailTs: '2026-09-23T12:06:42.000Z', model: 'claude-sonnet-5-6',
+      tailTs: '2026-09-23T12:06:42.000Z', model: 'claude-sonnet-5-5',
     });
     const result = await scanModelMismatches({ now, transcriptsRoot: join(dir, 'proj') });
     assert.equal(result.matched, 2);
@@ -204,7 +204,7 @@ test('an unrecognised requested model id is skipped — nothing known to compare
       `${spawnRow('2026-09-23T12:00:00.000Z', 'sess-unknown', 'some-future-model-xyz')}\n`);
     subagentTranscript(dir, 'sess-unknown', 'agent-a.jsonl', {
       headTs: '2026-09-23T12:00:02.000Z', version: '2.1.290',
-      tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-6',
+      tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-5',
     });
     const result = await scanModelMismatches({ now, transcriptsRoot: join(dir, 'proj') });
     assert.equal(result.mismatches.length, 0);
@@ -236,7 +236,7 @@ test('no default file or byte limit: more pairs than the old 3000-file limit are
       rows.push(spawnRow('2026-09-23T12:00:00.000Z', sid, 'sonnet'));
       subagentTranscript(dir, sid, 'agent-a.jsonl', {
         headTs: '2026-09-23T12:00:02.000Z', version: '2.1.290',
-        tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-6',
+        tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-5',
       });
     }
     appendFileSync(join(telemetryDir(), 'spawns.jsonl'), `${rows.join('\n')}\n`);
@@ -260,7 +260,7 @@ test('an injected file limit is reported in the result with what was left out', 
       rows.push(spawnRow('2026-09-23T12:00:00.000Z', sid, 'sonnet'));
       subagentTranscript(dir, sid, 'agent-a.jsonl', {
         headTs: '2026-09-23T12:00:02.000Z', version: '2.1.290',
-        tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-6',
+        tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-5',
       });
     }
     appendFileSync(join(telemetryDir(), 'spawns.jsonl'), `${rows.join('\n')}\n`);
@@ -303,7 +303,7 @@ test('a true mismatch is still reported: haiku ran without an API route, and an 
       spawnRow('2026-09-23T12:00:00.000Z', 'sess-noroute', 'sonnet'),
       spawnRow('2026-09-23T12:00:00.000Z', 'sess-apiopus', 'sonnet', { review_route: 'api' }),
     ].join('\n') + '\n');
-    for (const [sid, model] of [['sess-sub', 'claude-haiku-4-5'], ['sess-noroute', 'claude-haiku-4-5'], ['sess-apiopus', 'claude-opus-5-6']]) {
+    for (const [sid, model] of [['sess-sub', 'claude-haiku-4-5'], ['sess-noroute', 'claude-haiku-4-5'], ['sess-apiopus', 'claude-opus-5-5']]) {
       subagentTranscript(dir, sid, 'agent-a.jsonl', {
         headTs: '2026-09-23T12:00:02.000Z', version: '2.1.290',
         tailTs: '2026-09-23T12:00:05.000Z', model,

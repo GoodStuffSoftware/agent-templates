@@ -70,3 +70,19 @@ test('5.6 ids have their own compaction window row (1M, compacting at 967K)', as
     assert.deepEqual([w.contextWindow, w.defaultCompactAt], [1000000, 967000], id);
   }
 });
+
+test('dated Opus 5 and Sonnet 5 ids keep their own price and compaction rows', async () => {
+  const { windowSpecFor } = await import('../scripts/lib/cache-advisor.mjs');
+  for (const [id, alias, inUsd] of [['claude-opus-5-20260901', 'opus-5', 5], ['claude-sonnet-5-20260901', 'sonnet-5', 2]]) {
+    const c = classifyPricing(id);
+    assert.equal(c.known, true, id);
+    assert.equal(c.alias, alias, id);
+    assert.equal(c.in, inUsd, id);
+    const w = windowSpecFor(id);
+    assert.equal(w.known, true, id);
+    assert.equal(w.alias, alias, id);
+    assert.deepEqual([w.contextWindow, w.defaultCompactAt], [1000000, 967000], id);
+  }
+  // a single-digit minor still does not fall back to the base row
+  assert.equal(windowSpecFor('claude-opus-5-7').alias === 'opus-5', false);
+});

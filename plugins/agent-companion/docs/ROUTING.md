@@ -269,7 +269,7 @@ Real findings not settled enough to encode as rules. Each names the measurement 
 
 **Question:** Does Fable 5.2 cache-read pricing make long stable-prefix sessions competitive with Opus?
 
-**Tension:** Official: Fable 5.2 cache reads $0.20/MTok (0.025x; checked live 2026-11-27). Our measured cache hit ratio is ~96%. Fable 5.2 is 2x Opus 5.5 on sticker price ($8/$40 vs $4/$20; Fable 5.1 was 2.5x) - the cache discount has a wider gap to close than it did. At max effort output tokens run ~1.7x Fable 5 - the discount may be eaten by verbosity. 2026-10-06: Fable's plan weight is unverified (the data fits about 3x Sonnet, not 5x), so no plan-unit saving or cost from this discount is established.
+**Tension:** Official: Fable 5.2 cache reads $0.20/MTok (0.025x; checked live 2026-11-27). Our measured cache hit ratio is ~96%. Fable 5.2 is 2x Opus 5.6 on sticker price ($8/$40 vs $4/$20; Fable 5.1 was 2.5x) - the cache discount has a wider gap to close than it did. At max effort output tokens run ~1.7x Fable 5 - the discount may be eaten by verbosity. 2026-10-06: Fable's plan weight is unverified (the data fits about 3x Sonnet, not 5x), so no plan-unit saving or cost from this discount is established.
 
 **Measure:** From telemetry: per-session cost by model with cache-read share. Compare fable vs opus on sessions of similar turn count.
 

@@ -185,6 +185,11 @@ export async function scanModelMismatches({
     try { return modelTiers().aliasResolution?.minClaudeCodeVersion; } catch { return null; }
   })();
   const floorParsed = parseSemver(floor);
+  // The build the alias moved to the newest generation on, and the reference keys that were the alias target before it: a run on one of
+  // those from a build below that point used the newest generation its harness offered, so it is not stale.
+  const genCfg = (() => { try { return modelTiers().aliasResolution || {}; } catch { return {}; } })();
+  const curFromParsed = parseSemver(genCfg.currentGenerationFrom);
+  const prevKeys = new Set(Array.isArray(genCfg.previousGeneration) ? genCfg.previousGeneration : []);
 
   const mismatches = [];
   let matched = 0;
@@ -271,7 +276,9 @@ export async function scanModelMismatches({
       //    superseded, non-routable reference entry (the opus-5-vs-5.5 shape
       //    the config's aliasResolution note documents).
       const superseded = supersededGenerationFor(actualModelId, requestedClass.alias);
-      if (superseded) {
+      const offeredByBuild = !!(superseded && curFromParsed && floorParsed && prevKeys.has(superseded.key) && parseSemver(buildVersion)
+        && !semverBelow(parseSemver(buildVersion), floorParsed) && semverBelow(parseSemver(buildVersion), curFromParsed));
+      if (superseded && !offeredByBuild) {
         mismatches.push({
           kind: 'stale_generation',
           session_id: sid,
