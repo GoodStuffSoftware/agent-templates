@@ -2,6 +2,23 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.26 — 2026-12-22
+
+**Changed: Opus 5.6 and Sonnet 5.6 are the current models, with their own prices, and a worker handed back by a newer Claude Code is no longer logged as asked to hand off.**
+
+### Models
+
+- **Opus 5.6 and Sonnet 5.6 are priced.** Opus 5.6 costs $4 in and $20 out, Sonnet 5.6 costs $2 in and $10 out, and cache reads on both are 0.05 of the input price, so cost reports no longer price them as Opus 5.5 or Sonnet 5.
+- **A model with no price row stays unpriced.** A version such as 5.7 is counted as unpriced until a row is added, and it never takes the price of an older model.
+- **The `opus` and `sonnet` aliases now point at 5.6.** Opus 5.6 and Sonnet 5.6 are the current generation, so a 5.6 run is not flagged as stale and a pinned 5.6 is not called superseded.
+- **5.5 is the previous generation.** A worker pinned to Opus 5.5 or Sonnet 5.5 is now reported as superseded, with a pointer to the alias; a session on a Claude Code older than 2.1.354 still resolves to 5.5 and shows as a stale generation.
+- **Sonnet defaults to medium effort.** That is the Sonnet 5.6 default, taken from the models overview.
+- **API reviews run on 5.6.** The Opus and Sonnet review models follow the aliases, so reviews started through the API now use the 5.6 ids.
+
+### Fixed
+
+- **The handoff log no longer says a worker was asked when it was not.** On Claude Code 2.1.354 and later a worker that reports through SubagentHandback cannot be stopped from ending, so the log records the request only when it can take effect. A worker that ends in plain text is unchanged.
+
 ## 0.36.25 — 2026-12-21
 
 **Fixed: the spawn guard finds the lead's model after a large attachment, and the scout stops counting Haiku web-fetch spawns as inherited.**
