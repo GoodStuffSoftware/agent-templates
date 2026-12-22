@@ -3,7 +3,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, decisionOf } from './helpers.mjs';
 import { briefSketch, sketchSimilarity, briefBody, firstUserText } from '../hooks/lib/brief-match.mjs';
@@ -115,6 +115,22 @@ test('isTempFile: POSIX paths are case sensitive; scratchpad and tasks folder co
   // A project checked out under temp keeps its own files counted.
   assert.equal(isTempFile('/tmp/build/repo/a', { ...o, cwd: '/tmp/build/repo' }), false);
   assert.equal(isTempFile('/tmp/elsewhere/a', { ...o, cwd: '/tmp/build/repo' }), true);
+});
+
+test('isTempFile: a checkout under temp counts its own files above the working directory and through a linked path', () => {
+  const h = makeFixture();
+  try {
+    const repo = join(h.dir, 'repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(join(repo, 'src'));
+    const link = join(h.dir, 'link');
+    symlinkSync(repo, link, 'junction');
+    const o = { tmp: h.dir, env: {}, cwd: join(repo, 'src') };
+    assert.equal(isTempFile(join(repo, 'lib', 'a'), o), false, 'git root above the working directory');
+    assert.equal(isTempFile(join(repo, 'lib', 'a'), { ...o, cwd: join(link, 'src') }), false, 'folder reached through a link');
+    assert.equal(isTempFile(join(link, 'lib', 'a'), o), false, 'file reached through a link');
+    assert.equal(isTempFile(join(h.dir, 'elsewhere', 'a'), o), true);
+  } finally { h.cleanup(); }
 });
 
 test('tripwire: a brief path written as a glob or <placeholder> names the files it covers', () => {

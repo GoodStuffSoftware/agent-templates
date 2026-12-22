@@ -168,8 +168,8 @@ function instructions({ mode, streak, threshold, tool }) {
   // default, so it says only what tripped it and the next step.
   if (mode !== 'block') {
     return `Delegation guard (warn, not stopped): main-thread ${tool} call ${streak} in a row without delegating ` +
-      `(threshold ${threshold}). Delegate it: Agent tool, subagent_type: "${example}", run_in_background: true, ` +
-      'prompt starting "TYPE: <task type>".';
+      `(threshold ${threshold}). Delegate it: Agent tool, run_in_background: true, prompt "TYPE: <task type>". ` +
+      `Rung: /ac recommend ("${example}" for mechanical work).`;
   }
   const rungs = rungsByType();
   const head = `Delegation guard (delegation_guard: block): this ${tool} call was NOT run. It is main-thread execution-class ` +

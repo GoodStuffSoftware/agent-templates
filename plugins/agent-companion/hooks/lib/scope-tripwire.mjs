@@ -121,6 +121,16 @@ function repoRootOf(cwd) {
   } catch { return ''; }
 }
 
+// The real spelling of a path that may not exist yet: its nearest existing folder, resolved.
+function realPathOf(p) {
+  const rest = [];
+  for (let d = resolve(String(p || '')); ; d = dirname(d)) {
+    try { return join(realpathSync.native(d), ...rest); } catch { /* not on disk: try the folder above */ }
+    if (dirname(d) === d) return '';
+    rest.unshift(basename(d));
+  }
+}
+
 // A temporary file: under the session scratchpad, the session's tasks folder (beside the scratchpad,
 // or <claude dir>/tasks/<session id>), or an OS temp directory (os.tmpdir(), TEMP, TMP). Both
 // separators are read as one and Windows paths ignore case. A working tree that itself sits in a
@@ -151,8 +161,9 @@ export function isTempFile(filePath, {
   if (!under(file, temps)) return false;
   if (cwd && under(clean(cwd), temps)) {
     const root = repoRootOf(cwd);
-    const project = root && under(clean(root), temps) ? clean(root) : clean(cwd);
-    if (under(file, [project])) return false;
+    const project = forms([root && under(clean(root), temps) ? root : cwd]);
+    // The folder and the file may spell one place two ways (a linked temp root, a Windows short name).
+    if ([file, clean(realPathOf(filePath))].some((f) => under(f, project))) return false;
   }
   return true;
 }
