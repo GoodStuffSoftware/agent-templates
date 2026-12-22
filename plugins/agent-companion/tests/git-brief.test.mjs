@@ -450,7 +450,7 @@ test('cli: prints the line, exits 0, and logs a run row; outside a repository it
 
 const HOOK = 'hooks/git-brief.mjs';
 
-test('hook: SessionStart and SubagentStart each inject one additionalContext line with the refresh command, and log it', () => withRepos(({ work, fx }) => {
+test('hook: SessionStart and SubagentStart each inject one additionalContext line with no refresh clause, and log it', () => withRepos(({ work, fx }) => {
   const env = { AGENT_COMPANION_STATE_DIR: fx.stateDir };
   const s = runHook(HOOK, { session_id: 'sess-1', cwd: work, source: 'startup' }, { env, args: ['--event', 'session-start'] });
   assert.equal(s.status, 0);
@@ -458,8 +458,8 @@ test('hook: SessionStart and SubagentStart each inject one additionalContext lin
   const text = s.json.hookSpecificOutput.additionalContext;
   assert.equal(text.includes('\n'), false, 'one line');
   assert.match(text, /^Git: main \| ahead 0 behind 0 origin\/main \| uncommitted 0 \|/);
-  assert.match(text, /scripts\/git-brief\.mjs" \[landed <sha\|branch>\]$/);
-  assert.match(text, /instead of git status\/fetch/);
+  assert.match(text, /\| unpushed [^|]*$/, 'the line ends at the state: no refresh command');
+  assert.doesNotMatch(text, /refresh|git-brief\.mjs/);
 
   const a = runHook(HOOK, { session_id: 'sess-1', agent_id: 'ag-1', agent_type: 'agent-companion:ac-sonnet-high', cwd: work },
     { env, args: ['--event', 'subagent-start'] });

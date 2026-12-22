@@ -892,7 +892,7 @@
     "git_brief": {
       "type": "boolean",
       "title": "Git brief",
-      "description": "Trial. At session start and at every subagent start, add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits) and name the refresh command (scripts/git-brief.mjs, with a landed subcommand), so agents stop running git status/fetch/rev-list by hand. Fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
+      "description": "Trial. At session start and at every subagent start, add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits), so agents stop running git status/fetch/rev-list by hand. The hook never fetches; scripts/git-brief.mjs (with a landed subcommand) fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
       "default": true
     },
     "pr_wait": {
