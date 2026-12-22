@@ -1,12 +1,12 @@
 // Feature ledger outcome reader for code_index (0.36.0, leg L13). Synthetic transcripts and telemetry only:
 // the real ledger build is never run here.
 import test from 'node:test';
+import './helpers.mjs';
 import { retiredFeatureOfHook } from '../scripts/lib/feature-registry.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import './helpers.mjs';
 import {
   scanTranscripts, collectTelemetry, buildLedger, codeIndexReader, codeIndexGuards, TELEMETRY_FILES,
 } from '../scripts/lib/feature-ledger-lib.mjs';
