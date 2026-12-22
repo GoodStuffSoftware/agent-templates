@@ -23,7 +23,7 @@ const ENV = { AC_API_KEY: KEY, AC_API_WORKSPACE_ID: 'wrkspc_test1', PATH: '/bin'
 const NOW = Date.parse('2026-11-16T00:00:00Z');
 const NL = '\n';
 
-const sonnetUsd = (u) => priceUsage(u, 'claude-sonnet-5-5').usd;
+const sonnetUsd = (u) => priceUsage(u, 'claude-sonnet-5-6').usd;
 const init = (apiKeySource = 'ANTHROPIC_API_KEY') => ({ type: 'system', subtype: 'init', apiKeySource, tools: SDK_TOOLS });
 const assistant = (id, content, usage, extra = {}) => ({ type: 'assistant', message: { id, role: 'assistant', content, usage, stop_reason: extra.stop || null }, ...(extra.error ? { error: extra.error } : {}) });
 const txt = (t) => [{ type: 'text', text: t }];
@@ -116,7 +116,7 @@ test('runApiSdk: the trimmed options reach query(); the ledger gets each call on
     assert.equal(typeof o.systemPrompt, 'string');
     assert.match(o.systemPrompt, /VERDICT: PASS/);
     assert.equal(o.cwd, process.cwd());
-    assert.equal(o.model, 'claude-sonnet-5-5');
+    assert.equal(o.model, 'claude-sonnet-5-6');
     assert.equal(o.maxBudgetUsd, undefined, 'the backstop is the runner\'s own check, never the SDK\'s maxBudgetUsd (it discards a final reply that crosses it)');
     assert.equal(o.settings.env.ANTHROPIC_BASE_URL, 'https://api.anthropic.com', 'the API host is pinned against a project settings env block');
     assert.equal(o.plugins[0].path, PLUGIN_ROOT, 'only the running copy of this plugin is loaded');
@@ -482,7 +482,7 @@ test('api-review: --runner sdk runs the SDK engine, inlines the brief and the di
     const r = await t.go(['--runner', 'sdk'], { sdk, fetchImpl: async () => { throw new Error('fetch must not run'); } });
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /^VERDICT: PASS/);
-    assert.match(r.out, /\(review path: API credits, sdk, claude-sonnet-5-5, 1 turn, \$0\.00, target primary\)$/);
+    assert.match(r.out, /\(review path: API credits, sdk, claude-sonnet-5-6, 1 turn, \$0\.00, target primary\)$/);
     const p = sdk.calls[0].prompt;
     assert.match(p, /^TYPE: code-review\nWRITER: sonnet\/high\nROLE: reviewer/);
     assert.match(p, /the lead brief, verbatim/);
@@ -501,7 +501,7 @@ test('api-review: --runner sdk runs the SDK engine, inlines the brief and the di
     const eff = fakeSdk([init(), assistant('m1', txt(`VERDICT: PASS${NL}ok`), { input_tokens: 1, output_tokens: 1 }), result()]);
     await t.go(['--runner', 'sdk', '--effort', 'xhigh'], { sdk: eff });
     assert.equal(eff.calls[0].options.effort, 'xhigh');
-    assert.equal(eff.calls[0].options.model, 'claude-sonnet-5-5');
+    assert.equal(eff.calls[0].options.model, 'claude-sonnet-5-6');
   } finally { t.fx.cleanup(); }
 });
 
@@ -540,7 +540,7 @@ test('runApiSdk: a hung SDK that ignores the abort signal still ends as hung; to
     assert.ok(Math.abs(ledgerOf(fx).spent.review - r.usd) < 1e-9);
 
     // Streamed usage carries a placeholder output count; the result's modelUsage is the truth.
-    const mu = { 'claude-sonnet-5-5': { inputTokens: 1000, outputTokens: 5000, cacheReadInputTokens: 2000, cacheCreationInputTokens: 3000, cacheCreationEphemeral1hInputTokens: 0, costUSD: 0 } };
+    const mu = { 'claude-sonnet-5-6': { inputTokens: 1000, outputTokens: 5000, cacheReadInputTokens: 2000, cacheCreationInputTokens: 3000, cacheCreationEphemeral1hInputTokens: 0, costUSD: 0 } };
     const ok = await run(fakeSdk([init(), assistant('m1', txt(`VERDICT: PASS${NL}x`), { input_tokens: 1000, output_tokens: 1, cache_read_input_tokens: 2000, cache_creation_input_tokens: 3000 }, { stop: 'end_turn' }), result({ modelUsage: mu, total_cost_usd: 0 })]));
     assert.equal(ok.ok, true);
     assert.equal(ok.tokens.output, 5000);

@@ -88,13 +88,13 @@ test('validateJudgeConfig: judge effort is bumped to at least the author\'s effo
 });
 
 test('checkJudgeEligibility: different from, and at least as strong as, the model under test', () => {
-  assert.equal(checkJudgeEligibility('claude-opus-5-5', 'claude-opus-5-5').ok, false, 'never its own homework');
-  assert.equal(checkJudgeEligibility('claude-sonnet-5', 'claude-opus-5-5').ok, false, 'weaker tier');
-  assert.equal(checkJudgeEligibility('claude-opus-5-5', 'claude-sonnet-5').ok, true);
-  assert.equal(checkJudgeEligibility('claude-fable-5-1', 'claude-opus-5-5').ok, true);
-  assert.equal(checkJudgeEligibility('claude-opus-5-5', 'claude-opus-5').ok, true, 'current id may judge the superseded one');
-  assert.equal(checkJudgeEligibility('claude-opus-5', 'claude-opus-5-5').ok, false, 'superseded id may not judge the current one');
-  assert.equal(checkJudgeEligibility('claude-mythos-5-1', 'claude-opus-5-5').ok, false, 'unavailable on this account');
+  assert.equal(checkJudgeEligibility('claude-opus-5-6', 'claude-opus-5-6').ok, false, 'never its own homework');
+  assert.equal(checkJudgeEligibility('claude-sonnet-5', 'claude-opus-5-6').ok, false, 'weaker tier');
+  assert.equal(checkJudgeEligibility('claude-opus-5-6', 'claude-sonnet-5').ok, true);
+  assert.equal(checkJudgeEligibility('claude-fable-5-1', 'claude-opus-5-6').ok, true);
+  assert.equal(checkJudgeEligibility('claude-opus-5-6', 'claude-opus-5').ok, true, 'current id may judge the superseded one');
+  assert.equal(checkJudgeEligibility('claude-opus-5', 'claude-opus-5-6').ok, false, 'superseded id may not judge the current one');
+  assert.equal(checkJudgeEligibility('claude-mythos-5-1', 'claude-opus-5-6').ok, false, 'unavailable on this account');
   assert.equal(checkJudgeEligibility('claude-unknown-9', 'claude-sonnet-5').ok, false, 'unknown strength');
 });
 
