@@ -32,10 +32,10 @@ test('classifyPinned: superseded, current and unlisted ids', () => {
   assert.equal(classifyPinned('claude-sonnet-5').status, 'superseded');
   assert.equal(classifyPinned('claude-haiku-4-5').status, 'superseded');
   assert.equal(classifyPinned('claude-haiku-4-5-20251001').status, 'superseded');
-  assert.equal(classifyPinned('claude-sonnet-5-5').status, 'current');
+  assert.equal(classifyPinned('claude-sonnet-5-6').status, 'current');
   assert.equal(classifyPinned('claude-haiku-5-5').status, 'current');
   assert.equal(classifyPinned('claude-opus-9-9').status, 'unlisted');
-  assert.equal(classifyPinned('claude-sonnet-5-5').alias, 'sonnet');
+  assert.equal(classifyPinned('claude-sonnet-5-6').alias, 'sonnet');
 });
 
 test('classifyPinned follows the tier data it is given, not a fixed list', () => {
@@ -48,7 +48,7 @@ test('the shipped tier data names no superseded model', () => {
 });
 
 test('a tier whose resolvesTo names a superseded id is a finding with the alias to use', () => {
-  const cfg = { tiers: { haiku: { resolvesTo: { modelId: 'claude-haiku-4-5' } }, sonnet: { resolvesTo: { modelId: 'claude-sonnet-5-5' } } } };
+  const cfg = { tiers: { haiku: { resolvesTo: { modelId: 'claude-haiku-4-5' } }, sonnet: { resolvesTo: { modelId: 'claude-sonnet-5-6' } } } };
   const found = scanTierData(cfg);
   assert.equal(found.length, 1);
   assert.equal(found[0].id, 'claude-haiku-4-5');

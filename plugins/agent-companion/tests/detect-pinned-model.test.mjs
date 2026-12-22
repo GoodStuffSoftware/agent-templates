@@ -99,7 +99,7 @@ test('model_tier_data_changed: a tier id that differs from the recorded one fire
     assert.equal(hit.length, 1);
     assert.equal(hit[0].dispatch, 'none');
     assert.match(hit[0].detail, /haiku claude-haiku-4-5 -> claude-haiku-5-5/);
-    assert.match(hit[0].detail, /sonnet claude-sonnet-5 -> claude-sonnet-5-5/);
+    assert.match(hit[0].detail, /sonnet claude-sonnet-5 -> claude-sonnet-5-6/);
     assert.equal(kind(run(dir), 'model_tier_data_changed').length, 0, 'recorded: no repeat');
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).knownTierModelIds.haiku, 'claude-haiku-5-5');
   } finally { cleanup(); }
@@ -114,7 +114,7 @@ test('model_tier_data_changed: a baseline from before the signal fires once with
     const hit = kind(run(dir), 'model_tier_data_changed');
     assert.equal(hit.length, 1);
     assert.match(hit[0].detail, /haiku claude-haiku-5-5/);
-    assert.match(hit[0].detail, /sonnet claude-sonnet-5-5/);
+    assert.match(hit[0].detail, /sonnet claude-sonnet-5-6/);
     assert.equal(kind(run(dir), 'model_tier_data_changed').length, 0);
   } finally { cleanup(); }
 });

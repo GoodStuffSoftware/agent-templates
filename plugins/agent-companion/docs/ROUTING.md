@@ -1,6 +1,6 @@
 # Model routing table
 
-_Generated from `config/model-tiers.json` v9 (updated 2026-11-27) by `scripts/routing-table.mjs`. Do not edit by hand: change the config and regenerate._
+_Generated from `config/model-tiers.json` v9 (updated 2026-12-22) by `scripts/routing-table.mjs`. Do not edit by hand: change the config and regenerate._
 
 For WHY the table is shaped this way (lowest-sufficient tier, effort as a separate lever, reviewer parity, self-review, the consequence floors, trials and per-user profiles, cost basis, and haiku-as-validator), see [`docs/ROUTING-RATIONALE.md`](./ROUTING-RATIONALE.md), a hand-written companion doc (this file is generated and cannot carry hand-written prose).
 
@@ -58,14 +58,16 @@ Non-routable entries for OLDER full/dated model ids, kept only so an agent defin
 
 | Key | Display name | Accepts effort | Note |
 |---|---|---|---|
-| `opus-5` | Opus 5 | low, medium, high, xhigh, max | Superseded by Opus 5.5. The `opus` alias resolved here on Claude Code < v2.1.280, kept as a reference entry so an agent definition pinned to the dated id (not the alias) still classifies correctly and its effort is validated against what THIS model actually supports, not the current `opus` tier's list. |
+| `opus-5-5` | Opus 5.5 | low, medium, high, xhigh, max | Superseded by Opus 5.6, which the `opus` alias resolves to on Claude Code 2.1.354 and later. Same price as 5.6. The alias resolved here on 2.1.280 up to 2.1.353. Name the alias `opus` instead of this id. |
+| `opus-5` | Opus 5 | low, medium, high, xhigh, max | Superseded by Opus 5.5, then Opus 5.6. The `opus` alias resolved here on Claude Code < v2.1.280, kept as a reference entry so an agent definition pinned to the dated id (not the alias) still classifies correctly and its effort is validated against what THIS model actually supports, not the current `opus` tier's list. |
 | `fable-5` | Fable 5 | low, medium, high, xhigh, max | Superseded by Fable 5.1, then 5.2. Cache-hit pricing is the 0.1x rate, NOT the 0.025x rate of Fable 5.1 and 5.2: do not reuse their cache economics for a definition pinned to this id. |
 | `fable-5-1` | Fable 5.1 | low, medium, high, xhigh, max | Superseded by Fable 5.2 ($8/$40, cache hit $0.20; Fable 5.1 pricing row read live 2026-11-27). Kept so a definition pinned to the dated id still classifies as 5.1 with its own price. |
 | `opus-4-8` | Opus 4.8 | low, medium, high, xhigh, max | Not validated by this table's effort checks for the thinking-omission hazard (agent definition frontmatter here carries no `thinking` field to check) - flagged as a known gap in the operator's global-doctrine patch, which is kept outside this repo, not silently assumed safe. |
 | `opus-4-7` | Opus 4.7 | low, medium, high, xhigh, max | Same thinking-omission caveat as opus-4-8. |
 | `opus-4-6` | Opus 4.6 | low, medium, high, max | NO xhigh: this generation stops at max/high/medium/low. An agent definition pinned to this id with effort: xhigh is invalid on this model, not just 'more than needed'; validated via referenceModels, not the current opus tier's effort list. |
 | `sonnet-4-6` | Sonnet 4.6 | low, medium, high, max | NO xhigh, same as opus-4-6: validated against this list, not the current sonnet tier's (which does have xhigh). |
-| `sonnet-5` | Sonnet 5 | low, medium, high, xhigh, max | Superseded by Sonnet 5.5, which the `sonnet` alias resolves to. Cache reads cost $0.20/MTok here against $0.10 on Sonnet 5.5, so a cloud routine or agent definition pinned to this id pays double on reads and never follows the alias. Name the alias `sonnet` instead of this id. |
+| `sonnet-5-5` | Sonnet 5.5 | low, medium, high, xhigh, max | Superseded by Sonnet 5.6, which the `sonnet` alias resolves to on Claude Code 2.1.354 and later. Same price as 5.6. The alias resolved here on 2.1.280 up to 2.1.353. Name the alias `sonnet` instead of this id. |
+| `sonnet-5` | Sonnet 5 | low, medium, high, xhigh, max | Superseded by Sonnet 5.5, then Sonnet 5.6 (which the `sonnet` alias resolves to). Cache reads cost $0.20/MTok here against $0.10 on Sonnet 5.5 and 5.6, so a cloud routine or agent definition pinned to this id pays double on reads and never follows the alias. Name the alias `sonnet` instead of this id. |
 | `haiku-4-5` | Haiku 4.5 | **none** | Legacy: Haiku 5.5 is the successor and the `haiku` alias resolves to it. Takes no effort parameter. Anthropic listed this model for retirement no sooner than 2026-10-15. Name the alias `haiku` instead of this id. |
 
 ## Weight → model (base routing)
@@ -267,7 +269,7 @@ Real findings not settled enough to encode as rules. Each names the measurement 
 
 **Question:** Does Fable 5.2 cache-read pricing make long stable-prefix sessions competitive with Opus?
 
-**Tension:** Official: Fable 5.2 cache reads $0.20/MTok (0.025x; checked live 2026-11-27). Our measured cache hit ratio is ~96%. Fable 5.2 is 2x Opus 5.5 on sticker price ($8/$40 vs $4/$20; Fable 5.1 was 2.5x) - the cache discount has a wider gap to close than it did. At max effort output tokens run ~1.7x Fable 5 - the discount may be eaten by verbosity. 2026-10-06: Fable's plan weight is unverified (the data fits about 3x Sonnet, not 5x), so no plan-unit saving or cost from this discount is established.
+**Tension:** Official: Fable 5.2 cache reads $0.20/MTok (0.025x; checked live 2026-11-27). Our measured cache hit ratio is ~96%. Fable 5.2 is 2x Opus 5.6 on sticker price ($8/$40 vs $4/$20; Fable 5.1 was 2.5x) - the cache discount has a wider gap to close than it did. At max effort output tokens run ~1.7x Fable 5 - the discount may be eaten by verbosity. 2026-10-06: Fable's plan weight is unverified (the data fits about 3x Sonnet, not 5x), so no plan-unit saving or cost from this discount is established.
 
 **Measure:** From telemetry: per-session cost by model with cache-read share. Compare fable vs opus on sessions of similar turn count.
 

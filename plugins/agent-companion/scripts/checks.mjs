@@ -371,7 +371,7 @@ const agentDefs = {
       //
       // A definition pinned to an OLDER full/dated id (e.g. claude-opus-4-6)
       // still matches the current "opus" tier's broad regex, whose effort
-      // list (low/medium/high/xhigh/max) is Opus 5.5's, not that older
+      // list (low/medium/high/xhigh/max) is Opus 5.6's, not that older
       // model's — Opus 4.6 has no xhigh. referenceEffortSupported() checks
       // config's `referenceModels` first and returns null when the id
       // matches none, so this falls back to the tier-based check unchanged
@@ -1497,7 +1497,7 @@ const modelResolutionMismatch = {
         `"${m.actual}" (${m.actualAlias}) — session build ${m.buildVersion || 'unknown'} — ${m.file}`
       : `${m.session_id} @ ${m.at}: requested "${m.requested}" resolved to a SUPERSEDED generation ` +
         `"${m.actual}" (${m.supersededBy}) — session build ${m.buildVersion || 'unknown'}` +
-        `${m.belowFloor ? ' (below the alias-resolution floor: expected, but confirms the hazard is live)' : ' (at/above the floor: this should NOT still be happening)'} — ${m.file}`));
+        `${m.belowFloor ? ' (below the alias-resolution floor: expected, but confirms the hazard is live)' : ' (at/above the floor: unexpected unless the plan keeps the previous default)'} — ${m.file}`));
     findings.push(`${result.matched} spawn/transcript pair(s) correlated, ${result.unmatched} spawn row(s) had no matching transcript within tolerance`);
     if (result.apiReviewRunner) findings.push(`${result.apiReviewRunner} API review(s) ran through the haiku runner, as intended`);
     if (result.scope?.sentence) findings.push(`scan ${result.scope.sentence}: some recent activity may be uncounted`);

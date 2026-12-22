@@ -1233,7 +1233,7 @@ export function loadAdvisorSummary(dir = stateDir()) {
 
 // The summary's line for a routing alias (opus, sonnet, haiku, fable). With a
 // modelId (the id the alias resolves to, config/model-tiers.json) that id is
-// matched exactly (or with a date suffix) first, so "opus" quotes Opus 5.5 and
+// matched exactly (or with a date suffix) first, so "opus" quotes Opus 5.6 and
 // not the busier Opus 5; otherwise the busiest id containing the alias.
 export function windowHintFor(summary, alias, { modelId = null } = {}) {
   if (!summary || !alias) return null;

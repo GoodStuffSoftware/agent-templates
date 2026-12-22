@@ -246,13 +246,13 @@ test('runner: the key rides only in the x-api-key header; cost is metered from u
     const r = await t.run(f, { env: { ANTHROPIC_BASE_URL: 'https://gateway.example.net/v1' } });
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /^VERDICT: PASS/);
-    assert.match(r.out, /\(review path: API credits, fetch, claude-sonnet-5-5, 1 turn, \$0\.00, target primary\)$/);
+    assert.match(r.out, /\(review path: API credits, fetch, claude-sonnet-5-6, 1 turn, \$0\.00, target primary\)$/);
     const c = f.calls[0];
     assert.equal(c.url, OFFICIAL_ENDPOINT, 'ANTHROPIC_BASE_URL is ignored: the key never goes to a gateway');
     assert.equal(c.headers['x-api-key'], SENTINEL);
     assert.equal(c.headers['anthropic-version'], '2023-06-01');
     assert.equal('anthropic-workspace-id' in c.headers, false);
-    assert.equal(c.body.model, 'claude-sonnet-5-5');
+    assert.equal(c.body.model, 'claude-sonnet-5-6');
     assert.deepEqual(c.body.output_config, { effort: 'xhigh' });
     assert.deepEqual(c.body.tools.map((x) => x.name), ['read_file', 'grep', 'glob']);
     assert.match(c.body.messages[0].content[0].text, /^TYPE: code-review\nWRITER: sonnet\/high\nROLE: reviewer/);
@@ -268,7 +268,7 @@ test('runner: the key rides only in the x-api-key header; cost is metered from u
     assert.equal(cy.n.review, 1);
     const e = cy.entries[0];
     assert.equal(e.project, 'repo');
-    assert.equal(e.model, 'claude-sonnet-5-5');
+    assert.equal(e.model, 'claude-sonnet-5-6');
     assert.deepEqual(e.tokens, { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0 });
     assert.equal(e.turns, 1);
     assert.ok(Math.abs(e.usd - sonnetUsd(USAGE)) < 1e-9 && e.t);
