@@ -37,8 +37,8 @@ export function flattenRegistrations(hooksJson, { skipScripts = [] } = {}) {
   return out;
 }
 
-// Scripts removed from the registry after the 0.36.2 freeze (0.36.18: memory_budget, status_checks hooks, mcp_failure; 0.36.22: the catch-up note).
-export const REMOVED_SCRIPTS = ['memory-budget.mjs', 'chip-check.mjs', 'publish-check.mjs', 'mcp-failure.mjs', 'session-delta.mjs'];
+// Scripts removed from the registry after the 0.36.2 freeze (0.36.18: memory_budget, status_checks hooks, mcp_failure; 0.36.22: the catch-up note; 0.36.27: lesson recall).
+export const REMOVED_SCRIPTS = ['memory-budget.mjs', 'chip-check.mjs', 'publish-check.mjs', 'mcp-failure.mjs', 'session-delta.mjs', 'lesson-recall.mjs'];
 
 // A hooks.json-shaped object for registry rows (synthetic fixtures): one group per row.
 export function hooksJsonOfRows(rows) {

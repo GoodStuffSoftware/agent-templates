@@ -1,7 +1,7 @@
 // A config that still sets an option of a removed feature is harmless: no problem, no deny, no note.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { makeFixture, runHook } from './helpers.mjs';
 import { RETIRED_OPTIONS, settingsHomeProblems, settingsHomePath } from '../hooks/lib/context.mjs';
@@ -36,5 +36,23 @@ test('a worker with the old cap switched on is never warned or denied, however l
       assert.equal(r.status, 0);
       assert.equal(r.stdout.trim(), '', 'call ' + (i + 1));
     }
+  } finally { fx.cleanup(); }
+});
+
+test('the removed lesson recall is retired: a config still switching it on changes nothing', () => {
+  const fx = makeFixture();
+  try {
+    assert.ok(RETIRED_OPTIONS.includes('lesson_recall'));
+    mkdirSync(dirname(settingsHomePath()), { recursive: true });
+    writeFileSync(settingsHomePath(), JSON.stringify({ lesson_recall: true }));
+    assert.deepEqual(settingsHomeProblems(), []);
+    const env = { CLAUDE_PLUGIN_OPTION_LESSON_RECALL: 'true', CLAUDE_PLUGIN_OPTION_CODE_STORE: 'true', CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE: '1', CLAUDE_PLUGIN_OPTION_HOLDOUT_FEATURES: 'lesson_recall' };
+    const payload = { hook_event_name: 'PreToolUse', session_id: 'sess-old-recall', cwd: fx.dir, tool_name: 'Edit', tool_input: { file_path: join(fx.dir, 'a.js'), old_string: 'a', new_string: 'b' }, tool_use_id: 't1' };
+    const r = runHook('hooks/subagent-context.mjs', payload, { env });
+    assert.equal(r.status, 0);
+    assert.equal(r.stderr.trim(), '');
+    assert.equal(r.stdout.trim(), '');
+    const log = join(fx.stateDir, 'telemetry', 'holdout.jsonl');
+    assert.ok(!existsSync(log) || !readFileSync(log, 'utf8').includes('lesson_recall'), 'no trial row for a removed feature');
   } finally { fx.cleanup(); }
 });

@@ -1,6 +1,6 @@
-// Shared helpers for the code index hooks (hooks/code-store.mjs, hooks/lesson-recall.mjs): option gates, a read-only DB open that
+// Shared helpers for the code index hooks (hooks/code-store.mjs and the read, grep and Bash hooks): option gates, a read-only DB open that
 // fails open, telemetry/code-index.jsonl rows, detached hidden CLI kicks, per-view debounce stamps, dirty marks and the small
-// per-agent state file ("named symbols" and "already recalled files").
+// per-agent state file ("named symbols").
 //
 // Hook rules (plan 1.7): no WASM, no parse, no process except the detached hidden kick, SQLite read-only with a 50 ms busy timeout,
 // every error fails open. This module statically imports only node builtins and context.mjs; db.mjs and repos.mjs load on demand
@@ -72,7 +72,7 @@ export function indexActiveFor(cwd) { return gateOn('code_store', 'code_index') 
 /**
  * Nearest folder at or above `start` that holds a .git entry, else null. Scoped by default: while code_index is on, a repo that
  * code_index_projects does not list gives null, so every code_index path (grep context, read narrowing, Bash rewrite) stays inside
- * the list. Index upkeep and lesson recall pass { unscoped: true }.
+ * the list. Index upkeep passes { unscoped: true }.
  */
 export function findRoot(start, { unscoped = false } = {}) {
   try {
@@ -271,19 +271,19 @@ function agentFile(sid, aid) {
   return join(indexDir(), 'agents', `${h}.json`);
 }
 
-/** Per-agent state: { symbols: string[] (names the agent searched for, newest last, max 5), recalled: string[] (files already recalled) }. */
+/** Per-agent state: { symbols: string[] (names the agent searched for, newest last, max 5) }. */
 export function readAgentState(sid, aid) {
   try {
     const o = JSON.parse(readFileSync(agentFile(sid, aid), 'utf8'));
-    return { symbols: Array.isArray(o.symbols) ? o.symbols : [], recalled: Array.isArray(o.recalled) ? o.recalled : [] };
-  } catch { return { symbols: [], recalled: [] }; }
+    return { symbols: Array.isArray(o.symbols) ? o.symbols : [] };
+  } catch { return { symbols: [] }; }
 }
 
 export function writeAgentState(sid, aid, state) {
   try {
     const f = agentFile(sid, aid);
     mkdirSync(dirname(f), { recursive: true });
-    writeFileSync(f, JSON.stringify({ symbols: (state.symbols || []).slice(-5), recalled: (state.recalled || []).slice(-500) }));
+    writeFileSync(f, JSON.stringify({ symbols: (state.symbols || []).slice(-5) }));
     return true;
   } catch { return false; }
 }

@@ -189,7 +189,7 @@ test('a registry that breaks the rules is reported', () => {
   assert.match(p, /needs a saving or a benefit/);
 });
 
-test('0.36.0 entries: code_index and lesson_recall are held out, code_store is infrastructure', () => {
+test('0.36.0 entries: code_index is held out, code_store is infrastructure', () => {
   const ci = entryById('code_index');
   assert.equal(ci.class, 'token');
   assert.deepEqual(ci.options, ['code_index', 'code_index_projects', 'code_index_budget_tokens', 'code_index_read_narrow']);
@@ -197,12 +197,6 @@ test('0.36.0 entries: code_index and lesson_recall are held out, code_store is i
   assert.equal(ci.cost, 'inject');
   assert.equal(ci.saving.method, 'holdout');
   assert.equal(ci.holdout.mode, 'off');
-  const lr = entryById('lesson_recall');
-  assert.deepEqual(lr.options, ['lesson_recall*']);
-  assert.deepEqual(lr.hooks, ['lesson-recall.mjs']);
-  assert.equal(lr.cost, 'inject');
-  assert.equal(lr.saving.method, 'holdout');
-  assert.equal(lr.holdout.mode, 'off');
   const cs = entryById('code_store');
   assert.equal(cs.infrastructure, true);
   assert.equal(cs.cost, 'none');
@@ -212,14 +206,14 @@ test('0.36.0 entries: code_index and lesson_recall are held out, code_store is i
   assert.deepEqual(cs.options, ['code_store', 'code_store_roots', 'code_store_excludes', 'transcript_store', 'transcript_store_keep_days']);
 });
 
-test('0.36.0 options ship off; code_index and lesson_recall are in the default holdout list', () => {
+test('0.36.0 options ship off; code_index is in the default holdout list', () => {
   const decl = new Map(declaredOptions().map((o) => [o.key, o.default]));
-  for (const k of ['code_store', 'transcript_store', 'code_index', 'code_index_read_narrow', 'lesson_recall']) assert.equal(decl.get(k), false, k);
+  for (const k of ['code_store', 'transcript_store', 'code_index', 'code_index_read_narrow']) assert.equal(decl.get(k), false, k);
   assert.equal(decl.get('transcript_store_keep_days'), 0);
   assert.equal(decl.get('code_index_budget_tokens'), 1500);
   for (const k of ['code_store_roots', 'code_store_excludes', 'code_index_projects']) assert.equal(decl.get(k), '', k);
   const list = decl.get('holdout_features').split(',');
-  assert.ok(list.includes('code_index') && list.includes('lesson_recall'));
+  assert.ok(list.includes('code_index'));
   assert.ok(!list.includes('code_store'));
   assert.deepEqual(registryProblems(REGISTRY, { defaults: decl }), []);
 });
@@ -234,7 +228,7 @@ test('shippedOff exempts only the equals-default check', () => {
 // ---- 0.36.18: the four removed features --------------------------------------------------------------------------
 
 test('removed features: gone from the registry, kept as retired ids, and nothing else claims their hooks', () => {
-  assert.deepEqual(RETIRED_FEATURES.map((e) => e.id).sort(), ['code_graph', 'compact_floor', 'mcp_failure', 'memory_brief', 'memory_budget', 'read_budget', 'redo_alert', 'session_signals', 'status_checks', 'step_budget', 'writer_split']);
+  assert.deepEqual(RETIRED_FEATURES.map((e) => e.id).sort(), ['code_graph', 'compact_floor', 'lesson_recall', 'mcp_failure', 'memory_brief', 'memory_budget', 'read_budget', 'redo_alert', 'session_signals', 'status_checks', 'step_budget', 'writer_split']);
   for (const e of RETIRED_FEATURES) {
     assert.equal(entryById(e.id), null, `${e.id} is not a current feature`);
     assert.ok(isRetiredFeature(e.id), e.id);

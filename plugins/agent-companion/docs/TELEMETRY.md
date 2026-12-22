@@ -604,11 +604,11 @@ Appended by `scripts/memory-search.mjs` after each search. A write failure is si
 
 The opt-in code graph was removed in 0.36.21 and nothing writes this file any more. An existing `telemetry/code-graph.jsonl` stays where it is for ledger history.
 
-### `code-index.jsonl`: the code index, lesson recall and the code store (0.36.0)
+### `code-index.jsonl`: the code index and the code store (0.36.0)
 
-The hooks write rows only while their option is on (`code_store`, `code_index`, `lesson_recall`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). The code graph's own file is retired: see [`code-graph.jsonl`: retired](#code-graphjsonl-retired-03621).
+The hooks write rows only while their option is on (`code_store`, `code_index`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). The code graph's own file is retired: see [`code-graph.jsonl`: retired](#code-graphjsonl-retired-03621).
 
-Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows: `""` for the lead, else the subagent id; the CLI rows listed under [who asked and where the answer came from](#who-asked-and-where-the-answer-came-from) carry `agent` too: the worker's id, or `null`; other CLI rows carry none), `feature` (`code_index`, or `lesson_recall` on `recall` rows) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
+Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows: `""` for the lead, else the subagent id; the CLI rows listed under [who asked and where the answer came from](#who-asked-and-where-the-answer-came-from) carry `agent` too: the worker's id, or `null`; other CLI rows carry none), `feature` (`code_index`) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
 
 | `action` | other fields | meaning |
 |---|---|---|
@@ -618,10 +618,11 @@ Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), 
 | `outline` | `outcome`, `out_chars`, `ms`; `agent`, `folder`, `from`, `kick`, `wait_ms`, `wait_why` (below) | one answer from `code-index.mjs outline` (0.36.20). Its own action, so the query counts of the ledger do not change. |
 | `fallback-exec` | `reason`; `agent`, `folder`, `from` (always `none`), `kick` (below) | a rewritten grep could not be answered and ran the original command. `reason` is listed below the table. |
 | `shadow` | `result` (`match` or `mismatch`), `missing` | the check of one rewrite in 20: the real grep ran in the background and its lines were compared with the index answer, order-insensitively. `missing` is the number of real-grep lines the index answer lacked. |
-| `recall` | `path` (the repo-relative path, in clear), `lessons`, `statuses` (anchor states shown), `chars` | `hooks/lesson-recall.mjs` added lessons before an edit. |
 | `index` | `kind` (`build`, `catchup`, `view`, `gc`, `ingest`), `files`, `bytes`, `ms`, `outcome` | one upkeep run. `outcome` is `ok`, `partial`, `errors`, `kicked` (a background build was started) or a reason it did not run (for example a held lock). |
 | `sweep` | `views_dropped`; `views`, `changes` (views the sweep handled itself; a view deferred to the worker counts in neither), `full_passes` (whole-view passes handed to the background worker), `deferred` (views deferred to that worker), `landed_replayed` (queued `--landed` requests replayed; only when above 0), `busy` (1 when the index write lock was busy and some writes were left for the next sweep; only then) (a normal sweep); `landed` (a `hashId` of the branch, for `sweep --landed`), `busy` (1 when the lock was busy and the request was queued for the next sweep) | the sweep dropped views of branches that landed or were removed. |
 | `anchor` | `memory` (a `hashId`), `old`, `new` | a memory anchor was added or its state changed (`fresh`, `changed`, `stale`, `moved`, `missing`, `path-only`). |
+
+Lesson recall was removed in 0.36.27. Its old `recall` rows are ignored.
 
 #### Who asked and where the answer came from
 
@@ -1288,7 +1289,7 @@ What the ledger counts of a session. The row's `at` is the moment the session wa
 
 Both groups need the minimum. Only sessions from projects that have sessions in both groups count (the interval uses no others), and the held-out group and the normal group each need 30 of them (`paired` in the ledger holds the two counts). A trial decided by a rate, such as review fixes per review, counts the reviewed sessions of projects that have reviewed sessions in both groups; the minimum, the reason, the status line, the page and the interval all use that one set, and so does its count of sessions with an event (at least 5 are needed). Below that the status is `unproven`, as for too few held-out sessions, and the reason shows both counts (`30 held-out and 2 normal sessions, 30 of each needed`). Without this, 30 held-out sessions against 2 normal ones, with no real effect, read "loses" 9% of the time and "wins" 24% of the time.
 
-The code index and lesson recall trials do not use the rules above yet: they count a session whole, from its first call, and do not tally sessions left out. Until they do, they say `cant-tell` with that reason and are never mature, whatever the sample.
+The code index trial does not use the rules above yet: it counts a session whole, from its first call, and does not tally sessions left out. Until it does, it says `cant-tell` with that reason and is never mature, whatever the sample.
 
 The two arms must lose about the same share of their sessions: a feature can change when a session compacts, so the sessions that stay can differ by arm. The status reason shows both shares (`share left out: treated 40% (24 of 60), control 12% (7 of 60)`; `left_out.share` in the ledger). When they differ by more than chance (a two-proportion z test, 1.96) the trial says `cant-tell` with that reason and gives no verdict, however large the sample.
 
