@@ -1,7 +1,7 @@
 // Brief directives: the "LABEL: value" lines a spawn brief declares
 // (TYPE, WEIGHT, KIND, CONSEQUENCE, WARRANT, WRITER, EFFORT, REVIEW, ROLE, PREMIUM), read by the
-// spawn guard. BUDGET (`BUDGET: <n>` tool calls) is read by the step budget, inside the helper
-// (lib/step-budget.mjs). WRITER names the writer a review brief gates (`WRITER: opus/xhigh`
+// spawn guard. BUDGET (`BUDGET: <n>` tool calls, or a percent) is read inside the helper
+// (lib/brief-read.mjs, lib/plan-allowance.mjs). WRITER names the writer a review brief gates (`WRITER: opus/xhigh`
 // or `WRITER: <agent-name>`), so a parity-sized review can be sized at spawn
 // time. REVIEW carries the self-review opt-out (`REVIEW: lead`, the line
 // config/model-tiers.json selfReview.optOut names; lib/self-review.mjs).
@@ -237,7 +237,7 @@ export function declarationValue(decls, label, valueSrc) {
   return new RegExp(`^[ \\t]*${BOLD}[ \\t]*${valueSrc}`, 'i').exec(d.rest);
 }
 
-// BUDGET has two forms (0.31.47): `BUDGET: <n>` [calls|steps|turns], the step budget (lib/step-budget.mjs), and
+// BUDGET has two forms (0.31.47): `BUDGET: <n>` [calls|steps|turns], a tool-call estimate (lib/brief-read.mjs), and
 // `BUDGET: <n>%`, an allowance as a percent of the weekly plan limit (lib/plan-allowance.mjs). One line may carry
 // both, split by a comma, semicolon or slash (`BUDGET: 3%, 60 calls`). The step form's value check, as a regex source:
 export const BUDGET_STEPS_SRC = /(\d{1,4})(?:[ \t]*(?:tool[ -]?)?(?:calls?|steps?|turns?))?[ \t]*\.?[ \t]*$/.source;

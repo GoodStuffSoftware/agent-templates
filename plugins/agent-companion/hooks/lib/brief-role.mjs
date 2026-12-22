@@ -3,7 +3,7 @@
 export async function briefRole(p) {
   try {
     const { resolveAgentTranscript } = await import('./runaway.mjs');
-    const { readBrief } = await import('./step-budget.mjs');
+    const { readBrief } = await import('./brief-read.mjs');
     const m = /^[ \t]*ROLE:[ \t]*([A-Za-z-]+)/m.exec(readBrief(resolveAgentTranscript(p)) || '');
     return m ? m[1].toLowerCase() : '';
   } catch { return ''; }

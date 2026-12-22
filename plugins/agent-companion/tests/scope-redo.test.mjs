@@ -3,11 +3,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, decisionOf } from './helpers.mjs';
 import { briefSketch, sketchSimilarity, briefBody, firstUserText } from '../hooks/lib/brief-match.mjs';
-import { LOOKUP_DENY_REASON, WRITER_DENY_REASON, isNamedOrExempt } from '../hooks/lib/scope-tripwire.mjs';
+import { LOOKUP_DENY_REASON, WRITER_DENY_REASON, isNamedOrExempt, isTempFile } from '../hooks/lib/scope-tripwire.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
 // --- Fixtures -------------------------------------------------------------------------
@@ -82,6 +82,55 @@ test('tripwire: never counted - a file the brief names, the detail and handoff f
     writeFile(dir, 'a5', WRITER_BRIEF, join(dir, 'scripts', 'extra-c.mjs'));
     assert.equal(decisionOf(writeFile(dir, 'a5', WRITER_BRIEF, join(dir, 'scripts', 'extra-d.mjs')).json), 'deny');
   } finally { cleanup(); }
+});
+
+test('tripwire: a temporary file outside the working tree is never counted; a real out-of-scope one still is', () => {
+  const { dir, cleanup } = makeFixture();
+  const other = makeFixture();
+  try {
+    const go = (agent, path, extra) => decisionOf(writeFile(dir, agent, LOOKUP_BRIEF, path, extra).json);
+    assert.equal(go('t1', join(other.dir, 'probe.mjs')), null, 'under the OS temp dir');
+    // The working tree is itself under temp here, so its own files stay counted.
+    assert.equal(go('t2', join(dir, 'scripts', 'probe.mjs')), 'deny');
+  } finally { cleanup(); other.cleanup(); }
+});
+
+test('isTempFile: Windows paths ignore case and separator; a look-alike prefix and a root temp value are not temp', () => {
+  const o = { platform: 'win32', tmp: 'C:\\Box\\Data\\Temp', env: { TEMP: 'D:\\tmp\\', TMP: 'E:/' }, claude: 'C:/Box/.claude', cwd: 'C:/work/repo', sessionId: 's1' };
+  for (const f of [
+    'C:\\Box\\Data\\Temp\\a.txt', 'c:/box/data/temp/x/a.txt', 'C:/Box\\Data/TEMP\\a.txt',
+    'D:/tmp/a.txt', 'C:\\Box\\.claude\\tasks\\s1\\1.json',
+  ]) assert.equal(isTempFile(f, o), true, f);
+  for (const f of [
+    'C:/Box/Data/Temporary/a.txt', 'C:/Box/Data/Temp-old/a.txt', 'D:/tmp2/a.txt', 'E:/work/a.txt',
+    'C:/Box/Data/Temp/../Programs/a.txt', 'C:/Box/.claude/tasks/s2/1.json', 'C:/work/repo/src/a.txt',
+  ]) assert.equal(isTempFile(f, o), false, f);
+});
+
+test('isTempFile: POSIX paths are case sensitive; scratchpad and tasks folder count wherever they are', () => {
+  const o = { platform: 'linux', tmp: '/tmp', env: { TEMP: '/var/scratch', TMP: '' }, claude: '/srv/u/.claude', cwd: '/srv/u/repo', scratchDir: '/srv/s/abc/scratchpad' };
+  for (const f of ['/tmp/a', '/var/scratch/x/a', '/srv/s/abc/scratchpad/a', '/srv/s/abc/tasks/t1.output']) assert.equal(isTempFile(f, o), true, f);
+  for (const f of ['/TMP/a', '/tmpfiles/a', '/var/scratch-2/a', '/srv/s/abc/tasks-old/a', '/srv/s/abc/other/a', '/srv/u/repo/a']) assert.equal(isTempFile(f, o), false, f);
+  assert.equal(isTempFile('/etc/a', { ...o, tmp: '/', env: {}, scratchDir: '' }), false);
+  // A project checked out under temp keeps its own files counted.
+  assert.equal(isTempFile('/tmp/build/repo/a', { ...o, cwd: '/tmp/build/repo' }), false);
+  assert.equal(isTempFile('/tmp/elsewhere/a', { ...o, cwd: '/tmp/build/repo' }), true);
+});
+
+test('isTempFile: a checkout under temp counts its own files above the working directory and through a linked path', () => {
+  const h = makeFixture();
+  try {
+    const repo = join(h.dir, 'repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(join(repo, 'src'));
+    const link = join(h.dir, 'link');
+    symlinkSync(repo, link, 'junction');
+    const o = { tmp: h.dir, env: {}, cwd: join(repo, 'src') };
+    assert.equal(isTempFile(join(repo, 'lib', 'a'), o), false, 'git root above the working directory');
+    assert.equal(isTempFile(join(repo, 'lib', 'a'), { ...o, cwd: join(link, 'src') }), false, 'folder reached through a link');
+    assert.equal(isTempFile(join(link, 'lib', 'a'), o), false, 'file reached through a link');
+    assert.equal(isTempFile(join(h.dir, 'elsewhere', 'a'), o), true);
+  } finally { h.cleanup(); }
 });
 
 test('tripwire: a brief path written as a glob or <placeholder> names the files it covers', () => {

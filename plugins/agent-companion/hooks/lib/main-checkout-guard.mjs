@@ -24,7 +24,7 @@ import { dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { WORKTREE_MARKER } from './writer-brief.mjs';
 import { resolveAgentTranscript } from './runaway.mjs';
-import { readBrief } from './step-budget.mjs';
+import { readBrief } from './brief-read.mjs';
 import { repoOf, gitMutation, mainRootOf, sameDir, inWorktreesDir, EDIT_TOOLS, SHELL_TOOLS } from './main-checkout-fast.mjs';
 
 export { repoOf, gitMutation };

@@ -3,9 +3,7 @@
 // `git rev-list` to find out where it is. The line comes from
 // scripts/git-brief.mjs, which also carries the freshness and timeout policy
 // for the fetch the script run does (5 minutes; 1.5 s cap; never prompts);
-// this hook itself never fetches (0.31.61). The line names
-// the refresh command, so a later question ("is X on main?") is one script
-// call, not a git sequence.
+// this hook itself never fetches (0.31.61).
 //
 // Selected by argv, like subagent-brevity.mjs: `--event session-start` or
 // `--event subagent-start`. The main session gets it at every SessionStart
@@ -28,8 +26,6 @@
 //
 // Fails open: any error prints nothing and exits 0.
 
-import { dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { readStdin, opt, passthrough, appendLog, sessionIsSubagent } from './lib/context.mjs';
 import { gitBrief, briefTelemetry, CACHE_TTL_MS, HOOK_DEADLINE_MS } from '../scripts/git-brief.mjs';
 
@@ -49,14 +45,11 @@ try {
   if (EVENT === 'session-start' && sessionIsSubagent(p)) passthrough();
   const t0 = Date.now();
   const cwd = typeof p.cwd === 'string' && p.cwd ? p.cwd : process.cwd();
-  // Local state only (no fetch: the refresh command fetches), answered from a
+  // Local state only (no fetch: a script run fetches), answered from a
   // per-worktree cache for CACHE_TTL_MS, one deadline of HOOK_DEADLINE_MS.
   const res = gitBrief({ cwd, fetch: false, cacheTtlMs: CACHE_TTL_MS, deadlineMs: HOOK_DEADLINE_MS });
 
-  const root = (process.env.CLAUDE_PLUGIN_ROOT || dirname(dirname(fileURLToPath(import.meta.url)))).replace(/\\/g, '/');
-  const text = res.line
-    ? `Git: ${res.line} | refresh instead of git status/fetch: node "${root}/scripts/git-brief.mjs" [landed <sha|branch>]`
-    : '';
+  const text = res.line ? `Git: ${res.line}` : '';
 
   appendLog('git-brief.jsonl', {
     at: new Date().toISOString(),

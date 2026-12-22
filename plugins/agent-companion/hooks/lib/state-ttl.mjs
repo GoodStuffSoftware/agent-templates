@@ -1,4 +1,4 @@
-// Expiry for the small per-agent state files under state/ (long-runs, step-budget, allowance): one TTL, one sweep, one read rule.
+// Expiry for the small per-agent state files under state/ (long-runs, allowance): one TTL, one sweep, one read rule.
 //
 // 0.36.12: a file past the TTL counts as absent, whether or not the sweep has reached it yet. The sweep itself no longer runs on the hook
 // path (a detached child does it, hourly: hooks/lib/subagent-context-prune-run.mjs), so a reader must not depend on it for its answer.

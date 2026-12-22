@@ -42,7 +42,7 @@ const pre = (lead, extra = {}) => ({
   hook_event_name: 'PreToolUse', session_id: SID, transcript_path: lead, cwd: 'x', permission_mode: 'default',
   agent_id: AGENT, agent_type: 'ac-sonnet-high', tool_name: 'Bash', tool_input: { command: 'ls' }, tool_use_id: 'toolu_1', ...extra,
 });
-const run = (lead, extra = {}) => runHook('hooks/subagent-context.mjs', pre(lead, extra), { env: { ...OFF, CLAUDE_PLUGIN_OPTION_STEP_BUDGET: 'false' } });
+const run = (lead, extra = {}) => runHook('hooks/subagent-context.mjs', pre(lead, extra), { env: OFF });
 const ctx = (r) => r.json?.hookSpecificOutput?.additionalContext || '';
 const rows = () => readJsonl(join(stateDir(), 'long-runs.jsonl'));
 

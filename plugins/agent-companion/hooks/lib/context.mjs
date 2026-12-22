@@ -2641,11 +2641,12 @@ export function declaredOptions() {
   return [...declaredMap().values()].map((s) => ({ ...s }));
 }
 
-// Options that earlier versions declared and this one no longer does (their features were removed in 0.36.18; the code graph in 0.36.21). A
+// Options that earlier versions declared and this one no longer does (their features were removed in 0.36.18; the code graph in 0.36.21; the worker step limit and lesson recall in 0.36.27). A
 // settings home file or a pluginConfigs entry that still holds one is accepted without a problem and without effect;
 // the settings tool says the option was removed when someone sets it, and can unset it.
 export const RETIRED_OPTIONS = Object.freeze([
   'memory_budget',
+  'lesson_recall',
   'mcp_failure_hint',
   'mcp_failure_cooldown_min',
   'mcp_failure_ignore_servers',
@@ -2672,6 +2673,13 @@ export const RETIRED_OPTIONS = Object.freeze([
   'catchup_note',
   'read_budget',
   'read_budget_lines',
+  'step_budget',
+  'step_budget_warn',
+  'step_budget_stop',
+  'step_budget_lookup_warn',
+  'step_budget_lookup_stop',
+  'step_budget_deny',
+  'step_budget_compaction_stop',
 ]);
 export function isRetiredOption(key) { return RETIRED_OPTIONS.includes(key); }
 
@@ -2805,7 +2813,7 @@ function holdoutOwner(key) {
 
 // This session's eligible features: Map(feature -> { arm: 'holdout'|'control', base, mode }), plus the consent set.
 // The holdout_features list used when the option is not set. It must equal the manifest default (.claude-plugin/plugin.json); tests/holdout.test.mjs holds the two together.
-export const HOLDOUT_FEATURES_FALLBACK = 'checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall';
+export const HOLDOUT_FEATURES_FALLBACK = 'checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index';
 function holdoutAssignment(sid) {
   if (_holdoutAssign && _holdoutAssign.sid === sid) return _holdoutAssign;
   const features = new Map();

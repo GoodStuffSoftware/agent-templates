@@ -20,17 +20,10 @@
 // repeats every subagent_context_notice_repeat_tokens (15000) while the context keeps growing; at subagent_context_hard_tokens (150000) this
 // hook DENIES every call except the handoff itself (Write, Edit or Read of a file whose name contains "handoff"; Bash that is only git add,
 // commit, push, status, diff or log). Switch subagent_handoff_limits, exemptions subagent_handoff_exempt_types; rows in handoff-limit.jsonl.
-// Like the step-budget deny below, this is a deny only on that setting (on by default), and every error fails open.
+// This is a deny only on that setting (on by default), and every error fails open.
 //
 // The AUTO HANDOFF RECORD (0.31.67, lib/auto-handoff.mjs): at the first hand-off notice the hook itself writes <agent>-<id>-auto-handoff.md
 // (brief, git state, edited files, test runs, last messages), refreshes it once at the first hard-stop deny, and the notices name it.
-//
-// The STEP BUDGET rides on the same hook (lib/step-budget.mjs). Since 0.31.50 it is not a cap by default: a brief with no `BUDGET: <n>` line
-// gets no step note; a brief with one gets a single checkpoint note at n (worded as a progress marker). Only with step_budget_deny on
-// (opt-in, default off) does the old cap return: the warning at 80% of the stop and a DENY of every call but a report or detail write past
-// it (40/60 for lookup-type helpers, 80/120 otherwise, a `BUDGET: <n>` brief line replaces the stop), and the Nth compaction
-// (step_budget_compaction_stop, default 3, 0 = off) stops it the same way. This is the one place the hook can deny, and only on that opt-in;
-// options step_budget, step_budget_deny, step_budget_warn, step_budget_stop, step_budget_lookup_warn, step_budget_lookup_stop.
 //
 // The LONG-RUN marker (lib/long-run.mjs) replaces the old hard maxTurns: 150 on the agent definitions. At 150 tool calls and every further
 // 100 the crossing is logged in state/long-runs.jsonl and the lead session is told once (lib/advisory-b.mjs longRunNotices, from the lead-side
@@ -101,7 +94,7 @@ if (IS_MAIN) try {
   const { readContextSignal, claimSignals, claimOnce, recordEvent, subagentNoticeText, noticeVariant, schedulePruneContextState } = await import('./lib/subagent-context.mjs');
   const { CEILING_DEFAULT_TOKENS, CEILING_REPEAT_DEFAULT_TOKENS, CEILING_LOG, ceilingCheck } = await import('./lib/context-ceiling.mjs');
   const { HANDOFF_LOG, handoffThreshold, warnThreshold, warnText, handoffConfig, handoffActive, noteFirst, repeatDue, hardCheck, handoffRow, denyText, noteDeny, clearDeny, streakPrefix } = await import('./lib/handoff-limit.mjs');
-  const { STEP_LOG, stepBudgetCheck, readBrief } = await import('./lib/step-budget.mjs');
+  const { readBrief } = await import('./lib/brief-read.mjs');
   const { writeAutoHandoff, existingAutoHandoff } = await import('./lib/auto-handoff.mjs');
   const { payloadDeliverable } = await import('./lib/handoff-append.mjs');
   const { longRunCheck, logLongRun } = await import('./lib/long-run.mjs');
@@ -110,12 +103,11 @@ if (IS_MAIN) try {
   const warnAt = warnThreshold(p.agent_type);
   const ceiling = opt('subagent_ceiling_tokens', CEILING_DEFAULT_TOKENS);
   const repeat = opt('subagent_ceiling_repeat_tokens', CEILING_REPEAT_DEFAULT_TOKENS);
-  const stepsOn = opt('step_budget', true);
   const hcfg = handoffConfig(threshold);
   const handoffOn = handoffActive(hcfg, p.agent_type); // false: switch off or an exempt agent type; the compaction note is unaffected
 
   const path = resolveAgentTranscript(p);
-  const wantCtx = threshold > 0 || ceiling > 0 || stepsOn || (handoffOn && (hcfg.hard > 0 || hcfg.held)); // the step budget counts compactions itself
+  const wantCtx = threshold > 0 || ceiling > 0 || opt('plan_allowance', true) || (handoffOn && (hcfg.hard > 0 || hcfg.held)); // the allowance note reads the model
   const sig = wantCtx ? readContextSignal(path) : null;
   const sizeLine = handoffOn ? threshold : 0;
   const kinds = threshold > 0 ? claimSignals(p.agent_id, sig, sizeLine, { fresh: true }) : [];
@@ -139,7 +131,7 @@ if (IS_MAIN) try {
   if (kinds.includes('size')) { noteFirst(p.agent_id, sig.ctx); appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'notice', sizeLine)); }
   if (repeatNote) appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'repeat', sizeLine));
   if (warn) appendLog(HANDOFF_LOG, handoffRow(p, sig, 'warn', 'warn', warnAt));
-  // The hourly state sweep (subagent-context, long-run, allowance and step-budget files past their TTL), every call: with a fresh stamp this is one stat.
+  // The hourly state sweep (subagent-context, long-run and allowance files past their TTL), every call: with a fresh stamp this is one stat.
   // A detached child does the work: a sweep must never sit on the verdict's path.
   schedulePruneContextState();
 
@@ -181,22 +173,9 @@ if (IS_MAIN) try {
   if (handoffOn && sig && hcfg.hard > 0 && sig.ctx >= hcfg.hard) clearDeny(p.agent_id); // a call the limit let through ends the streak
   if (kd.deny) deny(kd.deny); // a knowledge guard or deny_first record (after the handoff limit, which never blocks the handoff itself)
 
-  // The soft long-run note: at 150 tool calls and every further 100, once. Never denies; counted before the step
-  // budget so a call that budget denies is still counted.
+  // The soft long-run note: at 150 tool calls and every further 100, once. Never denies.
   const longRun = longRunCheck(p, { transcript: path });
   if (longRun) logLongRun(longRun.row);
-
-  // The step budget: count this call, warn once, deny past the stop. A helper that
-  // has reached step_budget_compaction_stop compactions is stopped the same way.
-  let step = null;
-  if (stepsOn) {
-    step = stepBudgetCheck(p, { transcript: path, sig });
-    if (step) appendLog(STEP_LOG, step.row);
-  }
-  if (step && step.deny) {
-    recordDenial('step-budget', p, `${step.row.why} at ${step.row.steps} steps`);
-    deny(step.deny);
-  }
 
   // The percent allowance note (`BUDGET: N%`, lib/plan-allowance.mjs): once, at the first call. Advice only: never a deny.
   // The 80% and 100% notices of that allowance (option allowance_notice_pct, 0 = off): incremental, one send per threshold.
@@ -208,7 +187,7 @@ if (IS_MAIN) try {
   const variant = (kinds.includes('size') || repeatNote) ? noticeVariant(getBrief(), p.agent_type) : 'writer';
   const info = { ctx: sig ? sig.ctx : undefined, hard: handoffOn ? hcfg.hard : 0, transcript: path, auto: autoPath, deliverable: (kinds.includes('size') || repeatNote) ? deliverable() : null };
   const warnLine = warn ? warnText(sig.ctx, threshold, handoffOn ? hcfg.hard : 0, noticeVariant(getBrief(), p.agent_type), handoffOn && hcfg.hard > 0 ? deliverable() : null) : ''; // the warning names the file to write now
-  const text = [warnLine, kinds.length ? subagentNoticeText(kinds, threshold, variant, info) : '', repeatNote ? subagentNoticeText(['size'], threshold, variant, info) : '', nudge ? nudge.text : '', step ? step.warn : '', longRun ? longRun.text : '', allowance || '', nearLimit || '', kd.context, cg]
+  const text = [warnLine, kinds.length ? subagentNoticeText(kinds, threshold, variant, info) : '', repeatNote ? subagentNoticeText(['size'], threshold, variant, info) : '', nudge ? nudge.text : '', longRun ? longRun.text : '', allowance || '', nearLimit || '', kd.context, cg]
     .filter(Boolean).join('\n');
   if (!text) passthrough();
   process.stdout.write(JSON.stringify({

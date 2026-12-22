@@ -223,7 +223,7 @@ export function pruneContextState(now = Date.now()) {
 // when the stamp is fresh, true when a child was started. If the child cannot be started (a throw, or an 'error' event) the stamp is
 // back-dated so the next try is 5 minutes out: a permanent spawn failure costs one attempt per 5 minutes, not one per subagent call.
 // 0.36.12: the hook calls this on every subagent call (a fresh stamp costs one stat), and the child now sweeps the long-run, allowance and
-// step-budget state too (hooks/lib/subagent-context-prune-run.mjs), which no longer have a sweep of their own on the hook path.
+// state/step-budget leftovers too (hooks/lib/subagent-context-prune-run.mjs), which no longer have a sweep of their own on the hook path.
 const PRUNE_SCRIPT = fileURLToPath(new URL('./subagent-context-prune-run.mjs', import.meta.url));
 function backOffPrune(now) {
   try {

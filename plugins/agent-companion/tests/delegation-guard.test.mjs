@@ -199,9 +199,10 @@ test('warn is the shipped default: the guard does not stop the call, the model i
     for (let i = 0; i < 3; i += 1) assert.equal(h.main('Bash').raw, '');
     const r = h.main('Bash');
     assert.equal(r.decision, null, 'warn never decides: the normal permission flow applies');
-    assert.match(r.context, /delegation_guard: warn/);
-    assert.match(r.context, /threshold is 4/);
-    assert.match(r.context, /This guard did not stop the call\./);
+    assert.match(r.context, /^Delegation guard \(warn, not stopped\): main-thread Bash call 4 in a row/);
+    assert.match(r.context, /\(threshold 4\)\. Delegate it: Agent tool, run_in_background: true, prompt "TYPE: <task type>"\./);
+    assert.match(r.context, /Rung: \/ac recommend \("agent-companion:ac-[a-z-]+" for mechanical work\)\.$/);
+    assert.ok(r.context.length <= 260, `warn text stays short: ${r.context.length}`);
     assert.doesNotMatch(r.context, /The call ran/, 'at PreToolUse the call has not run: the prompt, another hook or the operator can still stop it');
     assert.deepEqual(h.denials().map((d) => [d.guard, d.outcome]), [['delegation', 'warn']]);
     assert.equal(h.streaks()[h.SID].fired, 1, 'fired feeds the standing-rules delegation-drift gate');

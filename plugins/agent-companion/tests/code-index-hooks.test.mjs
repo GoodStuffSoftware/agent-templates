@@ -1,4 +1,4 @@
-// Code index hooks (0.36.0 L11): hooks/code-store.mjs, hooks/lesson-recall.mjs, hooks/lib/code-index-hook.mjs.
+// Code index hooks (0.36.0 L11): hooks/code-store.mjs, hooks/lib/code-index-hook.mjs.
 // Kicks go through the AC_CODE_INDEX_KICK_LOG seam (the argument list is logged instead of a detached spawn), so no process starts.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,13 +14,12 @@ import { openCodeDb, internName, closeDb, setMeta, recordRetokFailure, TOKENIZER
 import { normPath, hashId } from '../scripts/lib/code-index/repos.mjs';
 import { codeIndexSpawnLine } from '../hooks/lib/sg-brief.mjs';
 import { onSessionStart, onPostEdit, onSessionEnd, sessionLine, listedRepoBelow } from '../hooks/code-store.mjs';
-import { recallFor, formatRecall, editRanges, RECALL_MAX_CHARS } from '../hooks/lesson-recall.mjs';
 import { debounce, noteNamedSymbol, namedSymbols, indexDir, findRoot, projectListed, fillUnfinished, isThrowawayCopy } from '../hooks/lib/code-index-hook.mjs';
 
 const OLD_HEAD = 'a'.repeat(40);
 const NEW_HEAD = 'b'.repeat(40);
 const ON = { CLAUDE_PLUGIN_OPTION_CODE_STORE: 'true', CLAUDE_PLUGIN_OPTION_CODE_INDEX: 'true', CLAUDE_PLUGIN_OPTION_CODE_INDEX_PROJECTS: 'demo',
-  CLAUDE_PLUGIN_OPTION_LESSON_RECALL: 'true', CLAUDE_PLUGIN_OPTION_TRANSCRIPT_STORE: 'true' };
+  CLAUDE_PLUGIN_OPTION_TRANSCRIPT_STORE: 'true' };
 const FILE_LINES = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
 
 // A repo folder 'demo' (a .git with a detached HEAD, one source file) plus a code.db built through openCodeDb and plain inserts.
@@ -124,7 +123,6 @@ test('gates: code_store off does nothing; code_index off or an unlisted repo sho
     assert.equal(await onSessionStart(start(s)), '');
     assert.equal(await onPostEdit({ session_id: 's', tool_name: 'Edit', cwd: s.root, tool_input: { file_path: join(s.root, 'src', 'a.js') } }), false);
     assert.equal(onSessionEnd({ session_id: 's' }), false);
-    assert.equal(await recallFor(edit(s)), '');
     assert.deepEqual(s.kicksNow(), []);
     assert.equal(teleRows(s).length, 0);
     assert.equal(existsSync(join(indexDir(), 'dirty')), false);
@@ -182,46 +180,6 @@ test('debounce and the named-symbol state file', () => {
   } finally { s.cleanup(); }
 });
 
-test('recall: symbol anchor first, then path, then the other symbol; labels; once per file per agent', async () => {
-  const s = setup();
-  try {
-    const out = await recallFor(edit(s));
-    const lines = out.split('\n');
-    assert.match(lines[0], /^\[lesson-recall\] Lessons anchored to src\/a\.js:/);
-    assert.match(lines[1], /m-bar @Foo\.bar \[code changed since r1\]/);
-    assert.match(lines[2], /m-path/);
-    assert.match(lines[3], /m-baz @baz \[stale since r3\]/);
-    assert.ok(out.length <= RECALL_MAX_CHARS);
-    assert.equal(await recallFor(edit(s)), '', 'same file, same agent: once');
-    assert.ok((await recallFor(edit(s, { agent_id: 'ag2' }))).includes('m-bar'), 'another agent gets it');
-    // An edit in baz (lines 22-28) ranks the baz anchor first.
-    const out2 = await recallFor(edit(s, { agent_id: 'ag3', tool_input: { file_path: join(s.root, 'src', 'a.js'), old_string: 'line 23', new_string: 'y' } }));
-    assert.match(out2.split('\n')[1], /m-baz/);
-    const rows = teleRows(s).filter((r) => r.action === 'recall');
-    assert.equal(rows.length, 3);
-    assert.equal(rows[0].feature, 'lesson_recall');
-    assert.equal(rows[0].lessons, 3);
-    assert.deepEqual(rows[0].statuses.sort(), ['changed', 'path-only', 'stale']);
-    assert.equal(rows[0].chars, out.length);
-    // A file with no anchors, and one outside any repo: silent.
-    assert.equal(await recallFor(edit(s, { agent_id: 'ag4', tool_input: { file_path: join(s.root, 'src', 'none.js'), content: 'x' }, tool_name: 'Write' })), '');
-    assert.equal(await recallFor(edit(s, { agent_id: 'ag4', tool_input: { file_path: join(s.fx.dir, 'elsewhere.js') } })), '');
-    s.setEnv({ CLAUDE_PLUGIN_OPTION_LESSON_RECALL: 'false' });
-    assert.equal(await recallFor(edit(s, { agent_id: 'ag9' })), '');
-  } finally { s.cleanup(); }
-});
-
-test('recall output is capped at 600 chars and the helper locates ranges', () => {
-  const many = Array.from({ length: 40 }, (_, i) => ({ memory: `memory-lesson-number-${i}`, symbol: null, status: 'path-only' }));
-  const { text, shown } = formatRecall('src/a.js', many);
-  assert.ok(text.length <= RECALL_MAX_CHARS);
-  assert.ok(shown > 0 && shown < 40);
-  assert.deepEqual(editRanges({ tool_input: { old_string: 'line 6\nline 7' } }, FILE_LINES), [[6, 7]]);
-  assert.deepEqual(editRanges({ tool_input: { old_string: 'line 6\r\nline 7' } }, FILE_LINES.replace(/\n/g, '\r\n')), [[6, 7]]);
-  assert.deepEqual(editRanges({ tool_input: { edits: [{ old_string: 'line 2' }, { old_string: 'nope' }] } }, FILE_LINES), [[2, 2]]);
-  assert.deepEqual(editRanges({ tool_input: { content: 'x' } }, FILE_LINES), []);
-});
-
 test('the hooks run as processes: real event JSON on stdin, stdout and exit code', () => {
   const s = setup();
   try {
@@ -232,14 +190,6 @@ test('the hooks run as processes: real event JSON on stdin, stdout and exit code
     assert.equal(a.json.hookSpecificOutput.hookEventName, 'SessionStart');
     assert.deepEqual(s.kicksNow()[0], ['catchup', '--cwd', s.root]);
 
-    const b = runHook('hooks/lesson-recall.mjs', edit(s), { env });
-    assert.equal(b.status, 0, b.stderr);
-    assert.equal(b.json.hookSpecificOutput.hookEventName, 'PreToolUse');
-    assert.equal(b.json.hookSpecificOutput.permissionDecision, undefined);
-    assert.match(b.json.hookSpecificOutput.additionalContext, /m-bar/);
-    const b2 = runHook('hooks/lesson-recall.mjs', edit(s), { env });
-    assert.equal(b2.stdout.trim(), '', 'once per file per agent per session, across processes');
-
     const c = runHook('hooks/code-store.mjs', { session_id: 'sess-1', hook_event_name: 'PostToolUse', tool_name: 'Edit', cwd: s.root, tool_input: { file_path: join(s.root, 'src', 'a.js') } }, { env });
     assert.equal(c.status, 0); assert.equal(c.stdout.trim(), '');
     const d = runHook('hooks/code-store.mjs', { session_id: 'sess-1', hook_event_name: 'SessionEnd', reason: 'other', cwd: s.root }, { env });
@@ -248,14 +198,12 @@ test('the hooks run as processes: real event JSON on stdin, stdout and exit code
 
     // Off (the defaults): no output, no kick, nothing written.
     const before = s.kicksNow().length;
-    const off = { CLAUDE_PLUGIN_OPTION_CODE_STORE: 'false', CLAUDE_PLUGIN_OPTION_LESSON_RECALL: 'false', AC_CODE_INDEX_KICK_LOG: s.kicks };
-    for (const [h, p] of [['code-store', start(s, { session_id: 'x' })], ['lesson-recall', edit(s, { agent_id: 'zz' })]]) {
-      const r = runHook(`hooks/${h}.mjs`, p, { env: off });
-      assert.equal(r.status, 0); assert.equal(r.stdout.trim(), '');
-    }
+    const off = { CLAUDE_PLUGIN_OPTION_CODE_STORE: 'false', AC_CODE_INDEX_KICK_LOG: s.kicks };
+    const r = runHook('hooks/code-store.mjs', start(s, { session_id: 'x' }), { env: off });
+    assert.equal(r.status, 0); assert.equal(r.stdout.trim(), '');
     assert.equal(s.kicksNow().length, before);
-    // Garbage on stdin and a missing DB both fail open.
-    const g = runHook('hooks/lesson-recall.mjs', undefined, { env });
+    // Garbage on stdin fails open.
+    const g = runHook('hooks/code-store.mjs', undefined, { env });
     assert.equal(g.status, 0); assert.equal(g.stdout.trim(), '');
   } finally { s.cleanup(); }
 });
@@ -266,13 +214,12 @@ test('hook latency: p95 under 30 ms per hook over 50 runs with the feature on an
     const pct = (a, q) => a.slice().sort((x, y) => x - y)[Math.floor(a.length * q)];
     const time = async (fn) => { const t = process.hrtime.bigint(); await fn(); return Number(process.hrtime.bigint() - t) / 1e6; };
     // warm up: load the libraries and fill the file cache, as a hook process does, with the same calls the rounds make
-    for (let i = 0; i < 5; i++) { await recallFor(edit(s, { agent_id: `warm-${i}` })); await onSessionStart(start(s, { session_id: `pw-${i}` }), { now: Date.now() + (i + 1) * 86400000 }); }
+    for (let i = 0; i < 5; i++) { await onSessionStart(start(s, { session_id: `pw-${i}` }), { now: Date.now() + (i + 1) * 86400000 }); }
     let n = 100;
     const round = async (tag) => {
-      const out = { recall: [], session_start: [], post_edit: [], session_end: [] };
+      const out = { session_start: [], post_edit: [], session_end: [] };
       const day = 86400000;
       for (let i = 0; i < 50; i++) {
-        out.recall.push(await time(async () => assert.match(await recallFor(edit(s, { agent_id: `perf-${tag}-${i}` })), /m-bar/)));
         out.session_start.push(await time(() => onSessionStart(start(s, { session_id: `ps-${tag}-${i}` }), { now: Date.now() + (++n) * day })));
         out.post_edit.push(await time(() => onPostEdit({ session_id: 'p', tool_name: 'Edit', cwd: s.root, tool_input: { file_path: join(s.root, 'src', 'a.js') } }, { now: Date.now() + (++n) * day })));
         out.session_end.push(await time(() => onSessionEnd({ session_id: `pe-${tag}-${i}` })));
@@ -403,26 +350,6 @@ test('session line in a plain folder: shown when a listed repo is within two lev
     assert.equal(listedRepoBelow(s.fx.dir), false, 'z is three levels below the fixture folder');
     s.setEnv({ CLAUDE_PLUGIN_OPTION_CODE_INDEX_PROJECTS: 'other' });
     assert.equal(await onSessionStart(start(s, { cwd: s.fx.dir, session_id: 'sess-9' })), '');
-  } finally { s.cleanup(); }
-});
-
-test('recall: a relative memory id is read against the repo root; the telemetry path is the hashId of the absolute path', async () => {
-  const s = setup();
-  try {
-    mkdirSync(join(s.root, 'memory'), { recursive: true });
-    writeFileSync(join(s.root, 'memory', 'lesson.md'), '---\nname: x\ndescription: Never retry the flaky call\n---\nbody\n');
-    const db = openCodeDb({ path: join(indexDir(), 'code.db') });
-    db.prepare('INSERT INTO anchor(memory, idx, origin, repo_key, path, symbol, kind, rev, status) VALUES(?,?,?,?,?,?,?,?,?)')
-      .run('memory/lesson.md', 0, 'frontmatter', 'o/demo', 'src/b.js', null, 'file', null, 'path-only');
-    closeDb(db);
-    const file = join(s.root, 'src', 'b.js');
-    const out = await recallFor(edit(s, { tool_input: { file_path: file, content: 'x' }, tool_name: 'Write' }));
-    assert.match(out, /Never retry the flaky call \(lesson\.md\)/, out);
-    const row = teleRows(s).find((r) => r.action === 'recall');
-    assert.equal(row.path, hashId(file));
-    assert.notEqual(row.path, 'src/b.js');
-    // helper level: an unreadable relative id stays as the id
-    assert.match(formatRecall('src/b.js', [{ memory: 'no/such.md', symbol: null, status: 'path-only' }], 600, [s.root]).text, /- no\/such\.md/);
   } finally { s.cleanup(); }
 });
 

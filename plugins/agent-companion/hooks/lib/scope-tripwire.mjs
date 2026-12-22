@@ -11,12 +11,14 @@
 //
 // Never counted: a file the brief names (full path, path from the working directory, file name,
 // or a directory the brief names with a trailing slash), a <task>-detail.* or *handoff* file (the
-// reporting contract and the context-ceiling note ask for those), and anything under the
-// helper's scratchpad directory. Fails open at every step: nothing readable means nothing counted.
+// reporting contract and the context-ceiling note ask for those), anything under the helper's
+// scratchpad directory, and temporary files (isTempFile). Fails open at every step: nothing
+// readable means nothing counted.
 
-import { existsSync, readdirSync, statSync, rmSync, mkdirSync } from 'node:fs';
-import { isAbsolute, resolve, relative, basename, dirname, join } from 'node:path';
-import { stateDir, readJson, writeJsonAtomic } from './context.mjs';
+import { existsSync, readdirSync, statSync, rmSync, mkdirSync, realpathSync } from 'node:fs';
+import { isAbsolute, resolve, relative, basename, dirname, join, posix } from 'node:path';
+import { tmpdir } from 'node:os';
+import { stateDir, claudeDir, readJson, writeJsonAtomic } from './context.mjs';
 import { firstUserText, briefBody } from './brief-match.mjs';
 import { briefDeclarations, declarationValue, BRIEF_ROLES } from './brief-directives.mjs';
 import { scopeKind } from './scope-rule.mjs';
@@ -119,6 +121,53 @@ function repoRootOf(cwd) {
   } catch { return ''; }
 }
 
+// The real spelling of a path that may not exist yet: its nearest existing folder, resolved.
+function realPathOf(p) {
+  const rest = [];
+  for (let d = resolve(String(p || '')); ; d = dirname(d)) {
+    try { return join(realpathSync.native(d), ...rest); } catch { /* not on disk: try the folder above */ }
+    if (dirname(d) === d) return '';
+    rest.unshift(basename(d));
+  }
+}
+
+// A temporary file: under the session scratchpad, the session's tasks folder (beside the scratchpad,
+// or <claude dir>/tasks/<session id>), or an OS temp directory (os.tmpdir(), TEMP, TMP). Both
+// separators are read as one and Windows paths ignore case. A working tree that itself sits in a
+// temp directory is the helper's project, so its files are not temporary.
+export function isTempFile(filePath, {
+  cwd = '', scratchDir = '', sessionId = '', env = process.env, tmp = tmpdir(), claude = claudeDir(), platform = process.platform,
+} = {}) {
+  const clean = (p) => {
+    const s = posix.normalize(String(p || '').replace(/\\/g, '/')).replace(/\/+$/, '');
+    return platform === 'win32' ? s.toLowerCase() : s;
+  };
+  // Absolute, and never a bare "/" or drive: that would exempt everything.
+  const usable = (p) => /^(?:[a-z]:)?\/[^/]/i.test(p);
+  const under = (p, roots) => roots.some((r) => p.startsWith(`${r}/`));
+  const forms = (list) => list.filter(Boolean).flatMap((p) => {
+    let real = '';
+    try { real = realpathSync.native(p); } catch { /* not on disk: the spelling given is enough */ }
+    return [p, real].filter(Boolean).map(clean).filter(usable);
+  });
+
+  const file = clean(filePath);
+  const session = [];
+  if (scratchDir) session.push(scratchDir, posix.join(posix.dirname(clean(scratchDir)), 'tasks'));
+  if (sessionId && /^[A-Za-z0-9._-]+$/.test(sessionId) && !/^\.+$/.test(sessionId)) session.push(join(claude, 'tasks', sessionId));
+  if (under(file, forms(session))) return true;
+
+  const temps = forms([tmp, env.TEMP, env.TMP]);
+  if (!under(file, temps)) return false;
+  if (cwd && under(clean(cwd), temps)) {
+    const root = repoRootOf(cwd);
+    const project = forms([root && under(clean(root), temps) ? root : cwd]);
+    // The folder and the file may spell one place two ways (a linked temp root, a Windows short name).
+    if ([file, clean(realPathOf(filePath))].some((f) => under(f, project))) return false;
+  }
+  return true;
+}
+
 // Is the file one the brief names, or one the contract always allows?
 export function isNamedOrExempt(filePath, cwd, brief, scratchDir = '') {
   const abs = norm(isAbsolute(filePath) ? filePath : resolve(cwd || process.cwd(), filePath));
@@ -172,6 +221,7 @@ export function checkNewFile(p, { opts = DEFAULTS, now = Date.now() } = {}) {
     if (!brief) return pass;
     const kind = briefScopeKind(brief);
     if (!kind) return pass;
+    if (isTempFile(abs, { cwd, scratchDir: p.scratchpad_dir || '', sessionId: String(p.session_id || '') })) return pass;
     if (isNamedOrExempt(abs, cwd, brief, p.scratchpad_dir || '')) return pass;
 
     const dir = dirFor();

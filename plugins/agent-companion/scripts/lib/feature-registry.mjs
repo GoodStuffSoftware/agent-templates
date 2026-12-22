@@ -77,8 +77,6 @@ export const REGISTRY = [
     cost: 'inject', saving: none('runaway sessions stopped'), benefit: null, proposed: 'merge:plan_allowance' },
   { id: 'notice_hold', class: T, options: ['notice_hold'], hooks: [], guards: [], cost: 'inject',
     saving: est('lead context not re-read for held paused-worker notices (cache-read price) minus the handed-over text. A notice about a paused worker that names a merge, a landing, a deploy, a release or a go-live is let through (reason landing-words), because such notices were acted on more often; it gives up 0.03% and 0.06% of a week of usage in the two recorded periods. The note the app sends when side sessions the lead started have ended a turn (<side-sessions-event>) is a different kind of message and is never held: the only harmless rule would have saved 0.06% and 0.13% of a week of usage in those periods, below the 0.3% that would justify it, and a broader rule also held notes the lead acted on.', 'notice_hold'), benefit: null },
-  { id: 'step_budget', class: T, options: ['step_budget*'], hooks: [], guards: ['step-budget'], cost: 'inject+deny',
-    saving: none('worker steps capped'), benefit: obs('workers stopped at the step budget') },
   { id: 'spawn_guard', class: T, options: ['spawn_telemetry', 'premium_*', 'type_line_required', 'project_*', 'opus_writer_policy', 'routing_profile'],
     hooks: ['spawn-guard.mjs', 'spawn-log.mjs', 'opus-code-edit.mjs'], guards: ['type-required', 'premium-cap', 'opus-code-edit', 'routing-autofix'],
     cost: 'inject+deny', saving: none('premium spawns avoided'), benefit: obs('spawns corrected or refused') },
@@ -135,13 +133,11 @@ export const REGISTRY = [
   { id: 'code_index', class: T, holdout: { mode: 'off', shippedOff: true },
     options: ['code_index', 'code_index_projects', 'code_index_budget_tokens', 'code_index_read_narrow'], hooks: [], guards: [], cost: 'inject',
     saving: hold('discovery tokens per session, held-out vs control'), benefit: null },
-  { id: 'lesson_recall', class: T, holdout: { mode: 'off', shippedOff: true }, options: ['lesson_recall*'], hooks: ['lesson-recall.mjs'], guards: [], cost: 'inject',
-    saving: hold('rework tokens on files with anchored lessons, held-out vs control'), benefit: null },
   // 0.36.0: the docs standard (skill, docs-check workflow, markdownlint config). A repo-level standard with no option or hook;
   // the metric is the docs-check workflow's findings per docs-touching PR, which should trend down as the standard is followed.
   { id: 'docs_standard', class: T, options: [], hooks: [], guards: [], cost: 'none', saving: null, benefit: obs('docs-check findings per docs-touching PR, trending down') },
   { id: 'code_store', class: T, infrastructure: true, options: ['code_store', 'code_store_roots', 'code_store_excludes', 'transcript_store', 'transcript_store_keep_days'], hooks: ['code-store.mjs'], guards: [], cost: 'none',
-    saving: none('storage for code_index and lesson_recall'), benefit: null },
+    saving: none('storage for code_index'), benefit: null },
   // Safety: machine contention (out-of-memory and stalled runs); the benefit is heavy runs that waited for another one.
   { id: 'resource_gate', class: S, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'lease_tmp_*', 'stuck_holder_policy', 'live_capacity',
       'capacity_per_agent_mb', 'capacity_headroom_gb', 'capacity_concurrency_threshold', 'live_sessions', 'related_repos', 'overdue_worker_*'],
@@ -227,6 +223,8 @@ export const RETIRED_FEATURES = [
   { id: 'memory_brief', since: '0.36.22', hooks: [] }, // no hook of its own: its spawn-brief memory line is found by the [agent-companion: memory text in feature-ledger-lib.mjs
   { id: 'session_signals', since: '0.36.22', hooks: ['session-delta.mjs'] }, // the catch-up note: its 'added since this session' and 'New flags: ' lines are found by their text in feature-ledger-lib.mjs
   { id: 'code_graph', since: '0.36.21', hooks: [] }, // no hook of its own: its nudge text is found by the [code-graph] marker in feature-ledger-lib.mjs
+  { id: 'lesson_recall', since: '0.36.27', hooks: ['lesson-recall.mjs'] },
+  { id: 'step_budget', since: '0.36.27', hooks: [] }, // no hook of its own: its step notes are found by their text in feature-ledger-lib.mjs
 ];
 
 // The retired feature that ran a hook script, or null.

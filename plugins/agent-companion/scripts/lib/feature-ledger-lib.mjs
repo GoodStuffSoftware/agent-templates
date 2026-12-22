@@ -142,7 +142,7 @@ export const TEXT_FEATURE = [
   [/^New flags: /, 'session_signals'], // old catch-up note (retired 0.36.22; scout_surface flags were merged into it in 0.36.1)
   [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'], // kept for transcripts written before 0.36.1 (also the triage line)
   [/\[agent-companion\] subagent context:|\] subagent .* handed off: "DONE: partial/, 'subagent_handoff_limits'],
-  [/\[agent-companion\] \d+ of \d+ steps used:|\[agent-companion\] Step \d+: the checkpoint your brief set/, 'step_budget'],
+  [/\[agent-companion\] \d+ of \d+ steps used:|\[agent-companion\] Step \d+: the checkpoint your brief set/, 'step_budget'], // step_budget retired 0.36.27 (RETIRED_FEATURES): only old transcripts carry it
   [/namegate guard/, 'namegate'], [/third attempt at this task/, 'redo_alert'], // redo_alert retired 0.36.22 (RETIRED_FEATURES): only old transcripts carry it
   [/\[agent-companion: knowledge check\]|brief gets a knowledge check clause/, 'knowledge_check'],
   [/\[agent-companion\] One-wait rule for workers|\[agent-companion\] Refused: a second sleep, poll or watch loop/, 'worker_wait'],
@@ -206,7 +206,7 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 9; // 9: the outline-of text belongs to read_dedupe (read_budget is retired and keeps only its old nudge text). The lines after a held-notices header that carry no marker of their own belong to notice_hold (they were charged to the hook that delivers them). 8: the record carries the compaction times (compacts), for the moment a trial starts counting a session. 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
+export const SCAN_VERSION = 9; // 9: the outline-of text belongs to read_dedupe (read_budget is retired and keeps only its old nudge text). The lines after a held-notices header that carry no marker of their own belong to notice_hold (they were charged to the hook that delivers them). 8: the record carries the compaction times (compacts), for the moment a trial starts counting a session. 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index reader (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
@@ -799,12 +799,12 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
   }
 }
 
-// ---- code_index and lesson_recall outcome readers (0.36.0, L13) ------------------------------------------------
+// ---- code_index outcome reader (0.36.0, L13) ------------------------------------------------
 // Scan side: ciCapture keeps one compact entry per tool call in the transcript's extra state (st.ci); mergeCalls turns the states into
 // scan.calls = { [sid]: [{ t, k, s, c, f, w, o, l }] } sorted by time (lead and subagents share the session id).
 //   k: g = Grep/Glob/search-shaped Bash or PowerShell, r = Read, i = a code-index.mjs call, e = Edit/Write, b = other shell, x = other tool
 //   s: 1 = subagent call, c = result chars, f = hashId of the file path (Read, Edit, Write), w = search terms (g, i), o/l = Read offset/limit
-// Telemetry side: telemetry/code-index.jsonl rows (action line|rewrite|query|fallback-exec|shadow|recall|index|anchor|sweep) and bash-exit.jsonl.
+// Telemetry side: telemetry/code-index.jsonl rows (action line|rewrite|query|fallback-exec|shadow|index|anchor|sweep) and bash-exit.jsonl.
 // Arms: telemetry/holdout.jsonl v2 rows of the feature (arm 'holdout' = feature off = treated, 'control' = feature on).
 export const CI_TOKENS_PER_CHAR = 1 / 2.4; // plan 2: discovery tokens = result chars / 2.4
 const CI_CAP = 4000; // entries kept per transcript
@@ -981,40 +981,6 @@ export function codeIndexReader({ scan, telemetry, minTreated = HOLDOUT_MIN }) {
   };
 }
 
-// lesson_recall: per (session, file) with an anchored lesson that was edited, rework = Edit/Write calls on the file after the first plus
-// failing bash-exit runs within the next 20 calls of any edit of it; priced per call (scan.meanMainCall, scan.meanSubCall); arms compared per session.
-export function lessonRecallReader({ scan, telemetry, minTreated = HOLDOUT_MIN }) {
-  const calls = scan?.calls || {}; const rows = telemetry?.codeIndex || [];
-  const anchored = new Set();
-  for (const r of rows) if (r.action === 'recall' && typeof r.path === 'string' && (Array.isArray(r.lessons) ? r.lessons.length : Number(r.lessons)) > 0) anchored.add(r.path);
-  const fails = new Map();
-  for (const r of telemetry?.bashExit || []) if (r.failed && r.runner && r.session_id) (fails.get(r.session_id) || fails.set(r.session_id, []).get(r.session_id)).push(r._t);
-  const arms = ciArms(scan, telemetry?.holdout, 'lesson_recall');
-  const mainU = scan?.meanMainCall || 0; const subU = scan?.meanSubCall || 0;
-  const per = []; let pairs = 0; let extraEdits = 0; let failing = 0;
-  if (anchored.size) for (const [sid, a] of arms) {
-    const cs = calls[sid] || []; const byFile = new Map();
-    cs.forEach((c, i) => { if (c.k === 'e' && c.f && anchored.has(c.f)) (byFile.get(c.f) || byFile.set(c.f, []).get(c.f)).push(i); });
-    if (!byFile.size) continue;
-    const failIdx = (fails.get(sid) || []).map((t) => { let n = 0; while (n < cs.length && cs[n].t <= t) n++; return n - 1; }).filter((j) => j >= 0);
-    let units = 0;
-    for (const idx of byFile.values()) {
-      pairs++;
-      const extra = idx.length - 1; const f = failIdx.filter((j) => idx.some((i) => j > i && j <= i + CI_REWORK_CALLS)).length;
-      extraEdits += extra; failing += f;
-      const price = idx.every((i) => cs[i].s) ? subU : mainU;
-      units += (extra + f) * price;
-    }
-    per.push({ project: a.proj, arm: a.arm, units });
-  }
-  const nT = per.filter((s) => s.arm === 't').length; const nC = per.length - nT;
-  const main = ciCompare(per.map((s) => ({ project: s.project, arm: s.arm, v: s.units })), 31);
-  return {
-    feature: 'lesson_recall', metric: 'rework units on files with anchored lessons (later edits plus failing runs in the next 20 calls)', ...ciVerdict(main, nT, nC, minTreated, 'holdout rework units'),
-    treated_n: nT, control_n: nC, needed: minTreated, anchored_files: anchored.size, session_files: pairs, extra_edits: extraEdits, failing_runs: failing, rework_units: main,
-  };
-}
-
 // ---- the ledger ------------------------------------------------------------------------------------------------
 
 const pct = (u, total) => (total > 0 ? (100 * u) / total : 0);
@@ -1105,10 +1071,9 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
   };
   const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total, reviews, costOf, sizeOf });
   const holdOf = new Map(hold.map((h) => [h.feature, h]));
-  // L13: the code_index and lesson_recall outcome readers (a missing scan.calls or telemetry reads as no data: unproven)
+  // L13: the code_index outcome reader (a missing scan.calls or telemetry reads as no data: unproven)
   const readers = new Map();
   if (registry.some((e) => e.id === 'code_index')) readers.set('code_index', codeIndexReader({ scan, telemetry }));
-  if (registry.some((e) => e.id === 'lesson_recall')) readers.set('lesson_recall', lessonRecallReader({ scan, telemetry }));
   const features = registry.map((e) => {
     const m = cells.get(e.id) || new Map();
     const rows = [...m.values()];

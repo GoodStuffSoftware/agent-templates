@@ -1,13 +1,14 @@
-// Feature ledger outcome readers for code_index and lesson_recall (0.36.0, leg L13). Synthetic transcripts and telemetry only:
+// Feature ledger outcome reader for code_index (0.36.0, leg L13). Synthetic transcripts and telemetry only:
 // the real ledger build is never run here.
 import test from 'node:test';
+import './helpers.mjs';
+import { retiredFeatureOfHook } from '../scripts/lib/feature-registry.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import './helpers.mjs';
 import {
-  scanTranscripts, collectTelemetry, buildLedger, codeIndexReader, lessonRecallReader, codeIndexGuards, TELEMETRY_FILES,
+  scanTranscripts, collectTelemetry, buildLedger, codeIndexReader, codeIndexGuards, TELEMETRY_FILES,
 } from '../scripts/lib/feature-ledger-lib.mjs';
 import { hashId } from '../scripts/lib/code-index/repos.mjs';
 
@@ -131,53 +132,28 @@ test('code_index guards: fallback, widen, shadow mismatches and pass-through rea
   assert.deepEqual(g.pass_through, { rows: 3, of_rewrites: 5, reasons: { 'too-broad': 2, stale: 1 } });
 });
 
-test('lesson_recall: counts later edits and failing runs per (session, file) with an anchored lesson, priced per call', async () => {
-  const anchoredFile = '/repo/a.js'; const plain = '/repo/b.js';
-  const edit = (h, file) => ({ h, name: 'Edit', input: { file_path: file }, chars: 5 });
-  const sessions = {
-    t1: [edit(0, anchoredFile), edit(1, anchoredFile), edit(2, anchoredFile), edit(3, plain), edit(4, plain)],
-    t2: [edit(0, anchoredFile), edit(1, anchoredFile)],
-    c1: [edit(0, anchoredFile), edit(1, plain), edit(2, plain)],
-    c2: [edit(0, anchoredFile)],
-    x1: [edit(0, plain), edit(1, plain)], // no anchored file: not an event
-  };
-  const rows = {
-    'holdout.jsonl': [arm('lesson_recall', 't1', 'holdout'), arm('lesson_recall', 't2', 'holdout'), arm('lesson_recall', 'c1', 'control'), arm('lesson_recall', 'c2', 'control'), arm('lesson_recall', 'x1', 'control')],
-    'code-index.jsonl': [{ ts: at(0), session: 'c1', agent: 'a', feature: 'lesson_recall', action: 'recall', path: hashId(anchoredFile), lessons: 2, chars: 300 },
-      { ts: at(0), session: 'c1', agent: 'a', feature: 'lesson_recall', action: 'recall', path: hashId('/repo/none.js'), lessons: 0, chars: 0 }],
-    // t1: a failing run right after the third edit (counts), a passing one (not counted); t2: a failure after its second edit
-    // H6: only a failing test or build run (a `runner` is recorded) counts; the failed rows without one (t1 at 2.7, c2) are ordinary command failures
-    'bash-exit.jsonl': [{ at: at(2.5), session_id: 't1', failed: true, runner: 'node --test' }, { at: at(2.6), session_id: 't1', failed: false, runner: 'node --test' },
-      { at: at(2.7), session_id: 't1', failed: true }, { at: at(1.5), session_id: 't2', failed: true, runner: 'npm test' },
-      { at: at(1.5), session_id: 'c1', failed: true, runner: 'npm test' }, { at: at(0.5), session_id: 'c2', failed: true }],
-  };
-  const { scan, telemetry } = await run(sessions, rows);
-  const r = lessonRecallReader({ scan: { ...scan, meanMainCall: 2, meanSubCall: 1 }, telemetry, minTreated: 2 });
-  assert.equal(r.anchored_files, 1);
-  assert.equal(r.session_files, 4); // t1, t2, c1, c2 each edited the anchored file; x1 did not
-  // t1: 2 later edits + 1 failing run = 3 calls x 2 units = 6; t2: 1 + 1 = 2 calls = 4; c1: a failure after its first edit = 1 call = 2; c2: 0
-  assert.equal(r.extra_edits, 3);
-  assert.equal(r.failing_runs, 3);
-  assert.equal(r.rework_units.treated_mean, 5);
-  assert.equal(r.rework_units.control_mean, 1);
-  assert.equal(r.rework_units.diff, 4);
-  assert.equal(r.treated_n, 2); assert.equal(r.control_n, 2);
-});
-
-test('no data: both readers return unproven, not an error, and buildLedger carries them', async () => {
+test('no data: the reader returns unproven, not an error, and buildLedger carries it', async () => {
   const empty = { sessions: new Map() };
-  for (const rd of [codeIndexReader, lessonRecallReader]) {
-    const r = rd({ scan: empty, telemetry: {} });
-    assert.equal(r.status, 'unproven'); assert.equal(r.mature, false); assert.equal(r.treated_n, 0);
-  }
+  const r = codeIndexReader({ scan: empty, telemetry: {} });
+  assert.equal(r.status, 'unproven'); assert.equal(r.mature, false); assert.equal(r.treated_n, 0);
   const r0 = codeIndexReader({ scan: undefined, telemetry: undefined });
   assert.equal(r0.status, 'unproven');
   const { scan, telemetry } = await run({ s1: [{ h: 0, name: 'Grep', input: { pattern: 'x' }, chars: 100 }] }, {});
   const ledger = buildLedger({ scan, telemetry, since: SINCE, until: UNTIL });
-  for (const id of ['code_index', 'lesson_recall']) {
-    const e = ledger.features.find((x) => x.id === id);
-    assert.equal(e.status, 'unproven');
-    assert.equal(e.outcome_reader.feature, id);
-    assert.equal(e.outcome_reader.mature, false);
-  }
+  const e = ledger.features.find((x) => x.id === 'code_index');
+  assert.equal(e.status, 'unproven');
+  assert.equal(e.outcome_reader.feature, 'code_index');
+  assert.equal(e.outcome_reader.mature, false);
+});
+
+test('rows left by the removed lesson recall are read without error and give it no ledger entry', async () => {
+  const rows = {
+    'holdout.jsonl': [arm('lesson_recall', 's1', 'holdout')],
+    'code-index.jsonl': [{ ts: at(0), session: 's1', agent: '', feature: 'lesson_recall', action: 'recall', path: hashId('/repo/a.js'), lessons: 2, statuses: ['stale'], chars: 300 }],
+  };
+  const { scan, telemetry } = await run({ s1: [{ h: 0, name: 'Edit', input: { file_path: '/repo/a.js' }, chars: 5 }] }, rows);
+  const ledger = buildLedger({ scan, telemetry, since: SINCE, until: UNTIL });
+  assert.equal(ledger.features.find((x) => x.id === 'lesson_recall'), undefined);
+  assert.equal(codeIndexReader({ scan, telemetry }).treated_n, 0);
+  assert.equal(retiredFeatureOfHook('lesson-recall.mjs'), 'lesson_recall');
 });

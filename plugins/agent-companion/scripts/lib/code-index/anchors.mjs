@@ -160,7 +160,7 @@ export function storeDerivedAnchors(db, memory, rows, now = Date.now()) {
   return rows.length;
 }
 
-/** Anchors on a file for recall: symbol anchors first, then path anchors; frontmatter before derived. */
+/** Anchors on a file: symbol anchors first, then path anchors; frontmatter before derived. */
 export function anchorsForPath(db, repoKey, path) {
   return db.prepare(
     `SELECT memory, origin, idx, repo_key, path, symbol, kind, sig_hash, body_hash, rev, status, resolved_path

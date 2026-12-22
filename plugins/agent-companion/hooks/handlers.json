@@ -179,15 +179,6 @@
     "timeout": 5
   },
   {
-    "id": "pretooluse.lesson-recall",
-    "event": "PreToolUse",
-    "matcher": "^(Write|Edit|MultiEdit|NotebookEdit)$",
-    "args": [
-      "lesson-recall.mjs"
-    ],
-    "timeout": 5
-  },
-  {
     "id": "sessionstart.settings-journal",
     "event": "SessionStart",
     "args": [

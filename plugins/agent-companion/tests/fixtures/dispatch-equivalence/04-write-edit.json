@@ -1,5 +1,5 @@
 {
- "name": "Write, Edit, MultiEdit, NotebookEdit: window-check, scope-tripwire, opus-code-edit, main-checkout-guard, lesson-recall, code-store",
+ "name": "Write, Edit, MultiEdit, NotebookEdit: window-check, scope-tripwire, opus-code-edit, main-checkout-guard, code-store",
  "note": "A Write in the main checkout by a subagent; an Edit; MultiEdit and NotebookEdit; the PostToolUse side (read-dedupe invalidate, code-store).",
  "seed": {
   ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n",

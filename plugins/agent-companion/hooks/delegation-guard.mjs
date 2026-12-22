@@ -17,8 +17,8 @@
 //   "off"    nothing is counted.
 //   "warn"   (shipped default) at the threshold the guard lets the call go on
 //            (it is not the guard that stops it, if anything does), and the model
-//            gets the same instructions as additionalContext.
-//   "block"  at the threshold the call is denied with those instructions.
+//            gets a short reminder as additionalContext.
+//   "block"  at the threshold the call is denied with full instructions.
 // Either way the streak restarts at 0 when the guard fires, so a denied call
 // repeated once runs — the escape hatch for the one read a lead needs in
 // order to decide what to delegate. It is a speed bump per threshold calls,
@@ -164,14 +164,17 @@ function instructions({ mode, streak, threshold, tool }) {
   // subagent-worker, not explore: the calls that trip this guard (Bash, Edit,
   // Write ...) are execution work, and haiku validates, it does not operate.
   const example = routedRung('subagent-worker')?.type || FALLBACK_RUNG;
+  // Warn blocks nothing and fires every `threshold` calls on the shipped
+  // default, so it says only what tripped it and the next step.
+  if (mode !== 'block') {
+    return `Delegation guard (warn, not stopped): main-thread ${tool} call ${streak} in a row without delegating ` +
+      `(threshold ${threshold}). Delegate it: Agent tool, run_in_background: true, prompt "TYPE: <task type>". ` +
+      `Rung: /ac recommend ("${example}" for mechanical work).`;
+  }
   const rungs = rungsByType();
-  const head = mode === 'block'
-    ? `Delegation guard (delegation_guard: block): this ${tool} call was NOT run. It is main-thread execution-class ` +
-      `call ${streak} in a row with no delegation in between; the threshold is ${threshold} (delegation_threshold). ` +
-      'If it truly belongs on the main thread, send the same call again unchanged and it runs.'
-    : `Delegation guard (delegation_guard: warn): that ${tool} call is main-thread execution-class call ${streak} ` +
-      `in a row with no delegation in between; the threshold is ${threshold} (delegation_threshold). ` +
-      'This guard did not stop the call.';
+  const head = `Delegation guard (delegation_guard: block): this ${tool} call was NOT run. It is main-thread execution-class ` +
+    `call ${streak} in a row with no delegation in between; the threshold is ${threshold} (delegation_threshold). ` +
+    'If it truly belongs on the main thread, send the same call again unchanged and it runs.';
   return `${head}\n\n` +
     'Next: delegate the work with the Agent tool, naming a ladder rung so model and effort are explicit, backgrounded, ' +
     'with the task type on its own line in the brief:\n' +
@@ -179,16 +182,11 @@ function instructions({ mode, streak, threshold, tool }) {
     (rungs ? `Rungs now: ${rungs}. ` : '') +
     `Other types: node "${recommendScript()}" --type <task-type>.${browserHint()} Do not spawn general-purpose, Explore or Plan ` +
     'without a model: it inherits the lead\'s model and effort, and inherit_guard: block refuses that from a premium lead.' +
-    // Warn blocks nothing, so it skips the lists that only matter to a lead
-    // that has just been stopped (it fires every `threshold` calls on the
-    // shipped default, and every word is paid for each time).
-    (mode === 'block'
-      ? `\n\nCounted: ${EXECUTION_TOOLS.join(', ')}. An Agent spawn or SendMessage that runs resets the count. ` +
-        'Checkpoint bookkeeping (checkpoint.mjs, SESSION-STATE.md) is not counted. Agent, ' +
-        'SendMessage, ToolSearch, AskUserQuestion, TaskStop and mcp__ tools are never counted or blocked.\n' +
-        'Only if this one call truly belongs on the main thread (a read you need in order to decide what to ' +
-        'delegate): repeat it. The count has been reset, so it will run.'
-      : ' An Agent spawn or SendMessage that runs resets the count.');
+    `\n\nCounted: ${EXECUTION_TOOLS.join(', ')}. An Agent spawn or SendMessage that runs resets the count. ` +
+    'Checkpoint bookkeeping (checkpoint.mjs, SESSION-STATE.md) is not counted. Agent, ' +
+    'SendMessage, ToolSearch, AskUserQuestion, TaskStop and mcp__ tools are never counted or blocked.\n' +
+    'Only if this one call truly belongs on the main thread (a read you need in order to decide what to ' +
+    'delegate): repeat it. The count has been reset, so it will run.';
 }
 
 try {

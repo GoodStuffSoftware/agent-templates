@@ -210,7 +210,7 @@ test('the step-150 marker no longer says nothing will interrupt the run while th
     const { lead, agentFile } = layout(fx);
     writeFileSync(agentFile, user('TYPE: bounded-feature\nbuild it'));
     const seed = () => { mkdirSync(join(stateDir(), 'long-runs'), { recursive: true }); writeFileSync(join(stateDir(), 'long-runs', `${AGENT}.cnt`), '.'.repeat(149)); };
-    const base = { CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_NOTICE_TOKENS: '0', CLAUDE_PLUGIN_OPTION_SUBAGENT_CEILING_TOKENS: '0', CLAUDE_PLUGIN_OPTION_STEP_BUDGET: 'false' };
+    const base = { CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_NOTICE_TOKENS: '0', CLAUDE_PLUGIN_OPTION_SUBAGENT_CEILING_TOKENS: '0' };
     seed();
     assert.equal(text(run(lead, 'Bash', { command: 'ls' }, { ...base, CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_HARD_TOKENS: '150000' })), '', 'handoff governs: no marker');
     // the crossing is still logged for the lead

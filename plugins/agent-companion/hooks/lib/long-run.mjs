@@ -12,8 +12,7 @@
 // Where. hooks/subagent-context.mjs (PreToolUse, subagent only: the payload carries
 // agent_id, the lead's does not) calls longRunCheck() on every helper tool call. The count
 // is its own one-byte-per-call file (state/long-runs/<agent_id>.cnt; the file size is the
-// count, so parallel tool calls cannot lose an increment), independent of the step budget
-// so it works with step_budget off. Each threshold is claimed once (exclusive create), and
+// count, so parallel tool calls cannot lose an increment). Each threshold is claimed once (exclusive create), and
 // the claim is for the highest threshold at or below the count, so a call that races past
 // the exact number still fires the note once.
 //
@@ -28,7 +27,7 @@ import { join } from 'node:path';
 import { stateDir, stateRootPath, modelTiers } from './context.mjs';
 import { dropIfExpired, freshSize, sweepDir } from './state-ttl.mjs';
 import { claimOnce } from './subagent-context.mjs';
-import { readBrief, briefAllowanceOnly, briefStepInfo } from './step-budget.mjs';
+import { readBrief, briefAllowanceOnly, briefStepInfo } from './brief-read.mjs';
 import { safe } from './runaway.mjs';
 import { handoffConfig, handoffActive } from './handoff-limit.mjs';
 

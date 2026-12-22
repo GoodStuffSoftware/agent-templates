@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.26",
+  "version": "0.36.27",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -10,7 +10,7 @@
     "delegation_guard": {
       "type": "string",
       "title": "Delegation guard",
-      "description": "What to do when the MAIN thread makes delegation_threshold execution-class calls in a row (Bash, PowerShell, Edit, Write, NotebookEdit, Read, Grep, Glob) with no Agent spawn or SendMessage in between. \"off\": nothing. \"warn\" (default): this guard does not stop the call, and the model is told to delegate, naming a ladder rung. \"block\": the call is denied with the same instructions; repeating it once runs it (the count restarts at every firing). Never counts or blocks a subagent's calls, and never blocks Agent, SendMessage, ToolSearch, AskUserQuestion, TaskStop or any mcp__ tool. Legacy boolean values: true reads as \"warn\", false as \"off\"; \"none\" and \"disabled\" also read as \"off\". Which sessions count: delegation_guard_scope.",
+      "description": "What to do when the MAIN thread makes delegation_threshold execution-class calls in a row (Bash, PowerShell, Edit, Write, NotebookEdit, Read, Grep, Glob) with no Agent spawn or SendMessage in between. \"off\": nothing. \"warn\" (default): this guard does not stop the call, and the model is told to delegate, naming a ladder rung. \"block\": the call is denied with full instructions; repeating it once runs it (the count restarts at every firing). Never counts or blocks a subagent's calls, and never blocks Agent, SendMessage, ToolSearch, AskUserQuestion, TaskStop or any mcp__ tool. Legacy boolean values: true reads as \"warn\", false as \"off\"; \"none\" and \"disabled\" also read as \"off\". Which sessions count: delegation_guard_scope.",
       "default": "warn"
     },
     "delegation_guard_scope": {
@@ -161,7 +161,7 @@
       "type": "string",
       "title": "Features eligible for holdout",
       "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. The shipped default lists every feature that carries a holdout mode; features without one in the registry are ignored.",
-      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall"
+      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index"
     },
     "holdout_override_explicit": {
       "type": "string",
@@ -892,7 +892,7 @@
     "git_brief": {
       "type": "boolean",
       "title": "Git brief",
-      "description": "Trial. At session start and at every subagent start, add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits) and name the refresh command (scripts/git-brief.mjs, with a landed subcommand), so agents stop running git status/fetch/rev-list by hand. Fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
+      "description": "Trial. At session start and at every subagent start, add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits), so agents stop running git status/fetch/rev-list by hand. The hook never fetches; scripts/git-brief.mjs (with a landed subcommand) fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
       "default": true
     },
     "pr_wait": {
@@ -1000,7 +1000,7 @@
     "scope_tripwire": {
       "type": "boolean",
       "title": "New-file tripwire",
-      "description": "Count the new files a helper creates that its brief does not name (the brief is the first user message of the helper's transcript; its requested output, its detail or handoff file and its scratchpad never count). A lookup, research, survey, explore or verify helper is denied at the first one (\"Your brief asks for no new files: report the proposal instead.\"); a writer gets one note at the third and is denied from the fourth (\"Check in with the lead before building more beyond the brief.\"). The lead's own session is never counted. Off = no counting.",
+      "description": "Count the new files a helper creates that its brief does not name (the brief is the first user message of the helper's transcript; its requested output, its detail or handoff file and temporary files never count). A lookup, research, survey, explore or verify helper is denied at the first one (\"Your brief asks for no new files: report the proposal instead.\"); a writer gets one note at the third and is denied from the fourth (\"Check in with the lead before building more beyond the brief.\"). The lead's own session is never counted. Off = no counting.",
       "default": true
     },
     "scope_tripwire_lookup_deny": {
@@ -1465,16 +1465,10 @@
       "description": "Comma-separated agent types (with or without the plugin prefix, for example \"ac-haiku,my-agent\") that the handoff limits never touch: no notice, no repeat, no deny. Empty by default.",
       "default": ""
     },
-    "step_budget": {
-      "type": "boolean",
-      "title": "Helper step budget",
-      "description": "On (default): the same PreToolUse hook that runs inside each subagent counts the subagent's own tool calls. Since 0.31.50 this is not a cap: a brief with no 'BUDGET: <n>' line gets no step note at all, and a brief with one (10 to 9999, optionally followed by calls, tool calls, steps or turns) gets ONE checkpoint note when it reaches n steps, worded as a progress marker (not a cap, nothing will interrupt the run). A worker hears about its length only from the long-run line at 150 steps, and the lead is told at each long-run mark (150, then every 100); nothing is ever denied. step_budget_deny is the only switch that brings the cap back: with it on, the warning and stop lines apply (80 and 120, or 40 and 60 for TYPE lookup, research, survey, explore and verify; a 'BUDGET: <n>' line replaces the stop with the warning at 80% of it), the subagent is told once at the warning line, every call past the stop line is DENIED except writing a report or detail file (Write or Edit of a .md, .txt, .json or .csv file whose name says report, detail, handoff, review, summary, findings, analysis, verdict or notes) with the reason 'Step budget reached: write your report now and stop.', and a subagent whose context compacts step_budget_compaction_stop times (default 3) is stopped the same way. The lead's own session is never counted. Off = no counting and no checkpoint note.",
-      "default": true
-    },
     "plan_allowance": {
       "type": "boolean",
       "title": "Percent allowance note (BUDGET: N%)",
-      "description": "On (default): a brief line 'BUDGET: <n>%' (decimals allowed, 0 to 100) gives the subagent an allowance of n percent of the WEEKLY plan limit. The same PreToolUse hook that runs inside each subagent tells it ONCE, at its first tool call, in about 300 characters: the allowance, its plan units and roughly how many tokens that is at its model and effort's usual mix, that it should plan its work to fit, that it will get a notice at 80% and 100% (allowance_notice_pct) and that nothing stops it, and the command that prints its own spend (scripts/allowance.mjs <agent_id>: its own transcript and its subagents', weighted per model from config/plan-weights.json, with tokens used and left). There is no soft budget behind it: nothing stops or denies it, whatever it spends. The percent form never sets a step budget; the 'BUDGET: <n>' form is unchanged. Off = no note and no notices (the command still works).",
+      "description": "On (default): a brief line 'BUDGET: <n>%' (decimals allowed, 0 to 100) gives the subagent an allowance of n percent of the WEEKLY plan limit. The same PreToolUse hook that runs inside each subagent tells it ONCE, at its first tool call, in about 300 characters: the allowance, its plan units and roughly how many tokens that is at its model and effort's usual mix, that it should plan its work to fit, that it will get a notice at 80% and 100% (allowance_notice_pct) and that nothing stops it, and the command that prints its own spend (scripts/allowance.mjs <agent_id>: its own transcript and its subagents', weighted per model from config/plan-weights.json, with tokens used and left). There is no soft budget behind it: nothing stops or denies it, whatever it spends. The percent form is separate from the plain number form, 'BUDGET: <n>', which limits nothing. Off = no note and no notices (the command still works).",
       "default": true
     },
     "allowance_notice_pct": {
@@ -1482,42 +1476,6 @@
       "title": "Percent allowance: notice at this percent used (and at 100%)",
       "description": "Default 80. When a subagent with a 'BUDGET: <n>%' allowance has spent this percent of it (its own transcript plus the agents it spawned; other agents never count), the PreToolUse hook adds ONE notice at its next tool call, and a second at 100%, once per threshold per agent. The notice tells it to send whoever briefed it ONE short status (what is done, what is left, how much more it needs; a subagent by SendMessage to main) and keep going. Nothing is denied or stopped. Read incrementally from a per-agent offset, so a call costs a state-file read and the new bytes only. 0 = no notices (and the first-call note then says nothing will warn it). 100 or more = the 100% notice only. Needs plan_allowance on.",
       "default": 80
-    },
-    "step_budget_warn": {
-      "type": "number",
-      "title": "Helper step budget: warning at (writers and other types)",
-      "description": "Only used while step_budget_deny is on. Tool calls after which a subagent whose TYPE is not a lookup type (and has no BUDGET line) is told once to wrap up. 9 in 10 helpers finish under 80 calls. 0 = no warning. With step_budget_deny off (default) nothing is sent at this line.",
-      "default": 80
-    },
-    "step_budget_stop": {
-      "type": "number",
-      "title": "Helper step budget: stop at (writers and other types)",
-      "description": "Only used while step_budget_deny is on. Tool calls a subagent whose TYPE is not a lookup type (and has no BUDGET line) may make before every further call is denied except writing a report or detail file. 99 in 100 helpers finish under 120 calls. 0 = no stop line for this class. With step_budget_deny off (default) the subagent is told nothing at this value.",
-      "default": 120
-    },
-    "step_budget_lookup_warn": {
-      "type": "number",
-      "title": "Helper step budget: warning at (lookup types)",
-      "description": "Only used while step_budget_deny is on. Tool calls after which a subagent whose TYPE is lookup, research, survey, explore or verify (and has no BUDGET line) is told once to wrap up. 0 = no warning. With step_budget_deny off (default) nothing is sent at this line.",
-      "default": 40
-    },
-    "step_budget_lookup_stop": {
-      "type": "number",
-      "title": "Helper step budget: stop at (lookup types)",
-      "description": "Only used while step_budget_deny is on. Tool calls a subagent whose TYPE is lookup, research, survey, explore or verify (and has no BUDGET line) may make before every further call is denied except writing a report or detail file. 0 = no stop line for this class. With step_budget_deny off (default) the subagent is told nothing at this value.",
-      "default": 60
-    },
-    "step_budget_deny": {
-      "type": "boolean",
-      "title": "Helper step budget: deny past the stop (opt-in)",
-      "description": "Off (default): step notes are not a cap. A brief with no BUDGET line gets no step note, a brief with one gets a single checkpoint note, the long-run line at 150 steps is a progress marker (the lead is told too), and nothing is ever denied. On: the only switch that brings the cap back. The warning at 80% of the stop applies, and every call past the stop line (and past step_budget_compaction_stop compactions) is denied except writing a report or detail file. The numeric step_budget_warn, _stop, _lookup_warn and _lookup_stop options are used only while this is on. Needs step_budget on.",
-      "default": false
-    },
-    "step_budget_compaction_stop": {
-      "type": "number",
-      "title": "Helper step budget: stop at this many compactions",
-      "description": "With step_budget_deny on, a subagent whose context has compacted this many times is stopped like the step stop: every further call except writing its report or detail file is denied, and the stop stays on. Default 3 (a whole number): at the 183000 subagent compaction window that is about the work volume the old 2-compaction stop allowed at the 250000 window. 0 = no compaction stop. Only used while step_budget and step_budget_deny are on.",
-      "default": 3
     },
     "usage_analysis": {
       "type": "boolean",
@@ -1534,7 +1492,7 @@
     "code_store": {
       "type": "boolean",
       "title": "Code store: keep a local index database",
-      "description": "Infrastructure for code_index and lesson_recall (never held out, injects no text). On: a session start under code_store_roots keeps a local SQLite store of the repos' definitions and text, built in a hidden, detached, single-flight background run through the machine resource queue, under the plugin's state directory and never inside a repo. Off (default): no store, no work. Disk and CPU use are reported by `code-index.mjs stats`.",
+      "description": "Infrastructure for code_index (never held out, injects no text). On: a session start under code_store_roots keeps a local SQLite store of the repos' definitions and text, built in a hidden, detached, single-flight background run through the machine resource queue, under the plugin's state directory and never inside a repo. Off (default): no store, no work. Disk and CPU use are reported by `code-index.mjs stats`.",
       "default": false
     },
     "code_store_roots": {
@@ -1583,12 +1541,6 @@
       "type": "boolean",
       "title": "Code index: narrow whole-file Reads",
       "description": "Only used while code_index is on. On: a whole-file Read of a large source file may be narrowed to the symbol the session was searching for. Off (default): Reads are untouched.",
-      "default": false
-    },
-    "lesson_recall": {
-      "type": "boolean",
-      "title": "Lesson recall: lessons for the file being edited",
-      "description": "Opt-in. On: before an Edit or Write on a file that has memory lessons anchored to it (see `code-index.mjs anchor`), the lessons are added as context, once per file per agent per session, at most 600 characters. Needs code_store. Off (default): zero work and zero output. Eligible for holdout (holdout_features) so the feature ledger can measure rework on anchored files.",
       "default": false
     }
   },
