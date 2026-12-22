@@ -133,13 +133,11 @@ export const REGISTRY = [
   { id: 'code_index', class: T, holdout: { mode: 'off', shippedOff: true },
     options: ['code_index', 'code_index_projects', 'code_index_budget_tokens', 'code_index_read_narrow'], hooks: [], guards: [], cost: 'inject',
     saving: hold('discovery tokens per session, held-out vs control'), benefit: null },
-  { id: 'lesson_recall', class: T, holdout: { mode: 'off', shippedOff: true }, options: ['lesson_recall*'], hooks: ['lesson-recall.mjs'], guards: [], cost: 'inject',
-    saving: hold('rework tokens on files with anchored lessons, held-out vs control'), benefit: null },
   // 0.36.0: the docs standard (skill, docs-check workflow, markdownlint config). A repo-level standard with no option or hook;
   // the metric is the docs-check workflow's findings per docs-touching PR, which should trend down as the standard is followed.
   { id: 'docs_standard', class: T, options: [], hooks: [], guards: [], cost: 'none', saving: null, benefit: obs('docs-check findings per docs-touching PR, trending down') },
   { id: 'code_store', class: T, infrastructure: true, options: ['code_store', 'code_store_roots', 'code_store_excludes', 'transcript_store', 'transcript_store_keep_days'], hooks: ['code-store.mjs'], guards: [], cost: 'none',
-    saving: none('storage for code_index and lesson_recall'), benefit: null },
+    saving: none('storage for code_index'), benefit: null },
   // Safety: machine contention (out-of-memory and stalled runs); the benefit is heavy runs that waited for another one.
   { id: 'resource_gate', class: S, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'lease_tmp_*', 'stuck_holder_policy', 'live_capacity',
       'capacity_per_agent_mb', 'capacity_headroom_gb', 'capacity_concurrency_threshold', 'live_sessions', 'related_repos', 'overdue_worker_*'],
@@ -225,6 +223,7 @@ export const RETIRED_FEATURES = [
   { id: 'memory_brief', since: '0.36.22', hooks: [] }, // no hook of its own: its spawn-brief memory line is found by the [agent-companion: memory text in feature-ledger-lib.mjs
   { id: 'session_signals', since: '0.36.22', hooks: ['session-delta.mjs'] }, // the catch-up note: its 'added since this session' and 'New flags: ' lines are found by their text in feature-ledger-lib.mjs
   { id: 'code_graph', since: '0.36.21', hooks: [] }, // no hook of its own: its nudge text is found by the [code-graph] marker in feature-ledger-lib.mjs
+  { id: 'lesson_recall', since: '0.36.27', hooks: ['lesson-recall.mjs'] },
   { id: 'step_budget', since: '0.36.27', hooks: [] }, // no hook of its own: its step notes are found by their text in feature-ledger-lib.mjs
 ];
 

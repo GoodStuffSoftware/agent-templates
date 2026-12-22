@@ -1,10 +1,10 @@
-// Two review points on the on/off trials: the code index and lesson recall readers do not use the shared trial rules yet, so they cannot
+// Two review points on the on/off trials: the code index reader does not use the shared trial rules yet, so it cannot
 // give a verdict; and the normal group needs the same minimum as the held-out group, counted from projects that have both groups.
 // Synthetic sessions only.
 import './helpers.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { holdoutEstimates, codeIndexReader, lessonRecallReader } from '../scripts/lib/feature-ledger-lib.mjs';
+import { holdoutEstimates, codeIndexReader } from '../scripts/lib/feature-ledger-lib.mjs';
 
 const MIN = 6e4;
 const AT = Date.parse('2026-12-10T12:00:00Z');
@@ -21,13 +21,11 @@ function ciSample(feature, n = 30) {
     for (const arm of ['holdout', 'control']) {
       const sid = `${arm}-${i}`; sessions.set(sid, sess(PROJ[i % 4], 100));
       const chars = (arm === 'holdout' ? 1200 : 2400) + (i % 3);
-      calls[sid] = feature === 'code_index'
-        ? [{ t: AT + MIN, k: 'g', c: chars }]
-        : Array.from({ length: (arm === 'holdout' ? 1 : 101) + (i % 3) }, (_, j) => ({ t: AT + MIN + j, k: 'e', f: 'a.js', c: 0 }));
+      calls[sid] = [{ t: AT + MIN, k: 'g', c: chars }];
       rows.push(row(sid, feature, arm));
     }
   }
-  return { scan: { sessions, calls, injections: [], meanMainCall: 10, meanSubCall: 2 }, telemetry: { holdout: rows, codeIndex: feature === 'code_index' ? [] : [{ action: 'recall', path: 'a.js', lessons: 1 }], bashExit: [] } };
+  return { scan: { sessions, calls, injections: [], meanMainCall: 10, meanSubCall: 2 }, telemetry: { holdout: rows, codeIndex: [], bashExit: [] } };
 }
 
 test('point 1: the code index reader cannot give a verdict until it uses the shared trial rules', () => {
@@ -36,14 +34,6 @@ test('point 1: the code index reader cannot give a verdict until it uses the sha
   assert.equal(r.status, 'cant-tell', 'a clear, tight difference used to read proven');
   assert.equal(r.mature, false);
   assert.match(r.reason, /can't tell: this trial does not yet count sessions from their assignment/);
-});
-
-test('point 1: the lesson recall reader cannot give a verdict until it uses the shared trial rules', () => {
-  const r = lessonRecallReader(ciSample('lesson_recall'));
-  assert.equal(r.treated_n, 30); assert.equal(r.control_n, 30);
-  assert.equal(r.status, 'cant-tell');
-  assert.equal(r.mature, false);
-  assert.match(r.reason, /can't tell/);
 });
 
 // 30 held-out sessions, `nC` normal ones, both in projects p1 and p2; the held-out arm uses clearly less.

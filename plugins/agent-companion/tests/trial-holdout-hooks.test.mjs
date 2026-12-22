@@ -326,15 +326,15 @@ test('knowledge_check (hooks/standing-rules.mjs): a control session asking how t
   } finally { fx.cleanup(); }
 });
 
-// ---- code_index and lesson_recall: hooks/code-store.mjs, hooks/subagent-context.mjs, hooks/lesson-recall.mjs, spawn-guard ----
-// Both are off in the shipped config; an operator who turns them on explicitly lists them in holdout_override_explicit to join the trial.
+// ---- code_index: hooks/code-store.mjs, hooks/subagent-context.mjs, spawn-guard ----
+// It is off in the shipped config; an operator who turns it on explicitly lists it in holdout_override_explicit to join the trial.
 const FILE_LINES = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
 const INDEX_ENV = (fx) => ({
   ...ENV, CLAUDE_PLUGIN_OPTION_CODE_STORE: 'true', CLAUDE_PLUGIN_OPTION_CODE_INDEX: 'true', CLAUDE_PLUGIN_OPTION_CODE_INDEX_PROJECTS: 'demo',
-  CLAUDE_PLUGIN_OPTION_LESSON_RECALL: 'true', CLAUDE_PLUGIN_OPTION_HOLDOUT_OVERRIDE_EXPLICIT: 'code_index,lesson_recall',
+  CLAUDE_PLUGIN_OPTION_HOLDOUT_OVERRIDE_EXPLICIT: 'code_index',
   AC_CODE_INDEX_KICK_LOG: join(fx.dir, 'kicks.log'), // the seam: a kick is logged, no process starts
 });
-// A repo folder 'demo' with one source file, a symbol and a lesson anchored to it, in a throwaway code.db.
+// A repo folder 'demo' with one source file, a symbol, in a throwaway code.db.
 function indexFixture(fx) {
   const root = join(fx.dir, 'demo');
   mkdirSync(join(root, '.git'), { recursive: true });
@@ -349,8 +349,6 @@ function indexFixture(fx) {
   db.prepare('INSERT INTO view_file(view_id, path, content_id, size) VALUES(?,?,?,?)').run(vid, 'src/a.js', cid, 100);
   db.prepare('INSERT INTO symbol(content_id, ord, parent_ord, name_id, qual, kind, sig, sig_hash, body_hash, start_line, end_line) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
     .run(cid, 0, null, internName(db, 'fetchWidget'), 'fetchWidget', 'function', 'fetchWidget()', 'h1', 'h2', 1, 20);
-  db.prepare('INSERT INTO anchor(memory, idx, origin, repo_key, path, symbol, kind, rev, status) VALUES(?,?,?,?,?,?,?,?,?)')
-    .run('lesson-widget', 0, 'frontmatter', 'o/demo', 'src/a.js', null, 'file', null, 'path-only');
   closeDb(db);
   return root;
 }
@@ -386,24 +384,3 @@ test('code_index (code-store session line, Grep definitions, spawn line): a cont
   } finally { fx2.cleanup(); }
 });
 
-test('lesson_recall (hooks/lesson-recall.mjs): a control session gets the anchored lesson and a row, a held-out one gets nothing and no state', () => {
-  const edit = (sid, root) => ({ session_id: sid, agent_id: 'ag1', hook_event_name: 'PreToolUse', tool_name: 'Edit', cwd: root,
-    tool_input: { file_path: join(root, 'src', 'a.js'), old_string: 'line 6', new_string: 'x' } });
-  const fx = makeFixture();
-  try {
-    const root = indexFixture(fx);
-    const ctl = runHook('hooks/lesson-recall.mjs', edit(sidFor('lesson_recall', false), root), { env: INDEX_ENV(fx) });
-    assert.match(ctl.json?.hookSpecificOutput?.additionalContext || '', /^\[lesson-recall\] Lessons anchored to src\/a\.js:[\s\S]*lesson-widget/);
-    assert.equal(indexRows(fx, 'lesson_recall').length, 1);
-    assert.equal(readdirSync(join(indexDir(), 'agents')).length, 1, 'the per-agent state it keeps');
-  } finally { fx.cleanup(); }
-  const fx2 = makeFixture();
-  try {
-    const root = indexFixture(fx2);
-    const held = runHook('hooks/lesson-recall.mjs', edit(sidFor('lesson_recall', true), root), { env: INDEX_ENV(fx2) });
-    assert.equal(held.status, 0);
-    assert.equal(held.stdout.trim(), '');
-    assert.deepEqual(indexRows(fx2, 'lesson_recall'), []);
-    assert.equal(existsSync(join(indexDir(), 'agents')), false, 'no per-agent state written');
-  } finally { fx2.cleanup(); }
-});

@@ -161,7 +161,7 @@
       "type": "string",
       "title": "Features eligible for holdout",
       "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. The shipped default lists every feature that carries a holdout mode; features without one in the registry are ignored.",
-      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall"
+      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index"
     },
     "holdout_override_explicit": {
       "type": "string",
@@ -1492,7 +1492,7 @@
     "code_store": {
       "type": "boolean",
       "title": "Code store: keep a local index database",
-      "description": "Infrastructure for code_index and lesson_recall (never held out, injects no text). On: a session start under code_store_roots keeps a local SQLite store of the repos' definitions and text, built in a hidden, detached, single-flight background run through the machine resource queue, under the plugin's state directory and never inside a repo. Off (default): no store, no work. Disk and CPU use are reported by `code-index.mjs stats`.",
+      "description": "Infrastructure for code_index (never held out, injects no text). On: a session start under code_store_roots keeps a local SQLite store of the repos' definitions and text, built in a hidden, detached, single-flight background run through the machine resource queue, under the plugin's state directory and never inside a repo. Off (default): no store, no work. Disk and CPU use are reported by `code-index.mjs stats`.",
       "default": false
     },
     "code_store_roots": {
@@ -1541,12 +1541,6 @@
       "type": "boolean",
       "title": "Code index: narrow whole-file Reads",
       "description": "Only used while code_index is on. On: a whole-file Read of a large source file may be narrowed to the symbol the session was searching for. Off (default): Reads are untouched.",
-      "default": false
-    },
-    "lesson_recall": {
-      "type": "boolean",
-      "title": "Lesson recall: lessons for the file being edited",
-      "description": "Opt-in. On: before an Edit or Write on a file that has memory lessons anchored to it (see `code-index.mjs anchor`), the lessons are added as context, once per file per agent per session, at most 600 characters. Needs code_store. Off (default): zero work and zero output. Eligible for holdout (holdout_features) so the feature ledger can measure rework on anchored files.",
       "default": false
     }
   },
