@@ -13,8 +13,8 @@ import { windowSpecFor } from '../scripts/lib/cache-advisor.mjs';
 const read = (...p) => readFileSync(join(PLUGIN_ROOT, ...p), 'utf8');
 const tiers = JSON.parse(read('config', 'model-tiers.json'));
 
-test('tier ids: sonnet resolves to Sonnet 5.5, haiku to Haiku 5.5', () => {
-  assert.equal(tiers.tiers.sonnet.resolvesTo.modelId, 'claude-sonnet-5-5');
+test('tier ids: sonnet resolves to Sonnet 5.6, haiku to Haiku 5.5', () => {
+  assert.equal(tiers.tiers.sonnet.resolvesTo.modelId, 'claude-sonnet-5-6');
   assert.equal(tiers.tiers.haiku.resolvesTo.modelId, 'claude-haiku-5-5');
 });
 

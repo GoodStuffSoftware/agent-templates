@@ -3,17 +3,18 @@
   "environment": {
     "kind": "local-measurement",
     "describes": "One developer's Windows 11 workstation with 64 GB of RAM; Claude Code desktop app and CLI on the highest individual subscription tier; several long-running lead sessions at once, each spawning helper agents, across a handful of app projects (web apps, an Android build with an emulator, Playwright end-to-end tests, Firebase tooling). The routing choices are that operator's decisions on that mix of work.",
-    "measured": "Operator-local live study 2026-09-27 (spawns of 2026-09-21 to 2026-09-27); operator decisions dated 2026-10-13 and 2026-10-17 (each entry carries its own date); Fable 5.2 pricing and reference rows 2026-11-27; file updated 2026-11-27.",
+    "measured": "Operator-local live study 2026-09-27 (spawns of 2026-09-21 to 2026-09-27); operator decisions dated 2026-10-13 and 2026-10-17 (each entry carries its own date); Fable 5.2 pricing and reference rows 2026-11-27; Opus 5.6 and Sonnet 5.6 tiers 2026-12-22; file updated 2026-12-22.",
     "method": "Per entry, in its reason and evidence fields: transcript reports and observed spawn verdicts. No single script produces the table.",
     "remeasure": "By hand today: /ac routing set|unset|show|why|rollback writes config/routing-profile.json in your state folder; or override config/model-tiers.json there; scripts/transcript-report.mjs and the model-benchmark skill give you your own numbers. See docs/DEFAULTS-ENVIRONMENT.md."
   },
-  "updated": "2026-11-27",
+  "updated": "2026-12-22",
   "note": "The routing table as DATA, not code. A table compiled into the guards goes stale the moment a lineup changes, and it goes stale silently: the guards keep running and simply stop classifying correctly. Override without waiting for a release by writing a file of this shape to ~/.claude/agent-companion/state/model-tiers.json (a legacy copy at $CLAUDE_PLUGIN_DATA/model-tiers.json is still honoured as a fallback); it merges by key, so you can change one model, one effort, or one weight row without restating the rest.",
   "aliasResolution": {
-    "asOf": "2026-09-23",
+    "asOf": "2026-12-22",
     "minClaudeCodeVersion": "2.1.280",
+    "currentGenerationFrom": "2.1.354",
     "source": "https://code.claude.com/docs/en/model-config",
-    "note": "Below v2.1.280, `opus` resolved to Opus 5 instead of Opus 5.5 on the Anthropic API. Every `resolvesTo` block below is only correct on v2.1.280+. Aliases cannot be pinned: they always track the provider's current recommended version; pin with a full model id (e.g. claude-opus-5-5) or an ANTHROPIC_DEFAULT_*_MODEL env var instead."
+    "note": "Below v2.1.280, `opus` resolved to Opus 5 instead of Opus 5.5 on the Anthropic API. From v2.1.354 `opus` and `sonnet` resolve to Opus 5.6 and Sonnet 5.6; v2.1.280 up to v2.1.353 resolve to 5.5, which the data now lists as the previous generation (the file cannot key resolvesTo by harness version, so a session on those builds shows as a stale generation). Every `resolvesTo` block below is only correct on v2.1.354+. Aliases cannot be pinned: they always track the provider's current recommended version; pin with a full model id (e.g. claude-opus-5-6) or an ANTHROPIC_DEFAULT_*_MODEL env var instead."
   },
   "tiers": {
     "haiku": {
@@ -58,13 +59,13 @@
       ],
       "note": "bounded edits, short scripts, multi-file work",
       "resolvesTo": {
-        "modelId": "claude-sonnet-5-5",
-        "displayName": "Sonnet 5.5",
+        "modelId": "claude-sonnet-5-6",
+        "displayName": "Sonnet 5.6",
         "pricing": { "inputPerMTok": 2, "outputPerMTok": 10, "cacheHitPerMTok": 0.10, "currency": "USD" },
         "contextTokens": 1000000,
         "maxOutputTokens": 128000,
         "effortSupport": true,
-        "defaultEffort": "high",
+        "defaultEffort": "medium",
         "thinking": "adaptive (can disable)"
       }
     },
@@ -81,8 +82,8 @@
       ],
       "note": "architecture, novel debugging",
       "resolvesTo": {
-        "modelId": "claude-opus-5-5",
-        "displayName": "Opus 5.5",
+        "modelId": "claude-opus-5-6",
+        "displayName": "Opus 5.6",
         "pricing": { "inputPerMTok": 4, "outputPerMTok": 20, "cacheHitPerMTok": 0.20, "currency": "USD" },
         "contextTokens": 1000000,
         "maxOutputTokens": 128000,
@@ -145,8 +146,20 @@
     }
   },
   "referenceModels": {
+    "opus-5-5": {
+      "match": "claude-opus-5-5(?!\\d)",
+      "displayName": "Opus 5.5",
+      "routable": false,
+      "pricing": { "inputPerMTok": 4, "outputPerMTok": 20, "cacheHitPerMTok": 0.20, "currency": "USD" },
+      "contextTokens": 1000000,
+      "maxOutputTokens": 128000,
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "defaultEffort": "medium",
+      "thinking": "adaptive, always on, cannot disable",
+      "note": "Superseded by Opus 5.6, which the `opus` alias resolves to on Claude Code 2.1.354 and later. Same price as 5.6. The alias resolved here on 2.1.280 up to 2.1.353. Name the alias `opus` instead of this id."
+    },
     "opus-5": {
-      "match": "claude-opus-5(?!-5)",
+      "match": "claude-opus-5(?!-\\d(?!\\d))",
       "displayName": "Opus 5",
       "routable": false,
       "pricing": { "inputPerMTok": 5, "outputPerMTok": 25, "cacheHitPerMTok": 0.50, "currency": "USD" },
@@ -155,7 +168,7 @@
       "efforts": ["low", "medium", "high", "xhigh", "max"],
       "defaultEffort": "high",
       "thinking": "adaptive by default (unlike 4.8/4.7); can disable only at <= high, 400 error at xhigh/max",
-      "note": "Superseded by Opus 5.5. The `opus` alias resolved here on Claude Code < v2.1.280, kept as a reference entry so an agent definition pinned to the dated id (not the alias) still classifies correctly and its effort is validated against what THIS model actually supports, not the current `opus` tier's list."
+      "note": "Superseded by Opus 5.5, then Opus 5.6. The `opus` alias resolved here on Claude Code < v2.1.280, kept as a reference entry so an agent definition pinned to the dated id (not the alias) still classifies correctly and its effort is validated against what THIS model actually supports, not the current `opus` tier's list."
     },
     "fable-5": {
       "match": "claude-fable-5(?!-\\d(?!\\d))",
@@ -229,8 +242,20 @@
       "thinking": "adaptive recommended (medium recommended default in practice); budget_tokens still functional",
       "note": "NO xhigh, same as opus-4-6: validated against this list, not the current sonnet tier's (which does have xhigh)."
     },
+    "sonnet-5-5": {
+      "match": "claude-sonnet-5-5(?!\\d)",
+      "displayName": "Sonnet 5.5",
+      "routable": false,
+      "pricing": { "inputPerMTok": 2, "outputPerMTok": 10, "cacheHitPerMTok": 0.10, "currency": "USD" },
+      "contextTokens": 1000000,
+      "maxOutputTokens": 128000,
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "defaultEffort": "high",
+      "thinking": "adaptive (can disable)",
+      "note": "Superseded by Sonnet 5.6, which the `sonnet` alias resolves to on Claude Code 2.1.354 and later. Same price as 5.6. The alias resolved here on 2.1.280 up to 2.1.353. Name the alias `sonnet` instead of this id."
+    },
     "sonnet-5": {
-      "match": "claude-sonnet-5(?!-5)",
+      "match": "claude-sonnet-5(?!-\\d(?!\\d))",
       "displayName": "Sonnet 5",
       "routable": false,
       "pricing": { "inputPerMTok": 2, "outputPerMTok": 10, "cacheHitPerMTok": 0.20, "currency": "USD" },
@@ -239,7 +264,7 @@
       "efforts": ["low", "medium", "high", "xhigh", "max"],
       "defaultEffort": "high",
       "thinking": "adaptive (can disable)",
-      "note": "Superseded by Sonnet 5.5, which the `sonnet` alias resolves to. Cache reads cost $0.20/MTok here against $0.10 on Sonnet 5.5, so a cloud routine or agent definition pinned to this id pays double on reads and never follows the alias. Name the alias `sonnet` instead of this id."
+      "note": "Superseded by Sonnet 5.5, then Sonnet 5.6 (which the `sonnet` alias resolves to). Cache reads cost $0.20/MTok here against $0.10 on Sonnet 5.5 and 5.6, so a cloud routine or agent definition pinned to this id pays double on reads and never follows the alias. Name the alias `sonnet` instead of this id."
     },
     "haiku-4-5": {
       "match": "claude-haiku-4-5",
