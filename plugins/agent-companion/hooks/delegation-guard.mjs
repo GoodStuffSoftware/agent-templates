@@ -18,7 +18,7 @@
 //   "warn"   (shipped default) at the threshold the guard lets the call go on
 //            (it is not the guard that stops it, if anything does), and the model
 //            gets a short reminder as additionalContext.
-//   "block"  at the threshold the call is denied with those instructions.
+//   "block"  at the threshold the call is denied with full instructions.
 // Either way the streak restarts at 0 when the guard fires, so a denied call
 // repeated once runs — the escape hatch for the one read a lead needs in
 // order to decide what to delegate. It is a speed bump per threshold calls,
