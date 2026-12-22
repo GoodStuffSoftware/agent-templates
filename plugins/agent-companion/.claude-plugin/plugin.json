@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.26",
+  "version": "0.36.27",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -10,7 +10,7 @@
     "delegation_guard": {
       "type": "string",
       "title": "Delegation guard",
-      "description": "What to do when the MAIN thread makes delegation_threshold execution-class calls in a row (Bash, PowerShell, Edit, Write, NotebookEdit, Read, Grep, Glob) with no Agent spawn or SendMessage in between. \"off\": nothing. \"warn\" (default): this guard does not stop the call, and the model is told to delegate, naming a ladder rung. \"block\": the call is denied with the same instructions; repeating it once runs it (the count restarts at every firing). Never counts or blocks a subagent's calls, and never blocks Agent, SendMessage, ToolSearch, AskUserQuestion, TaskStop or any mcp__ tool. Legacy boolean values: true reads as \"warn\", false as \"off\"; \"none\" and \"disabled\" also read as \"off\". Which sessions count: delegation_guard_scope.",
+      "description": "What to do when the MAIN thread makes delegation_threshold execution-class calls in a row (Bash, PowerShell, Edit, Write, NotebookEdit, Read, Grep, Glob) with no Agent spawn or SendMessage in between. \"off\": nothing. \"warn\" (default): this guard does not stop the call, and the model is told to delegate, naming a ladder rung. \"block\": the call is denied with full instructions; repeating it once runs it (the count restarts at every firing). Never counts or blocks a subagent's calls, and never blocks Agent, SendMessage, ToolSearch, AskUserQuestion, TaskStop or any mcp__ tool. Legacy boolean values: true reads as \"warn\", false as \"off\"; \"none\" and \"disabled\" also read as \"off\". Which sessions count: delegation_guard_scope.",
       "default": "warn"
     },
     "delegation_guard_scope": {
@@ -892,7 +892,7 @@
     "git_brief": {
       "type": "boolean",
       "title": "Git brief",
-      "description": "Trial. At session start and at every subagent start, add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits) and name the refresh command (scripts/git-brief.mjs, with a landed subcommand), so agents stop running git status/fetch/rev-list by hand. Fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
+      "description": "Trial. At session start and at every subagent start, add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits), so agents stop running git status/fetch/rev-list by hand. The hook never fetches; scripts/git-brief.mjs (with a landed subcommand) fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
       "default": true
     },
     "pr_wait": {
@@ -1000,7 +1000,7 @@
     "scope_tripwire": {
       "type": "boolean",
       "title": "New-file tripwire",
-      "description": "Count the new files a helper creates that its brief does not name (the brief is the first user message of the helper's transcript; its requested output, its detail or handoff file and its scratchpad never count). A lookup, research, survey, explore or verify helper is denied at the first one (\"Your brief asks for no new files: report the proposal instead.\"); a writer gets one note at the third and is denied from the fourth (\"Check in with the lead before building more beyond the brief.\"). The lead's own session is never counted. Off = no counting.",
+      "description": "Count the new files a helper creates that its brief does not name (the brief is the first user message of the helper's transcript; its requested output, its detail or handoff file and temporary files never count). A lookup, research, survey, explore or verify helper is denied at the first one (\"Your brief asks for no new files: report the proposal instead.\"); a writer gets one note at the third and is denied from the fourth (\"Check in with the lead before building more beyond the brief.\"). The lead's own session is never counted. Off = no counting.",
       "default": true
     },
     "scope_tripwire_lookup_deny": {
