@@ -60,3 +60,13 @@ test('an unlisted minor such as 5.7 is unpriced, never priced as the base model'
     assert.equal(priceUsage({ input: 1000, output: 1000 }, id), null, id);
   }
 });
+
+test('5.6 ids have their own compaction window row (1M, compacting at 967K)', async () => {
+  const { windowSpecFor } = await import('../scripts/lib/cache-advisor.mjs');
+  for (const [id, alias] of [['claude-opus-5-6', 'opus-5-6'], ['claude-sonnet-5-6', 'sonnet-5-6']]) {
+    const w = windowSpecFor(id);
+    assert.equal(w.alias, alias, id);
+    assert.equal(w.known, true, id);
+    assert.deepEqual([w.contextWindow, w.defaultCompactAt], [1000000, 967000], id);
+  }
+});
