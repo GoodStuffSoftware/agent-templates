@@ -247,7 +247,7 @@ function cleanVsExpired(env, pollute, brief = BRIEF) {
 }
 
 test('verdict: an expired long-run counter does not push a new call to the 150-call marker', () => {
-  const [clean, dirty] = cleanVsExpired({ CLAUDE_PLUGIN_OPTION_STEP_BUDGET: 'false' }, (fx) => expireFile(join(sdir(fx, 'long-runs'), `${AGENT}.cnt`), '.'.repeat(149)), 'TYPE: bounded-feature\nbuild it');
+  const [clean, dirty] = cleanVsExpired({}, (fx) => expireFile(join(sdir(fx, 'long-runs'), `${AGENT}.cnt`), '.'.repeat(149)), 'TYPE: bounded-feature\nbuild it');
   assert.equal(clean.cnt, 1);
   assert.equal(dirty.cnt, 1, 'the expired counter was not counted on');
   assert.deepEqual(dirty, clean);
@@ -389,8 +389,8 @@ function sequence({ env = {}, brief = BRIEF, calls, seed = {} }) {
 
 const SEQUENCES = {
   allowance: () => sequence({ calls: 4 }),
-  plain: () => sequence({ env: { CLAUDE_PLUGIN_OPTION_STEP_BUDGET: 'false' }, brief: 'TYPE: bounded-feature\nbuild it', calls: 3 }),
-  marker: () => sequence({ env: { CLAUDE_PLUGIN_OPTION_STEP_BUDGET: 'false' }, brief: 'TYPE: bounded-feature\nbuild it', calls: 4, seed: { 'long-runs': { 'AGENT.cnt': '.'.repeat(148) } } }),
+  plain: () => sequence({ brief: 'TYPE: bounded-feature\nbuild it', calls: 3 }),
+  marker: () => sequence({ brief: 'TYPE: bounded-feature\nbuild it', calls: 4, seed: { 'long-runs': { 'AGENT.cnt': '.'.repeat(148) } } }),
 };
 
 const hookJson = (o) => JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...o } });
