@@ -26,7 +26,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { stateDir, readJson, writeJsonAtomic, canonicalTaskType } from './context.mjs';
 import { readWorkers, agentNames, claimOnce } from './advisory-b.mjs';
-import { briefStepInfo } from './step-budget.mjs';
+import { briefStepInfo } from './brief-read.mjs';
 import { readCacheState, armDelaySeconds, pingTiming, recordKeepWarm } from './prompt-cache.mjs';
 
 export const KEEP_WARM_DELAY_S = 3300; // 55 min: inside the 1 h cache window with a 5 min margin

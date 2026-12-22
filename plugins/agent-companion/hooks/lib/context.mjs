@@ -2641,7 +2641,7 @@ export function declaredOptions() {
   return [...declaredMap().values()].map((s) => ({ ...s }));
 }
 
-// Options that earlier versions declared and this one no longer does (their features were removed in 0.36.18; the code graph in 0.36.21). A
+// Options that earlier versions declared and this one no longer does (their features were removed in 0.36.18; the code graph in 0.36.21; the worker step limit and lesson recall in 0.36.27). A
 // settings home file or a pluginConfigs entry that still holds one is accepted without a problem and without effect;
 // the settings tool says the option was removed when someone sets it, and can unset it.
 export const RETIRED_OPTIONS = Object.freeze([
@@ -2672,6 +2672,13 @@ export const RETIRED_OPTIONS = Object.freeze([
   'catchup_note',
   'read_budget',
   'read_budget_lines',
+  'step_budget',
+  'step_budget_warn',
+  'step_budget_stop',
+  'step_budget_lookup_warn',
+  'step_budget_lookup_stop',
+  'step_budget_deny',
+  'step_budget_compaction_stop',
 ]);
 export function isRetiredOption(key) { return RETIRED_OPTIONS.includes(key); }
 

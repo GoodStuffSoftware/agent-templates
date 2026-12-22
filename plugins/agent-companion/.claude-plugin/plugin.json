@@ -1465,12 +1465,6 @@
       "description": "Comma-separated agent types (with or without the plugin prefix, for example \"ac-haiku,my-agent\") that the handoff limits never touch: no notice, no repeat, no deny. Empty by default.",
       "default": ""
     },
-    "step_budget": {
-      "type": "boolean",
-      "title": "Helper step budget",
-      "description": "On (default): the same PreToolUse hook that runs inside each subagent counts the subagent's own tool calls. Since 0.31.50 this is not a cap: a brief with no 'BUDGET: <n>' line gets no step note at all, and a brief with one (10 to 9999, optionally followed by calls, tool calls, steps or turns) gets ONE checkpoint note when it reaches n steps, worded as a progress marker (not a cap, nothing will interrupt the run). A worker hears about its length only from the long-run line at 150 steps, and the lead is told at each long-run mark (150, then every 100); nothing is ever denied. step_budget_deny is the only switch that brings the cap back: with it on, the warning and stop lines apply (80 and 120, or 40 and 60 for TYPE lookup, research, survey, explore and verify; a 'BUDGET: <n>' line replaces the stop with the warning at 80% of it), the subagent is told once at the warning line, every call past the stop line is DENIED except writing a report or detail file (Write or Edit of a .md, .txt, .json or .csv file whose name says report, detail, handoff, review, summary, findings, analysis, verdict or notes) with the reason 'Step budget reached: write your report now and stop.', and a subagent whose context compacts step_budget_compaction_stop times (default 3) is stopped the same way. The lead's own session is never counted. Off = no counting and no checkpoint note.",
-      "default": true
-    },
     "plan_allowance": {
       "type": "boolean",
       "title": "Percent allowance note (BUDGET: N%)",
@@ -1482,42 +1476,6 @@
       "title": "Percent allowance: notice at this percent used (and at 100%)",
       "description": "Default 80. When a subagent with a 'BUDGET: <n>%' allowance has spent this percent of it (its own transcript plus the agents it spawned; other agents never count), the PreToolUse hook adds ONE notice at its next tool call, and a second at 100%, once per threshold per agent. The notice tells it to send whoever briefed it ONE short status (what is done, what is left, how much more it needs; a subagent by SendMessage to main) and keep going. Nothing is denied or stopped. Read incrementally from a per-agent offset, so a call costs a state-file read and the new bytes only. 0 = no notices (and the first-call note then says nothing will warn it). 100 or more = the 100% notice only. Needs plan_allowance on.",
       "default": 80
-    },
-    "step_budget_warn": {
-      "type": "number",
-      "title": "Helper step budget: warning at (writers and other types)",
-      "description": "Only used while step_budget_deny is on. Tool calls after which a subagent whose TYPE is not a lookup type (and has no BUDGET line) is told once to wrap up. 9 in 10 helpers finish under 80 calls. 0 = no warning. With step_budget_deny off (default) nothing is sent at this line.",
-      "default": 80
-    },
-    "step_budget_stop": {
-      "type": "number",
-      "title": "Helper step budget: stop at (writers and other types)",
-      "description": "Only used while step_budget_deny is on. Tool calls a subagent whose TYPE is not a lookup type (and has no BUDGET line) may make before every further call is denied except writing a report or detail file. 99 in 100 helpers finish under 120 calls. 0 = no stop line for this class. With step_budget_deny off (default) the subagent is told nothing at this value.",
-      "default": 120
-    },
-    "step_budget_lookup_warn": {
-      "type": "number",
-      "title": "Helper step budget: warning at (lookup types)",
-      "description": "Only used while step_budget_deny is on. Tool calls after which a subagent whose TYPE is lookup, research, survey, explore or verify (and has no BUDGET line) is told once to wrap up. 0 = no warning. With step_budget_deny off (default) nothing is sent at this line.",
-      "default": 40
-    },
-    "step_budget_lookup_stop": {
-      "type": "number",
-      "title": "Helper step budget: stop at (lookup types)",
-      "description": "Only used while step_budget_deny is on. Tool calls a subagent whose TYPE is lookup, research, survey, explore or verify (and has no BUDGET line) may make before every further call is denied except writing a report or detail file. 0 = no stop line for this class. With step_budget_deny off (default) the subagent is told nothing at this value.",
-      "default": 60
-    },
-    "step_budget_deny": {
-      "type": "boolean",
-      "title": "Helper step budget: deny past the stop (opt-in)",
-      "description": "Off (default): step notes are not a cap. A brief with no BUDGET line gets no step note, a brief with one gets a single checkpoint note, the long-run line at 150 steps is a progress marker (the lead is told too), and nothing is ever denied. On: the only switch that brings the cap back. The warning at 80% of the stop applies, and every call past the stop line (and past step_budget_compaction_stop compactions) is denied except writing a report or detail file. The numeric step_budget_warn, _stop, _lookup_warn and _lookup_stop options are used only while this is on. Needs step_budget on.",
-      "default": false
-    },
-    "step_budget_compaction_stop": {
-      "type": "number",
-      "title": "Helper step budget: stop at this many compactions",
-      "description": "With step_budget_deny on, a subagent whose context has compacted this many times is stopped like the step stop: every further call except writing its report or detail file is denied, and the stop stays on. Default 3 (a whole number): at the 183000 subagent compaction window that is about the work volume the old 2-compaction stop allowed at the 250000 window. 0 = no compaction stop. Only used while step_budget and step_budget_deny are on.",
-      "default": 3
     },
     "usage_analysis": {
       "type": "boolean",

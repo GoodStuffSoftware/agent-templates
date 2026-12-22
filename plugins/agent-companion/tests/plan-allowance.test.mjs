@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { makeFixture, runHook } from './helpers.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
 import { briefAllowancePct, splitBudget } from '../hooks/lib/brief-directives.mjs';
-import { briefStepInfo, briefAllowanceOnly, capsFor, checkpointText } from '../hooks/lib/step-budget.mjs';
+import { briefStepInfo, briefAllowanceOnly } from '../hooks/lib/brief-read.mjs';
 import {
   allowanceNoteText, allowanceNoticeText, allowanceWatch, perCallPct, perCallTokens, allowanceTokens, fmtTokens, requestUnits, rungOf,
   unitsPerPercent, planWeights, modelWeight, agentSpend, transcriptSpend, allowanceFile, NOTE_MAX_CHARS, _resetPlanWeightsForTests,
@@ -45,12 +45,11 @@ test('parsing: the percent form, the number form, and a line with both', () => {
   assert.deepEqual(splitBudget(' 60 calls'), { pct: null, stepRest: ' 60 calls' });
 });
 
-test('the percent form never becomes a step budget; the number form is unchanged', () => {
+test('the percent form never becomes a step count; the number form is unchanged', () => {
   // percent alone, however large the number: no step budget
   for (const b of ['BUDGET: 3%', 'BUDGET: 30%', 'BUDGET: 50%', 'BUDGET: 100%', 'BUDGET: 0.5%', 'BUDGET: 3% of the weekly limit']) {
     const info = briefStepInfo(`TYPE: integration\n${b}\nbuild it`);
     assert.equal(info.budget, null, b);
-    assert.equal(capsFor(info).kind, 'writer', b);
   }
   // both on one line: the step value is read as before
   assert.deepEqual(briefStepInfo('BUDGET: 3%, 60 calls'), { type: null, budget: 60 });
@@ -59,7 +58,6 @@ test('the percent form never becomes a step budget; the number form is unchanged
   assert.deepEqual(briefStepInfo('BUDGET: 3%, 5 calls'), { type: null, budget: 5 });
   assert.deepEqual(briefStepInfo('BUDGET: 3%, 5'), { type: null, budget: 5 });
   assert.deepEqual(briefStepInfo('BUDGET: 5 steps / 3%'), { type: null, budget: 5 });
-  assert.deepEqual(capsFor(briefStepInfo('BUDGET: 3%, 5 calls')), { warn: 4, stop: 5, kind: 'brief' });
   assert.equal(briefAllowanceOnly('BUDGET: 3%, 5 calls'), false);
   assert.equal(briefAllowancePct('BUDGET: 3%, 5 calls'), 3);
   assert.equal(briefAllowanceOnly('BUDGET: 3%, 0 calls'), true); // zero is no budget
@@ -73,7 +71,6 @@ test('the percent form never becomes a step budget; the number form is unchanged
   assert.deepEqual(briefStepInfo('BUDGET: 5'), { type: null, budget: null }); // under the minimum
   assert.deepEqual(briefStepInfo('BUDGET: 1,000 tool calls'), { type: null, budget: null });
   assert.deepEqual(briefStepInfo('BUDGET: 2.5 hours'), { type: null, budget: null });
-  assert.deepEqual(capsFor({ type: 'research', budget: 150 }), { warn: 120, stop: 150, kind: 'brief' });
 });
 
 // --- data and conversion -------------------------------------------------------------------------------------------
@@ -269,7 +266,7 @@ test('hook: BUDGET: 3% gives ONE note at the first call, with the agent id and t
   } finally { fx.cleanup(); }
 });
 
-test('hook: no note without a percent line; the number form gets no note and keeps its step budget', () => {
+test('hook: no note without a percent line; the number form gets no note', () => {
   const fx = makeFixture();
   try {
     const { lead } = layout(fx, [
@@ -280,21 +277,17 @@ test('hook: no note without a percent line; the number form gets no note and kee
     assert.equal(run(lead, 'allow-num').stdout.trim(), '');
     // the record is written once either way (the brief is read once) and holds no allowance
     assert.equal(JSON.parse(readFileSync(join(stateDir(), 'allowance', 'allow-none.json'), 'utf8')).pct, null);
-    // the step value of BUDGET: 60 still works: one checkpoint note at 60 (a progress marker, not a cap)
-    mkdirSync(join(stateDir(), 'step-budget'), { recursive: true });
-    writeFileSync(join(stateDir(), 'step-budget', 'allow-num.cnt'), '.'.repeat(59));
-    assert.equal(ctxText(run(lead, 'allow-num')), checkpointText(60));
   } finally { fx.cleanup(); }
 });
 
-test('hook: the percent form never denies, warns or nags, however many calls, even with the step deny on (empty output at calls 80, 121, 150 and 500)', () => {
+test('hook: the percent form never denies, warns or nags, however many calls, even with an old step_budget_deny setting (empty output at calls 80, 121, 150 and 500)', () => {
   const fx = makeFixture();
   try {
     const { lead } = layout(fx, [{ id: 'allow-big', text: user('TYPE: integration\nBUDGET: 90%\nbuild it') + turn('r1', 'claude-sonnet-5-5') }]);
     const first = run(lead, 'allow-big'); // the one allowance note
     assert.match(ctxText(first), /Allowance/);
     const dir = (d) => { mkdirSync(join(stateDir(), d), { recursive: true }); return join(stateDir(), d, 'allow-big.cnt'); };
-    const setCalls = (n) => { writeFileSync(dir('step-budget'), '.'.repeat(n - 1)); writeFileSync(dir('long-runs'), '.'.repeat(n - 1)); };
+    const setCalls = (n) => writeFileSync(dir('long-runs'), '.'.repeat(n - 1));
     for (const n of [80, 121, 150, 500]) {
       setCalls(n);
       for (const env of [{}, { CLAUDE_PLUGIN_OPTION_STEP_BUDGET_DENY: 'true' }]) {
@@ -303,17 +296,6 @@ test('hook: the percent form never denies, warns or nags, however many calls, ev
         assert.equal(denied(r), false);
       }
     }
-  } finally { fx.cleanup(); }
-});
-
-test('hook: BUDGET: 3%, 60 calls keeps its step budget (the number part is a budget as before)', () => {
-  const fx = makeFixture();
-  try {
-    const { lead } = layout(fx, [{ id: 'allow-both', text: user('TYPE: integration\nBUDGET: 3%, 60 calls\nbuild it') + turn('r1', 'claude-sonnet-5-5') }]);
-    run(lead, 'allow-both');
-    mkdirSync(join(stateDir(), 'step-budget'), { recursive: true });
-    writeFileSync(join(stateDir(), 'step-budget', 'allow-both.cnt'), '.'.repeat(59));
-    assert.equal(ctxText(run(lead, 'allow-both')), checkpointText(60));
   } finally { fx.cleanup(); }
 });
 
@@ -416,7 +398,7 @@ const addTurns = (fx, id, prefix, n, model, usage) => appendFileSync(join(fx.dir
 const NOTICE_80 = /You have used 80% of your 1% allowance\. Send whoever briefed you ONE short status \(what is done, what is left, how much more you need\), a subagent by SendMessage to "main", then keep going\. Nothing stops you\./;
 const NOTICE_100 = /You have used your whole 1% allowance\. Send whoever briefed you ONE short status/;
 
-test('notices: 80% once, 100% once, then nothing; they never deny, even with the step deny on', () => {
+test('notices: 80% once, 100% once, then nothing; they never deny, even with an old step_budget_deny setting', () => {
   const fx = makeFixture();
   try {
     const { lead } = layout(fx, [{ id: 'n-1', text: user('TYPE: integration\nBUDGET: 1%\nbuild it') + turn('first', 'claude-sonnet-5-5') }]);
@@ -640,21 +622,6 @@ test('notices: once the last notice has gone a call reads only the state file (n
     addTurns(fx, 'done-A', 'late', 5);
     assert.equal(run(lead, 'done-A').stdout.trim(), '');
     assert.equal(readFileSync(mf, 'utf8'), before, 'the state is unchanged: no read, no write');
-  } finally { fx.cleanup(); }
-});
-
-// --- the hook with a small step value beside a percent --------------------------------------------------------------
-
-test('hook: BUDGET: 3%, 5 calls keeps a 5-call step value (one checkpoint note at 5, no cap), and the allowance note too', () => {
-  const fx = makeFixture();
-  try {
-    const { lead } = layout(fx, [{ id: 'five', text: user('TYPE: integration\nBUDGET: 3%, 5 calls\nbuild it') + turn('r1', 'claude-sonnet-5-5') }]);
-    assert.match(ctxText(run(lead, 'five')), /^Allowance: 3%/); // call 1: the allowance note
-    for (const n of [2, 3, 4]) assert.equal(run(lead, 'five').stdout.trim(), '', `call ${n}`);
-    const fifth = run(lead, 'five');
-    assert.equal(ctxText(fifth), checkpointText(5), 'call 5: the checkpoint note');
-    assert.equal(denied(fifth), false, 'soft by default');
-    assert.equal(run(lead, 'five').stdout.trim(), '', 'once');
   } finally { fx.cleanup(); }
 });
 

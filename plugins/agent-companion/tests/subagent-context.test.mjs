@@ -134,16 +134,15 @@ test('compaction trigger: a compact_boundary just behind the agent says "you jus
     assert.doesNotMatch(ctxText(r), /split|handoff|Finish/, 'a compaction alone asks for no wrap-up');
     assert.equal(runHook('hooks/subagent-context.mjs', pre(lead)).stdout.trim(), '', 'same boundary: once');
 
-    // A second compaction is a second event; the stop (opt-in) is the third (step budget, hooks/lib/step-budget.mjs).
+    // A second compaction is a second event, and so is a third.
     appendFileSync(agentFile, turn('r3', 190000) + boundary('b-2', 'manual') + user('summary') + turn('r4', 25000));
     const second = runHook('hooks/subagent-context.mjs', pre(lead));
-    assert.equal(second.json.hookSpecificOutput.permissionDecision, undefined, 'two compactions no longer stop the helper');
+    assert.equal(second.json.hookSpecificOutput.permissionDecision, undefined, 'compactions never stop the helper');
     assert.match(ctxText(second), /You compacted; re-read only/);
     appendFileSync(agentFile, turn('r5', 190000) + boundary('b-3', 'auto') + user('summary') + turn('r6', 25000));
-    // The compaction stop denies only on the step_budget_deny opt-in (soft by default, 2026-11-01).
-    const third = runHook('hooks/subagent-context.mjs', pre(lead), { env: { CLAUDE_PLUGIN_OPTION_STEP_BUDGET_DENY: 'true' } });
-    assert.equal(third.json.hookSpecificOutput.permissionDecision, 'deny');
-    assert.match(third.json.hookSpecificOutput.permissionDecisionReason, /^Step budget reached/);
+    const third = runHook('hooks/subagent-context.mjs', pre(lead), { env: { CLAUDE_PLUGIN_OPTION_STEP_BUDGET_DENY: 'true' } }); // an old setting
+    assert.equal(third.json.hookSpecificOutput.permissionDecision, undefined);
+    assert.match(ctxText(third), /You compacted; re-read only/);
     const logged = rows();
     assert.deepEqual(logged.map((x) => x.kind), ['compaction', 'compaction', 'compaction']);
     assert.equal(logged[0].trigger, 'auto');
@@ -317,7 +316,6 @@ test('hooks.json: a PreToolUse entry with NO matcher runs the hook, the plugin d
   assert.doesNotMatch(subagentNoticeText(['size'], 110000, 'readonly', { transcript: '/w/agent-a1.jsonl' }), /transcript:/);
   assert.equal(subagentNoticeText(['compaction', 'size'], 110000), `[agent-companion] You just compacted. Context at 110K: finish the current step, ${HAND}`);
   assert.equal(subagentNoticeText(['compaction'], 110000), '[agent-companion] You compacted; re-read only what the next step needs and continue.');
-  assert.equal(cfg.userConfig.step_budget_compaction_stop.default, 3);
 });
 
 test('detect.mjs: budget_notices counts both notices over 24 hours (dispatch none), older rows excluded', () => {

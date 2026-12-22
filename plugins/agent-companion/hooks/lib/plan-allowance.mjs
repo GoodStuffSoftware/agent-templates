@@ -22,7 +22,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateRootPath, configFilePath, opt, classifyModel, appendLog } from './context.mjs';
 import { briefAllowancePct } from './brief-directives.mjs';
-import { readBrief } from './step-budget.mjs';
+import { readBrief } from './brief-read.mjs';
 import { usageOf, safe } from './runaway.mjs';
 import { claimOnce } from './subagent-context.mjs';
 import { currentAccount, configuredAccounts, accountLimitAt } from './account.mjs';

@@ -22,7 +22,6 @@ import { makeFixture, childEnv, PLUGIN_ROOT } from './helpers.mjs';
 import { schedulePruneContextState, pruneContextState } from '../hooks/lib/subagent-context.mjs';
 import { allowanceWatch, findAgentTranscript } from '../hooks/lib/plan-allowance.mjs';
 import { dropIfExpired, freshSize, freshExists, readFreshText, sweepDir, STATE_TTL_MS } from '../hooks/lib/state-ttl.mjs';
-import { pruneStepState, countCall as stepCount } from '../hooks/lib/step-budget.mjs';
 import { stepsSoFar } from '../hooks/lib/long-run.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
 
@@ -56,7 +55,7 @@ function freshStamp(fx) {
   writeFileSync(stampPath(fx), String(Date.now()));
 }
 
-const BRIEF = 'TYPE: integration\nBUDGET: 3%, 20 calls\nbuild it'; // counted by the long-run counter, the step budget and the allowance
+const BRIEF = 'TYPE: integration\nBUDGET: 3%, 20 calls\nbuild it'; // counted by the long-run counter and the allowance
 const user = (t) => `${JSON.stringify({ type: 'user', message: { role: 'user', content: t } })}\n`;
 const turn = (id) => `${JSON.stringify({
   type: 'assistant', requestId: id,
@@ -173,7 +172,7 @@ test('a stale stamp starts one detached, windowless child that sweeps the long-r
   } finally { fx.cleanup(); }
 });
 
-test('the child script expires state/step-budget files of every kind (it had no sweep before), prints nothing and creates no directory', () => {
+test('the child script expires what the removed step limit left in state/step-budget, prints nothing and creates no directory', () => {
   const fx = makeFixture();
   try {
     const dir = sdir(fx, 'step-budget');
@@ -192,21 +191,6 @@ test('the child script expires state/step-budget files of every kind (it had no 
     const out2 = execFileSync(process.execPath, [script], { env: childEnv({ AGENT_COMPANION_STATE_DIR: ghost }), windowsHide: true, encoding: 'utf8' });
     assert.equal(out2, '');
     assert.ok(!existsSync(ghost));
-  } finally { fx.cleanup(); }
-});
-
-test('pruneStepState removes only files past the TTL', () => {
-  const fx = makeFixture();
-  try {
-    const dir = sdir(fx, 'step-budget');
-    const [a] = seedExpired(fx, 'step-budget', 1, 'exp');
-    const keep = join(dir, 'fresh.cnt');
-    writeFileSync(keep, '.');
-    pruneStepState();
-    assert.ok(!existsSync(a));
-    assert.ok(existsSync(keep));
-    pruneStepState(Date.now() + STATE_TTL_MS + 60000); // a clock past the TTL expires the fresh one too
-    assert.ok(!existsSync(keep));
   } finally { fx.cleanup(); }
 });
 
@@ -234,19 +218,6 @@ test('state-ttl: an expired file reads as absent', () => {
     dropIfExpired(f);
     assert.ok(existsSync(f), 'and leaves a fresh one');
     sweepDir(join(fx.dir, 'nope')); // a missing directory is not an error
-  } finally { fx.cleanup(); }
-});
-
-test('an expired counter starts again at 1 (the step budget and the long-run marker)', () => {
-  const fx = makeFixture();
-  try {
-    for (const d of ['step-budget', 'long-runs']) {
-      mkdirSync(sdir(fx, d), { recursive: true });
-      expireFile(join(sdir(fx, d), `${AGENT}.cnt`), '.'.repeat(99));
-    }
-    assert.equal(stepCount(AGENT), 1);
-    assert.equal(stateDir(), join(fx.stateDir, 'state'));
-    assert.equal(stepsSoFar(AGENT), 0);
   } finally { fx.cleanup(); }
 });
 
@@ -283,11 +254,11 @@ test('verdict: an expired long-run counter does not push a new call to the 150-c
   assert.doesNotMatch(dirty.stdout, /progress marker/);
 });
 
-test('verdict: an expired step counter and an expired stop marker neither warn nor deny', () => {
+test('verdict: what the removed step limit left behind, fresh or expired, neither warns nor denies', () => {
   const env = { CLAUDE_PLUGIN_OPTION_STEP_BUDGET_DENY: 'true', CLAUDE_PLUGIN_OPTION_STEP_BUDGET_COMPACTION_STOP: '1' };
   const [clean, dirty] = cleanVsExpired(env, (fx) => {
-    expireFile(join(sdir(fx, 'step-budget'), `${AGENT}.cnt`), '.'.repeat(500)); // far past any stop
-    expireFile(join(sdir(fx, 'step-budget'), `${AGENT}.stop`), '');
+    writeFileSync(join(sdir(fx, 'step-budget'), `${AGENT}.cnt`), '.'.repeat(500)); // far past any old stop
+    writeFileSync(join(sdir(fx, 'step-budget'), `${AGENT}.stop`), '');
     expireFile(join(sdir(fx, 'step-budget'), `${AGENT}.cmp`), '.'.repeat(5));
   }, 'TYPE: bounded-feature\nbuild it');
   assert.doesNotMatch(clean.stdout, /deny/);
@@ -309,12 +280,12 @@ test('verdict: many expired files in every swept directory change nothing', () =
 test('the hook asks for the sweep on every subagent call and never runs one itself', () => {
   const src = readFileSync(join(PLUGIN_ROOT, 'hooks', 'subagent-context.mjs'), 'utf8');
   assert.match(src, /^\s*schedulePruneContextState\(\);/m, 'unconditional: the stamp decides');
-  for (const lib of ['long-run', 'plan-allowance', 'step-budget']) {
+  for (const lib of ['long-run', 'plan-allowance']) {
     const s = readFileSync(join(PLUGIN_ROOT, 'hooks', 'lib', `${lib}.mjs`), 'utf8');
-    assert.doesNotMatch(s.replace(/export function prune\w+State/, ''), /\bprune(LongRun|Allowance|Step)State\(/, `${lib}: no call to its own sweep`);
+    assert.doesNotMatch(s.replace(/export function prune\w+State/, ''), /\bprune(LongRun|Allowance)State\(/, `${lib}: no call to its own sweep`);
   }
   const child = readFileSync(join(PLUGIN_ROOT, 'hooks', 'lib', 'subagent-context-prune-run.mjs'), 'utf8');
-  for (const fn of ['pruneContextFiles', 'pruneLongRunState', 'pruneAllowanceState', 'pruneStepState']) assert.match(child, new RegExp(fn));
+  for (const fn of ['pruneContextFiles', 'pruneLongRunState', 'pruneAllowanceState', 'step-budget']) assert.match(child, new RegExp(fn));
 });
 
 // ---- the read rule reaches the allowance meter and the transcript lookup ----------------------------------------------------------------
@@ -418,25 +389,16 @@ function sequence({ env = {}, brief = BRIEF, calls, seed = {} }) {
 
 const SEQUENCES = {
   allowance: () => sequence({ calls: 4 }),
-  stepDeny: () => sequence({ env: { CLAUDE_PLUGIN_OPTION_STEP_BUDGET_DENY: 'true' }, brief: 'TYPE: bounded-feature\nBUDGET: 10\nbuild it', calls: 13 }),
   plain: () => sequence({ env: { CLAUDE_PLUGIN_OPTION_STEP_BUDGET: 'false' }, brief: 'TYPE: bounded-feature\nbuild it', calls: 3 }),
   marker: () => sequence({ env: { CLAUDE_PLUGIN_OPTION_STEP_BUDGET: 'false' }, brief: 'TYPE: bounded-feature\nbuild it', calls: 4, seed: { 'long-runs': { 'AGENT.cnt': '.'.repeat(148) } } }),
 };
 
 const hookJson = (o) => JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...o } });
-const STEP_DENY = hookJson({ permissionDecision: 'deny', permissionDecisionReason: 'Step budget reached: write your report now and stop.' });
 // calls: how many calls ran; says: the call index (from 0) -> exactly what stdout held. Every other call printed nothing; every call exited 0.
 const PINNED_0_36_11 = {
   allowance: {
     calls: 4,
     says: { 0: hookJson({ additionalContext: 'Allowance: 3% of the weekly limit (85.8 units), about 270 million tokens at sonnet/high\'s usual mix. Plan your work to fit. You get a notice at 80% and 100%; nothing stops you. Spend: node "<PLUGIN>/scripts/allowance.mjs" worker-sweep-test-1' }) },
-  },
-  stepDeny: {
-    calls: 13,
-    says: {
-      7: hookJson({ additionalContext: '[agent-companion] 8 of 10 steps used: finish, write your detail file, report what is left.' }),
-      10: STEP_DENY, 11: STEP_DENY, 12: STEP_DENY,
-    },
   },
   plain: { calls: 3, says: {} },
   marker: {

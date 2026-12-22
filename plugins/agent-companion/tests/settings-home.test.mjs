@@ -97,7 +97,7 @@ test('settings home: no file at all resolves exactly as before', () => {
     writePluginSettings({ delegation_guard: 'block' });
     assert.equal(existsSync(settingsHomePath()), false);
     assert.equal(opt('delegation_guard', 'warn'), 'block');
-    assert.equal(opt('step_budget', true), true);
+    assert.equal(opt('plan_allowance', true), true);
     assert.deepEqual(settingsHomeProblems(), []);
     assert.deepEqual(settingsHomeStatus(), { path: settingsHomePath(), exists: false, keys: [] });
   } finally { s.done(); }
@@ -109,8 +109,8 @@ const PARITY = [
   // [option key, value, fallback the reader passes]
   ['memory_vault', true, false],
   ['memory_vault', false, true],
-  ['step_budget', false, true],
-  ['step_budget', true, false],
+  ['plan_allowance', false, true],
+  ['plan_allowance', true, false],
   ['scope_tripwire_writer_deny', 7, 4],
   ['scope_tripwire_writer_deny', 0, 4],
   ['subagent_ceiling_tokens', 250000, 0],
@@ -194,13 +194,13 @@ test('settings home: an unknown key and a wrong-type value are ignored one by on
       delegation_threshold: '5', // number option given a string
       delegation_guard: 7, // string option given a number
       scout_suppress: ['a', 'b'], // array
-      step_budget: false, // fine
+      plan_allowance: false, // fine
       scope_tripwire_writer_deny: Number.MAX_SAFE_INTEGER, // fine
     });
     assert.equal(opt('memory_vault', false), true, 'fell through to settings.json');
     assert.equal(opt('delegation_threshold', 4), 9);
     assert.equal(opt('delegation_guard', 'warn'), 'block');
-    assert.equal(opt('step_budget', true), false, 'the valid entry applied');
+    assert.equal(opt('plan_allowance', true), false, 'the valid entry applied');
     assert.equal(opt('scope_tripwire_writer_deny', 4), Number.MAX_SAFE_INTEGER);
     const probs = settingsHomeProblems();
     assert.deepEqual(probs.map((p) => `${p.key}:${p.kind}`).sort(), [
@@ -223,11 +223,11 @@ test('settings home: an option of a removed feature is accepted without a proble
     }
     // a home file that still holds every removed option, next to a live one and a real typo
     const old = Object.fromEntries(RETIRED_OPTIONS.map((k) => [k, k === 'main_compact_floor_tokens' ? 400000 : true]));
-    writeHome({ ...old, step_budget: false, not_a_real_option: 1 });
-    assert.equal(opt('step_budget', true), false, 'the live entry still applies');
+    writeHome({ ...old, plan_allowance: false, not_a_real_option: 1 });
+    assert.equal(opt('plan_allowance', true), false, 'the live entry still applies');
     assert.deepEqual(settingsHomeProblems().map((p) => `${p.key}:${p.kind}`), ['not_a_real_option:unknown-key'], 'the removed options raise no problem; a typo still does');
     for (const k of RETIRED_OPTIONS) assert.equal(settingsHomeValue(k), undefined, `${k} is never read`);
-    assert.deepEqual(settingsHomeStatus().keys, ['step_budget']);
+    assert.deepEqual(settingsHomeStatus().keys, ['plan_allowance']);
   } finally { s.done(); }
 });
 
@@ -355,7 +355,7 @@ test('explainOption: names the source of the effective value, and the declared d
     assert.equal(user.source, 'settings.json');
     assert.equal(user.value, true);
     assert.equal(user.default, false);
-    const def = explainOption('step_budget');
+    const def = explainOption('plan_allowance');
     assert.equal(def.source, 'default');
     assert.equal(def.value, true);
     assert.equal(def.detail, null);

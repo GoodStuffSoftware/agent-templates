@@ -32,7 +32,7 @@ import {
 import { declaredHandoffPath } from './lib/handoff-final.mjs';
 import { handoffFileRow, HANDOFF_FILE_LOG } from './lib/handoff-file.mjs';
 import { noticeVariant } from './lib/subagent-context.mjs';
-import { readBrief } from './lib/step-budget.mjs';
+import { readBrief } from './lib/brief-read.mjs';
 import { existingAutoHandoff } from './lib/auto-handoff.mjs';
 import { payloadDeliverable } from './lib/handoff-append.mjs';
 import {

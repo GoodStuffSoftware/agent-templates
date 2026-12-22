@@ -77,8 +77,6 @@ export const REGISTRY = [
     cost: 'inject', saving: none('runaway sessions stopped'), benefit: null, proposed: 'merge:plan_allowance' },
   { id: 'notice_hold', class: T, options: ['notice_hold'], hooks: [], guards: [], cost: 'inject',
     saving: est('lead context not re-read for held paused-worker notices (cache-read price) minus the handed-over text. A notice about a paused worker that names a merge, a landing, a deploy, a release or a go-live is let through (reason landing-words), because such notices were acted on more often; it gives up 0.03% and 0.06% of a week of usage in the two recorded periods. The note the app sends when side sessions the lead started have ended a turn (<side-sessions-event>) is a different kind of message and is never held: the only harmless rule would have saved 0.06% and 0.13% of a week of usage in those periods, below the 0.3% that would justify it, and a broader rule also held notes the lead acted on.', 'notice_hold'), benefit: null },
-  { id: 'step_budget', class: T, options: ['step_budget*'], hooks: [], guards: ['step-budget'], cost: 'inject+deny',
-    saving: none('worker steps capped'), benefit: obs('workers stopped at the step budget') },
   { id: 'spawn_guard', class: T, options: ['spawn_telemetry', 'premium_*', 'type_line_required', 'project_*', 'opus_writer_policy', 'routing_profile'],
     hooks: ['spawn-guard.mjs', 'spawn-log.mjs', 'opus-code-edit.mjs'], guards: ['type-required', 'premium-cap', 'opus-code-edit', 'routing-autofix'],
     cost: 'inject+deny', saving: none('premium spawns avoided'), benefit: obs('spawns corrected or refused') },
@@ -227,6 +225,7 @@ export const RETIRED_FEATURES = [
   { id: 'memory_brief', since: '0.36.22', hooks: [] }, // no hook of its own: its spawn-brief memory line is found by the [agent-companion: memory text in feature-ledger-lib.mjs
   { id: 'session_signals', since: '0.36.22', hooks: ['session-delta.mjs'] }, // the catch-up note: its 'added since this session' and 'New flags: ' lines are found by their text in feature-ledger-lib.mjs
   { id: 'code_graph', since: '0.36.21', hooks: [] }, // no hook of its own: its nudge text is found by the [code-graph] marker in feature-ledger-lib.mjs
+  { id: 'step_budget', since: '0.36.27', hooks: [] }, // no hook of its own: its step notes are found by their text in feature-ledger-lib.mjs
 ];
 
 // The retired feature that ran a hook script, or null.
