@@ -11,7 +11,9 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 - **Opus 5.6 and Sonnet 5.6 are priced.** Opus 5.6 costs $4 in and $20 out, Sonnet 5.6 costs $2 in and $10 out, and cache reads on both are 0.05 of the input price, so cost reports no longer price them as Opus 5.5 or Sonnet 5.
 - **A model with no price row stays unpriced.** A version such as 5.7 is counted as unpriced until a row is added, and it never takes the price of an older model.
 - **The `opus` and `sonnet` aliases now point at 5.6.** Opus 5.6 and Sonnet 5.6 are the current generation, so a 5.6 run is not flagged as stale and a pinned 5.6 is not called superseded.
-- **5.5 is the previous generation.** A worker pinned to Opus 5.5 or Sonnet 5.5 is now reported as superseded, with a pointer to the alias; a session on a Claude Code older than 2.1.354 still resolves to 5.5 and shows as a stale generation.
+- **5.5 is the previous generation.** A worker pinned to Opus 5.5 or Sonnet 5.5 is now reported as superseded, with a pointer to the alias; a session on a Claude Code from 2.1.280 up to 2.1.353 still resolves to 5.5, which is the newest it offers, so that run is not flagged. A 5.5 run on 2.1.354 or later is flagged, and the note says it may be expected where a plan keeps 5.5 as its default.
+- **Compaction windows cover 5.6 and 5.5.** Both have their own 1M-token rows, and dated Opus 5 and Sonnet 5 ids keep their 1M window.
+- **Sonnet 5.6 thinking is always on.** The data now says so, matching the live docs, and the Fable warrant text names Opus 5.6 as the model to try first.
 - **Sonnet defaults to medium effort.** That is the Sonnet 5.6 default, taken from the models overview.
 - **API reviews run on 5.6.** The Opus and Sonnet review models follow the aliases, so reviews started through the API now use the 5.6 ids.
 

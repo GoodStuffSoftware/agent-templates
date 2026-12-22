@@ -12,12 +12,12 @@ import { telemetryDir, classifyReferenceModel, classifyModel } from '../hooks/li
 
 const tiers = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'config', 'model-tiers.json'), 'utf8'));
 
-async function runOne(model, version) {
+async function runOne(model, version, alias = 'opus') {
   const { dir, cleanup } = makeFixture();
   try {
     const now = new Date('2026-12-22T12:15:00.000Z');
     appendFileSync(join(telemetryDir(), 'spawns.jsonl'),
-      `${JSON.stringify({ v: 2, at: '2026-12-22T12:00:00.000Z', session_id: 's1', model: 'opus', model_definition: null })}\n`);
+      `${JSON.stringify({ v: 2, at: '2026-12-22T12:00:00.000Z', session_id: 's1', model: alias, model_definition: null })}\n`);
     const subDir = join(dir, 'proj', 's1', 'subagents');
     mkdirSync(subDir, { recursive: true });
     writeFileSync(join(subDir, 'agent-a.jsonl'), `${[
@@ -44,8 +44,8 @@ test('a 5.6 run is not flagged as a stale generation', async () => {
 });
 
 test('a 5.5 run on a build that never offered 5.6 is not flagged', async () => {
-  for (const [model, version] of [['claude-opus-5-5', '2.1.353'], ['claude-opus-5-5', '2.1.280'], ['claude-sonnet-5-5', '2.1.300']]) {
-    const r = await runOne(model, version);
+  for (const [model, version, alias] of [['claude-opus-5-5', '2.1.353', 'opus'], ['claude-opus-5-5', '2.1.280', 'opus'], ['claude-sonnet-5-5', '2.1.300', 'sonnet']]) {
+    const r = await runOne(model, version, alias);
     assert.equal(r.matched, 1, model + version);
     assert.deepEqual(r.mismatches, [], model + version);
   }
