@@ -3657,17 +3657,29 @@ export async function acquireResources(opts = {}) {
   }
 }
 
-/** A live lease by id (the re-entrancy token): its resources, or null. Reads only. */
+/**
+ * A live lease by id (the re-entrancy token): what it covers, or null. Reads only. Named resources also count the live
+ * leases up its `parent` chain (a job never waits for a name one of its own outer leases holds; the larger count wins,
+ * depth-capped like `ourCpu` so a cycle ends). Box units and RAM are the lease's own.
+ */
 export function inspectLease(id, opts = {}) {
   try {
     if (!/^[0-9a-f]{12}$/.test(String(id))) return null;
     const ctx = makeCtx({ ...opts, log: () => {}, registerExit: false });
-    const l = readState(ctx, { reclaim: false }).leases.find((x) => x.id === id);
+    const byId = new Map(readState(ctx, { reclaim: false }).leases.map((x) => [x.id, x]));
+    const l = byId.get(id);
     if (!l) return null;
+    const resources = { ...l.resources };
+    for (let up = l.parent, n = 0; up && n < 4; n += 1) {
+      const outer = byId.get(up);
+      if (!outer) break;
+      for (const [k, u] of Object.entries(outer.resources)) resources[k] = Math.max(resources[k] ?? 0, u);
+      up = outer.parent;
+    }
     // A bound lease lasts as long as its daemon. Its box and RAM cover another request only while the wrapper's own
     // command runs (no .done note, wrapper alive); after that it covers its named resources only.
     const commandEnded = l.boundPid > 0 && (existsSync(join(l.foreignDir || ctx.dir, `lease-${id}.done`)) || !(num(l.wrapperPid) > 0 && ctx.isAlive(num(l.wrapperPid))));
-    return { id: l.id, pid: l.pid, box: commandEnded ? 0 : l.units, resources: l.resources, ramMb: commandEnded ? 0 : l.ramMb, commandEnded };
+    return { id: l.id, pid: l.pid, box: commandEnded ? 0 : l.units, resources, ramMb: commandEnded ? 0 : l.ramMb, commandEnded };
   } catch { return null; }
 }
 
