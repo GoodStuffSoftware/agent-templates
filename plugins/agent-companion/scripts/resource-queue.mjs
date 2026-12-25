@@ -457,7 +457,9 @@ export async function runUnderQueue({
         nestedIn = !held.commandEnded; // left behind by a bound lease's ended command: what it takes now is an ordinary lease
         req = subtractHeld(request, held);
         if (!req) err(`resource-queue: ${wantsLine(request)} is already held by this process tree (lease ${token}); running without queueing.`);
-        else err(`resource-queue: part of the request is already held (lease ${token}); queueing only for ${wantsLine(req)}.`);
+        else if (req.box !== request.box || req.ramMb !== request.ramMb || Object.keys(req.resources).length !== Object.keys(request.resources ?? {}).length) {
+          err(`resource-queue: part of the request is already held (lease ${token}); queueing only for ${wantsLine(req) || `RAM ${req.ramMb} MB`}.`);
+        }
       }
     }
     if (!off && req) {
@@ -527,8 +529,8 @@ export async function runUnderQueue({
     }
   }
   const inherited = { ...env };
-  // Not nested but holding a lease of its own: the box and worker counts of an ended outer command are not this job's.
-  if (leased && !nestedIn && token) { delete inherited[BOX_ENV]; delete inherited[TEST_WORKERS_ENV]; }
+  // Carrying a token but not nested: the box and worker counts of an ended outer command are not this job's.
+  if (!off && token && !nestedIn) { delete inherited[BOX_ENV]; delete inherited[TEST_WORKERS_ENV]; }
   let childEnv = { ...inherited, ...(leased ? { [REENTRY_ENV]: lease.id } : {}), ...(boxUnits > 0 ? { [BOX_ENV]: String(boxUnits) } : {}), ...(workers > 0 ? { [TEST_WORKERS_ENV]: String(workers) } : {}) };
   // Per-lease temp folder (docs/resource-queue.md): a lease of its own gets <base>/ac-lease-<id> as TEMP, TMP and TMPDIR;
   // a nested run keeps the outer lease's folder (the environment already carries it) and never removes it.

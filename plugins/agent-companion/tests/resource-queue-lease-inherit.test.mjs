@@ -83,6 +83,31 @@ test('after the bound command ended a leftover queues for box as an ordinary job
   } finally { w.done(); }
 });
 
+test('a covered named-only leftover takes no lease and drops the ended job\'s box and worker counts', async () => {
+  const w = world();
+  try {
+    const b = await bound(w);
+    w.dead.add(WRAPPER);
+    const named = await run(w, { request: ONLY_X, token: b.id, env: { AC_RESOURCE_BOX: '9', AC_TEST_WORKERS: '9' } });
+    assert.deepEqual(named.asked, []);
+    assert.equal('AC_RESOURCE_BOX' in named.env, false);
+    assert.equal('AC_TEST_WORKERS' in named.env, false);
+  } finally { w.done(); }
+});
+
+test('"part of the request is already held" is said only when something was held, and names RAM left alone', async () => {
+  const w = world();
+  try {
+    const b = await bound(w, { resources: {} });
+    w.dead.add(WRAPPER);
+    const none = await run(w, { token: b.id });
+    assert.equal(none.lines.some((l) => /already held/.test(l)), false, 'nothing was held');
+    const c = await bound(w);
+    const ram = await run(w, { request: req({ box: 0, resources: { [X]: 1 }, ramMb: 100 }), token: c.id });
+    assert.ok(ram.lines.some((l) => /already held.*queueing only for RAM 100 MB\./.test(l)), ram.lines.join('\n'));
+  } finally { w.done(); }
+});
+
 test('a killed wrapper (no .done note) stops covering box and RAM by its dead pid', async () => {
   const w = world();
   try {
@@ -120,7 +145,8 @@ test('a leftover with its own box lease never waits for a name the bound lease a
     const b = await bound(w);
     w.dead.add(WRAPPER);
     let inner = null;
-    await run(w, { token: b.id, during: async (env) => { inner = await run(w, { request: ONLY_X, token: env.AC_RESOURCE_LEASE }); } });
+    const mid = await run(w, { token: b.id, during: async (env) => { inner = await run(w, { request: ONLY_X, token: env.AC_RESOURCE_LEASE }); } });
+    assert.deepEqual(mid.asked, [{ box: 2, resources: {} }], 'box only, a lease of its own');
     assert.deepEqual(inner.asked, [], 'the name comes from up the parent chain');
     assert.equal(inner.code, 0);
   } finally { w.done(); }
