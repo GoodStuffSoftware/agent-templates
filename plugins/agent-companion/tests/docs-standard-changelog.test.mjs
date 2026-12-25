@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import './isolate.mjs';
 
 const rule = createRequire(import.meta.url)('../skills/docs-standard/changelog-entries.cjs');
 
@@ -61,8 +62,28 @@ test('commands, links, URLs, comments, fences and product names are not file nam
   assert.deepEqual(flagged(body), []);
 });
 
+test('a fence on a bullet line or a wrapped backtick run does not hide later entries', () => {
+  assert.equal(lint('- **A: b.**\n  ```x``` now\n- plain').length, 1);
+  assert.equal(lint('- ```js\n  - old.md\n  ```\n- plain').filter((hit) => /bold lead/.test(hit.detail)).length, 2);
+  assert.equal(lint('- **A: b.** <!-- start\n- hidden.md\n-->\n- **C: d.** `<!--` stays\n- plain').length, 1);
+  assert.equal(lint('- **A: b.**\n\n* * *\n- - -').length, 0);
+});
+
+test('only level 1 and 2 headings gate, with any words before the version', () => {
+  assert.equal(lint('## 1.0.0\n### 5.5 models\n- plain', { since: '1.2.0' }).length, 0);
+  assert.equal(lint('## 1.3.0\n### 0.1 step\n- plain', { since: '1.2.0' }).length, 1);
+  assert.equal(lint('## 1.2.4-beta.1\n- plain', { since: '1.2.3' }).length, 1);
+  assert.equal(lint('## Version 1.0.0\n- plain\n## agent-companion 1.0.0\n- plain', { since: '1.2.0' }).length, 0);
+});
+
+test('allowed names pass in any folder, and dotfiles are read', () => {
+  assert.deepEqual(flagged('- **A: b** in ~/.claude/CLAUDE.md, ./SKILL.md and .claude/AGENTS.md.'), []);
+  assert.match(flagged('- **A: b** in .eslintrc.json.')[0], /File name "\.eslintrc\.json"/);
+});
+
 test('PR, issue and card numbers are flagged, other numbers are not', () => {
   assert.equal(flagged('- **Fixed: a bug** (#113), issue #4 and PR #12.').length, 3);
+  assert.equal(flagged('- **Fixed: a bug** (#12, #13), fixes #14, GH-15, PR 16 and ([#17](https://x.y)).').length, 5);
   assert.deepEqual(flagged('- **Changed: C# support** for the #1 request and rule D12.'), []);
 });
 

@@ -42,7 +42,7 @@ Rule 14 is now checked by `size-caps.cjs`, a local markdownlint custom rule in t
 
 Rule 12 is now checked by `changelog-entries.cjs`, a second local custom rule. It flags a top-level bullet with no bold lead, and file names, commit SHAs and PR, issue or card numbers in any bullet. Other internal IDs and commit lists stay with the reviewer, because no pattern for them is free of false hits. CLAUDE.md, SKILL.md and AGENTS.md are allowed, since readers write them. The base config is now version 4.
 
-Released entries are not rewritten: a repo sets the first version to check. Measured on 2026-12-24, the plugin changelog had 742 lines with a hit across all versions (315 bullets with no bold lead) and none from 0.36.23 on, so this repo starts there. Rewriting the old entries was rejected for its size.
+Released entries are not rewritten: a repo sets the first version to check. Measured on 2026-12-24, the plugin changelog had 739 lines with a hit across all versions (315 bullets with no bold lead) and none from 0.36.23 on, so this repo starts there. Rewriting the old entries was rejected for its size.
 
 ## Benefit measure
 
