@@ -4,7 +4,7 @@
 //   - a file name, commit SHA or PR, issue or card number in any bullet.
 // A code span holding a command (it has a space, or starts with "/") is skipped.
 // Commit lists and other internal IDs are left to the reviewer.
-// A repo overrides the defaults in its markdownlint config:
+// A repo sets its own values over the defaults in its markdownlint config:
 //   "changelog-entries": {
 //     "since": "1.4.0",                 // only versions from this one on
 //     "files": ["CHANGELOG.md"],        // base names, any case
