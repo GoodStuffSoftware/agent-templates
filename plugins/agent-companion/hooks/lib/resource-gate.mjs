@@ -56,14 +56,14 @@ export function gateMode(value) {
 }
 
 /**
- * True when the environment of the hook says "do not queue": opt-out, already inside a queued run, or a
- * cloud session (one disposable sandbox with no shared box to protect; the rewritten command only looks
- * suspicious to the cloud's own classifier).
+ * True when the environment of the hook says "do not queue": opt-out, or a cloud session (one disposable
+ * sandbox with no shared box to protect; the rewritten command only looks suspicious to the cloud's own
+ * classifier). AC_RESOURCE_LEASE is not such a sign: whatever a leased command leaves behind keeps it, so
+ * only `run`, which reads the ledger, can tell whether a live lease still covers the command.
  */
 export function gateDisabledByEnv(env = process.env) {
   if (isCloudSession(env)) return true;
   if (String(env.RESOURCE_QUEUE ?? '') === '0') return true;
-  if (env.AC_RESOURCE_LEASE) return true;
   return false;
 }
 

@@ -151,7 +151,8 @@ export function subtractHeld(req, held) {
   if (held.box >= rest.box) rest.box = 0;
   for (const [n, u] of Object.entries(held.resources ?? {})) if (rest.resources[n] !== undefined && u >= rest.resources[n]) delete rest.resources[n];
   if (held.ramMb >= rest.ramMb) rest.ramMb = 0;
-  return rest.box === 0 && !Object.keys(rest.resources).length ? null : rest;
+  // A bound lease whose command has ended reserves no RAM for anyone else, so uncovered RAM alone still queues.
+  return rest.box === 0 && !Object.keys(rest.resources).length && !(held.commandEnded && rest.ramMb > 0) ? null : rest;
 }
 
 // ---------------------------------------------------------------- command execution
@@ -453,7 +454,7 @@ export async function runUnderQueue({
     if (!off && token) {
       const held = (io.inspectLease ?? inspectLease)(token, { env, ...(io.ledger ?? {}) });
       if (held) {
-        nestedIn = true;
+        nestedIn = !held.commandEnded; // left behind by a bound lease's ended command: what it takes now is an ordinary lease
         req = subtractHeld(request, held);
         if (!req) err(`resource-queue: ${wantsLine(request)} is already held by this process tree (lease ${token}); running without queueing.`);
         else err(`resource-queue: part of the request is already held (lease ${token}); queueing only for ${wantsLine(req)}.`);
@@ -493,7 +494,7 @@ export async function runUnderQueue({
   if (bindPid > 0 && lease?.bound) {
     // The lease now belongs to the bound pid (a daemon): no heartbeat, no release by this process.
     err(`resource-queue: ${wantsLine(request)} is held by lease ${lease.id} for as long as pid ${bindPid} runs.`);
-    if (!cmd.length) return 0;
+    if (!cmd.length) { lease.commandEnded?.(); return 0; }
   } else if (!cmd.length) {
     err(`resource-queue: nothing is held: ${off ? 'the queue is off' : `pid ${bindPid} is not running`}.`);
     lease?.release();
@@ -525,7 +526,10 @@ export async function runUnderQueue({
       } catch { workers = 0; /* best effort: no value, no flag */ }
     }
   }
-  let childEnv = { ...env, ...(leased ? { [REENTRY_ENV]: lease.id } : {}), ...(boxUnits > 0 ? { [BOX_ENV]: String(boxUnits) } : {}), ...(workers > 0 ? { [TEST_WORKERS_ENV]: String(workers) } : {}) };
+  const inherited = { ...env };
+  // Not nested but holding a lease of its own: the box and worker counts of an ended outer command are not this job's.
+  if (leased && !nestedIn && token) { delete inherited[BOX_ENV]; delete inherited[TEST_WORKERS_ENV]; }
+  let childEnv = { ...inherited, ...(leased ? { [REENTRY_ENV]: lease.id } : {}), ...(boxUnits > 0 ? { [BOX_ENV]: String(boxUnits) } : {}), ...(workers > 0 ? { [TEST_WORKERS_ENV]: String(workers) } : {}) };
   // Per-lease temp folder (docs/resource-queue.md): a lease of its own gets <base>/ac-lease-<id> as TEMP, TMP and TMPDIR;
   // a nested run keeps the outer lease's folder (the environment already carries it) and never removes it.
   const lt = io.leaseTmp ?? leaseTmpSettings(opt);
@@ -780,6 +784,7 @@ export async function runUnderQueue({
       child.on('exit', (c, sig) => done(c ?? (sig ? 128 + signalNumber(sig) : 1)));
     });
     childEnded = true;
+    lease?.commandEnded?.();
     clearInterval(probeTimer);
     stopped = true;
     clearTimeout(reapTimer);

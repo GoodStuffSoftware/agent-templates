@@ -1088,7 +1088,7 @@ function dropTicketFiles(dir, id) {
 
 // A lease and every file next to it: the one list (release, both sweeps in readState and releaseLease use it). .cancel and .slow are
 // written by the queue app, .ctl by the job's wrapper; .tree is not here on purpose (the orphan pass needs it after the lease).
-const LEASE_SIDE_EXTS = ['hb', 'act', 'live', 'use', 'prog', 'tmpdir', 'tw', 'cancel', 'slow', 'ctl'];
+const LEASE_SIDE_EXTS = ['hb', 'act', 'live', 'use', 'prog', 'tmpdir', 'tw', 'cancel', 'slow', 'ctl', 'done'];
 // The orphan sweep's names: every side file, the tombstone, and the temp names the writers of .cancel, .slow and .ctl use for a moment.
 const LEASE_ORPHAN_RE = new RegExp(`^lease-([0-9a-f]+)\\.(?:${[...LEASE_SIDE_EXTS, 'cleared', 'cancel.tmp', 'slow.tmp', 'ctl.tmp', 'gpu\\.[0-9]+\\.[0-9a-z]+\\.tmp'].join('|')})$`);
 // Moves the lease file aside first and returns true only for the caller that removed it (see dropFile).
@@ -2103,6 +2103,11 @@ function createLease(ctx, {
     /** The child produced `bytes` of output (a progress signal; unused while the wrapper inherits stdio). */
     noteOutput(bytes) { progress.noteOutput(bytes, ctx.now()); },
     bound: bindPid > 0, boundPid: bindPid,
+    /** A bound lease outlives its wrapper's command: record that the command ended, so it stops covering box and RAM (inspectLease). */
+    commandEnded() {
+      if (!(bindPid > 0) || !existsSync(file)) return;
+      try { writeFileSync(join(ctx.dir, `lease-${id}.done`), String(ctx.now())); } catch { /* best effort: the wrapper's pid still says when it is gone */ }
+    },
     beat,
     /** Record a probe result: sampledAt = when it ran, activeAt = the last time the holder was seen working. */
     recordActivity(sampledAt, activeAt, ev = null) {
@@ -3658,7 +3663,11 @@ export function inspectLease(id, opts = {}) {
     if (!/^[0-9a-f]{12}$/.test(String(id))) return null;
     const ctx = makeCtx({ ...opts, log: () => {}, registerExit: false });
     const l = readState(ctx, { reclaim: false }).leases.find((x) => x.id === id);
-    return l ? { id: l.id, pid: l.pid, box: l.units, resources: l.resources, ramMb: l.ramMb } : null;
+    if (!l) return null;
+    // A bound lease lasts as long as its daemon. Its box and RAM cover another request only while the wrapper's own
+    // command runs (no .done note, wrapper alive); after that it covers its named resources only.
+    const commandEnded = l.boundPid > 0 && (existsSync(join(l.foreignDir || ctx.dir, `lease-${id}.done`)) || !(num(l.wrapperPid) > 0 && ctx.isAlive(num(l.wrapperPid))));
+    return { id: l.id, pid: l.pid, box: commandEnded ? 0 : l.units, resources: l.resources, ramMb: commandEnded ? 0 : l.ramMb, commandEnded };
   } catch { return null; }
 }
 
