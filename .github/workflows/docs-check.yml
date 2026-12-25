@@ -1,7 +1,7 @@
 name: docs-check
 
 # Runs the docs standard's Markdown check (plugins/agent-companion/skills/docs-standard/SKILL.md,
-# rules 2 and 8 and relative links; decision: docs/adr/0012-docs-standard.md).
+# rules 2, 8, 12 and 14 and relative links; decision: docs/adr/0012-docs-standard.md).
 # The command is the one in that skill's Checks section, so a local run and
 # this job cannot drift apart. It takes a few seconds.
 on:
@@ -11,6 +11,7 @@ on:
       - '.markdownlint-cli2.jsonc'
       - 'plugins/agent-companion/skills/docs-standard/markdownlint.jsonc'
       - 'plugins/agent-companion/skills/docs-standard/size-caps.cjs'
+      - 'plugins/agent-companion/skills/docs-standard/changelog-entries.cjs'
       - '.node-version'
       - '.github/workflows/docs-check.yml'
   pull_request:
@@ -19,6 +20,7 @@ on:
       - '.markdownlint-cli2.jsonc'
       - 'plugins/agent-companion/skills/docs-standard/markdownlint.jsonc'
       - 'plugins/agent-companion/skills/docs-standard/size-caps.cjs'
+      - 'plugins/agent-companion/skills/docs-standard/changelog-entries.cjs'
       - '.node-version'
       - '.github/workflows/docs-check.yml'
   workflow_dispatch:

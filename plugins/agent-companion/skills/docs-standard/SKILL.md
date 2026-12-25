@@ -50,7 +50,7 @@ A check enforces what it can; a reviewer reads for the rest. Examples are from t
 - **11. Docs ship with the change.** The same PR updates every doc the change makes untrue. A change without its docs isn't done. Published text that proves wrong is corrected, then the correction is said.
   - Don't: `**Status:** Proposed (2026-11-22)` after the design shipped (ADR 0008, before 2026-12-07)
   - Do: `**Status:** Accepted (2026-11-22)`
-- **12. Changelogs and release notes.** Newest first, in the repo's heading format. Group under a few labels (Added, Changed, Fixed, or the feature's name). Each bullet: a bold lead, one sentence in the reader's terms, no file names, commit lists or internal IDs. A change affecting everything is said once, at the top.
+- **12. Changelogs and release notes.** Newest first, in the repo's heading format. Group under a few labels (Added, Changed, Fixed, or the feature's name). Each bullet: a bold lead, one sentence in the reader's terms, no file names, commit lists or internal IDs. CLAUDE.md, SKILL.md and AGENTS.md may be named, since readers write them. A change affecting everything is said once, at the top.
   - Don't: `**Added: scripts/oss-watch.mjs** with run, list and ack.` (agent-companion changelog)
   - Do: `**Added: the oss-watch command** with run, list and ack.`
 - **13. Decision records.** Either one file per decision, `NNNN-short-title.md`, H1 `ADR NNNN: Title`, or a single decision log with one `D<n>: Title` entry per decision. Either way each decision has a `Status:` (Proposed, Accepted, Superseded by ADR NNNN or D<n>) and a `Date:`. Keep the status true. A changed decision gets a superseding record. An existing log is migrated only when it is touched.
@@ -70,8 +70,8 @@ A standing rule carries a rule to every project, so a repo never restates it.
 
 ## Checks
 
-Rules 2, 8, 14 and relative links: from the repo root (Git Bash or CI), run
+Rules 2, 8, 12, 14 and relative links: from the repo root (Git Bash or CI), run
 `npx --yes -p markdownlint-cli2@0.24.2 -p markdownlint-rule-relative-links@5.1.4 -p markdownlint-rule-search-replace@1.2.0 markdownlint-cli2`.
 Rule 14 is the `size-caps.cjs` rule in this folder; a repo sets its own caps in the config (see [markdownlint.jsonc](markdownlint.jsonc)).
-Rule 12 is checked by the repo's own changelog style check if it has one; otherwise a reviewer reads for it.
+Rule 12 is the `changelog-entries.cjs` rule in this folder. In CHANGELOG.md and release-notes files it flags a top-level bullet with no bold lead, and a file name, commit SHA or PR, issue or card number in any bullet. A code span holding a command is skipped. A reviewer reads for the rest: one sentence in the reader's terms, grouping, commit lists and other internal IDs.
 To adopt it in a repo, see [adopting.md](adopting.md).
