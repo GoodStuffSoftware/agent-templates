@@ -6,6 +6,7 @@ One line per lesson: `id: title (scope: ...; status: ...)`.
 
 - `a-bare-bash-resolves-to-the-wsl-launcher`: On Windows a bare bash resolves to the WSL launcher whenever Git's dirs are not ahead of System32, and npm shims start with env bash (scope: env:windows; status: active)
 - `a-benchmark-can-saturate-before-it-discriminates`: A capability benchmark on bounded synthetic tasks saturates before pass/fail can separate frontier models (scope: universal; status: active)
+- `a-blocking-overlay-watches-for-other-dialogs`: A blocking overlay that must yield to other prompts watches for any open dialog, instead of being told by each opener (scope: stack:web; status: active)
 - `a-brief-to-redirect-and-report-on-the-original-builds-a-mixup`: A brief that says "isolate this path, and report on the real one" builds an undetectable mix-up: ask for both values (scope: agent-process; status: active)
 - `a-cap-counter-fails-closed-on-a-malformed-read`: A shared counter enforcing a cap must fail CLOSED on a malformed read, never treat it as zero (scope: universal; status: active)
 - `a-case-insensitive-platform-hides-a-case-sensitive-bug`: A case-insensitive platform hides a case-sensitive bug, and a silent fallback to a default hides it forever (scope: universal; status: active)
@@ -48,6 +49,7 @@ One line per lesson: `id: title (scope: ...; status: ...)`.
 - `a-maintenance-write-fires-the-same-triggers`: A maintenance write fires the same triggers a user action does, so close the granting switch before you migrate (scope: universal; status: active)
 - `a-manufactured-reproduction-proves-can-never-did`: A manufactured reproduction proves a failure CAN happen, never that it DID: label everything downstream as a hypothesis (scope: universal; status: active)
 - `a-metric-field-nothing-writes-reads-zero-and-a-restamped-one-overcounts`: A usage chart reads whatever field you point it at: check the field is written, and written once, before trusting the line (scope: universal; status: active)
+- `a-minifier-can-drop-the-standard-css-declaration`: A CSS minifier can drop the standard declaration when a hand-written vendor-prefixed twin follows it, so write the standard one only (scope: stack:css; status: active)
 - `a-mitigation-that-delays-a-symptom-delays-the-diagnosis`: A mitigation that delays a symptom also delays the diagnosis: state the diagnostic cost of every resilience mechanism (scope: universal; status: active)
 - `a-mock-hides-a-cross-runtime-api-incompatibility`: A mock hides exactly the layer that differs between runtimes: validate a runtime-sensitive option inside the real runtime, not just against a mock (scope: universal; status: active)
 - `a-necessity-claim-enumerates-the-terms-you-had-in-mind`: A reachability or necessity claim is only an enumeration of the terms you had in mind (scope: universal; status: active)
@@ -90,6 +92,7 @@ One line per lesson: `id: title (scope: ...; status: ...)`.
 - `a-timeout-kills-the-root-not-its-children`: A test timeout kills only the root process: its survivors hold the fixture and the cleanup error replaces the real failure (scope: universal; status: active)
 - `a-timeout-message-names-the-threshold-not-the-moment`: A timeout message names the configured threshold, not the moment the blocking call actually returned (scope: universal; status: active)
 - `a-tracker-field-may-silently-truncate-on-write`: Progress-tracker fields are not documents: check for a silent write-time cap before putting load-bearing prose in one (scope: universal; status: active)
+- `a-verify-verdict-can-predate-the-change`: A verification tool can answer from its cache, so check when the verdict was computed before quoting it after a change (scope: universal; status: active)
 - `a-version-bump-does-not-invalidate-every-cache`: A version bump does not invalidate every downstream cache: each independent consumer needs its own refresh (scope: universal; status: active)
 - `a-whole-document-cap-freezes-pre-existing-data`: A size cap evaluated against the whole post-write document freezes every record that predates it (scope: universal, stack:firestore; status: active)
 - `a-wildcard-host-rule-does-not-cover-the-apex`: A wildcard host allowlist entry does not cover the bare domain: a proxy 403 is the proxy, not the site (scope: universal; status: active)
