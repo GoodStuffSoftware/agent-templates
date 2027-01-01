@@ -201,3 +201,24 @@ test('the .done note goes away with its lease: by release and by the sweep', asy
     assert.equal(existsSync(doneFile(w, c.id)), false);
   } finally { w.done(); }
 });
+
+// A nested command that needs more than its live outer lease holds queues while the outer stays held: it is let go after the
+// longest wait, so it never waits on its own parent for good. An exclusive lane is covered by the parent, never asked again.
+test('a nested run that needs more than its live parent holds starts after the longest wait, not never', async () => {
+  const w = world();
+  try {
+    let inner = null; let waited = 0;
+    await run(w, {
+      request: req({ box: 2, resources: { pool: 1, [X]: 1 } }),
+      during: async (env) => {
+        const t = w.t;
+        inner = await run(w, { request: req({ box: 16, resources: { pool: 2, [X]: 1 } }), token: env.AC_RESOURCE_LEASE });
+        waited = w.t - t;
+      },
+    });
+    assert.deepEqual(inner.asked, [{ box: 16, resources: { pool: 2 } }], 'the lane the parent holds is not asked again');
+    assert.equal(inner.code, 0);
+    assert.ok(waited >= 5000, `queued while the parent was held (${waited} ms)`);
+    assert.match(w.lines.join('\n'), /OVER-CAPACITY grant/);
+  } finally { w.done(); }
+});
