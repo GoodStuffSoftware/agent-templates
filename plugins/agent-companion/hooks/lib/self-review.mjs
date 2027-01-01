@@ -393,7 +393,7 @@ export function selfReviewBriefText(rung, sr = selfReviewConfig(), plugin = 'age
 
 // Appended to the brief of a held-arm writer (self_review_holdout_rate), after the protocol, whether the rung carries it
 // or it was appended. It must not say "self-review protocol": the feature ledger reads that phrase as self_review_parity.
-export const SELF_REVIEW_HELD_TEXT = '\n\n---\n(agent-companion: reviewer hold-out for this brief. This overrides your review step and any tier clause below.)\n'
+export const SELF_REVIEW_HELD_TEXT = '\n\n---\n(agent-companion: reviewer hold-out for this brief. This replaces your review step and any tier clause below.)\n'
   + 'State RISK as usual. High: follow step 3. Low or mid: spawn no reviewer; return REVIEW: held-out.\n';
 
 // The caller's sidecar: <dir>/<session>/subagents/agent-<agent_id>.meta.json,

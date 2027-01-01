@@ -93,6 +93,8 @@ export const REGISTRY = [
   // ping figure at 200K opus); conservative stand-in, replaced by the measured mean Read result when the scan has it.
   { id: 'checkpoint', class: T, holdout: ho('off', 'post_compact_rereads', 0.13), options: ['checkpoint*'], hooks: ['checkpoint-trigger.mjs'], guards: [], cost: 'inject',
     saving: hold('post-compaction re-reads of already-read files per compaction, held-out vs control'), benefit: null },
+  { id: 'compact_loop_note', class: T, options: ['compact_loop_note*'], hooks: [], guards: [], cost: 'inject',
+    saving: none('auto-compactions per session-hour, before and after the note'), benefit: null },
   { id: 'scope_tripwire', class: T, options: ['scope_tripwire*'], hooks: ['scope-tripwire.mjs'], guards: ['scope-tripwire'], cost: 'deny', // 0.36.1: the spawn clause is cut, the deny path stays
     saving: none('scope growth avoided'), benefit: obs('scope overruns stopped') },
   // unitsPer 0.5: one operator correction costs about four cache-read turns of rework (4 x 0.13 u); conservative estimate.
