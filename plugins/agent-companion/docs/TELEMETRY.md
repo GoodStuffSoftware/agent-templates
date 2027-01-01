@@ -405,6 +405,9 @@ subagent) cross another multiple of `session_budget_units`
 (`hooks/lib/session-budget.mjs`). One row per notice the lead is queued; a
 total that skips several multiples at once still writes one.
 
+A weekly plan warning (`weekly_warn_pct`) writes a row with `event` `weekly_warn`: `at`, `session_id`, `threshold_pct`, `week_pct`
+and `source` (`plan_meter` or `session`, which figure was used).
+
 | field | type | meaning |
 |---|---|---|
 | `v` | number | schema version |
