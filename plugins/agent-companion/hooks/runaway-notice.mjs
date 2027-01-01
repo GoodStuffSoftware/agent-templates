@@ -16,7 +16,8 @@
 // before draining, this hook adds up the whole session's plan units (the lead
 // plus every subagent, incrementally) and, when the total has crossed another
 // multiple of `session_budget_units` (default 350; 0 is off), queues one notice
-// that the drain below then delivers. It only ever advises.
+// that the drain below then delivers. It only ever advises. The same call
+// warns once per plan week at each percentage in `weekly_warn_pct`.
 //
 // A third line source, on UserPromptSubmit only: background workers an interrupt of the lead cut off (lib/interrupted-workers.mjs,
 // option interrupted_worker_notice, default on), each reported once.
@@ -36,7 +37,7 @@ import {
 import { unattendedReason } from '../scripts/lib/usage/surface.mjs';
 import { drainNotices, renderNotices } from './lib/runaway.mjs';
 import { interruptedNotices } from './lib/interrupted-workers.mjs';
-import { checkSessionBudget, SESSION_BUDGET_DEFAULT_UNITS, BUDGET_DEADLINE_MS } from './lib/session-budget.mjs';
+import { checkSessionBudget, SESSION_BUDGET_DEFAULT_UNITS, WEEKLY_WARN_DEFAULT, BUDGET_DEADLINE_MS } from './lib/session-budget.mjs';
 
 // One deadline over the whole hook (0.31.79), well inside its 10 s timeout: the scans below stop reading at it and the notices already computed
 // are delivered (a timed-out hook delivers nothing). Env AC_RUNAWAY_DEADLINE_MS sets it for tests.
@@ -55,7 +56,7 @@ try {
   if (callerIsSubagent(p)) passthrough();
   const event = EVENTS.has(p.hook_event_name) ? p.hook_event_name : null;
   if (!event) passthrough();
-  if (!ONLY_WATCH) try { checkSessionBudget(p, { threshold: opt('session_budget_units', SESSION_BUDGET_DEFAULT_UNITS), deadlineMs: Math.max(1, Math.min(BUDGET_DEADLINE_MS, DEADLINE - Date.now())) }); } catch { /* advisory: never in the way */ }
+  if (!ONLY_WATCH) try { checkSessionBudget(p, { threshold: opt('session_budget_units', SESSION_BUDGET_DEFAULT_UNITS), weeklyWarn: opt('weekly_warn_pct', WEEKLY_WARN_DEFAULT), deadlineMs: Math.max(1, Math.min(BUDGET_DEADLINE_MS, DEADLINE - Date.now())) }); } catch { /* advisory: never in the way */ }
   const interrupted = !ONLY_WATCH && event === 'UserPromptSubmit' && opt('interrupted_worker_notice', true) ? interruptedNotices(p, { deadline: DEADLINE }) : [];
   // Release watch: the open-flag or hold line on every lead prompt. Only a typed prompt (origin human, proven by the payload or the
   // transcript) stops the hold countdown or lifts a hold; scheduled wakeups, notifications and peer messages never do.

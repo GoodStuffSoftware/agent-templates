@@ -898,8 +898,14 @@
     "git_brief": {
       "type": "boolean",
       "title": "Git brief",
-      "description": "Trial. At session start and at every subagent start, add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits), so agents stop running git status/fetch/rev-list by hand. The hook never fetches; scripts/git-brief.mjs (with a landed subcommand) fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
+      "description": "Trial. At session start (and at subagent start when git_brief_scope says so), add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits), so agents stop running git status/fetch/rev-list by hand. The hook never fetches; scripts/git-brief.mjs (with a landed subcommand) fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
       "default": true
+    },
+    "git_brief_scope": {
+      "type": "string",
+      "title": "Git brief: who gets the line",
+      "description": "main (default): the main session only. all: every subagent too. Unset, an explicit git_brief true keeps giving it to subagents. The main-only default was measured on the operator machine in December 2026: held out against on, -0.07% of a week of usage, low confidence, against a 0.15% cost.",
+      "default": "main"
     },
     "pr_wait": {
       "type": "boolean",
@@ -1404,6 +1410,12 @@
       "title": "Session budget notice: plan units",
       "description": "Advisory only. The plan units this whole session has used, the lead plus every subagent (tokens priced at Sonnet 5 rates times the model's plan multiplier, so Opus counts 1.5), are added up on each lead prompt and each foreground Agent return. Each time the total crosses another multiple of this number the lead gets one notice that a hand-off does not save usage, that fewer and smaller spawns do, and that a hand-over is only for a plugin version change or the end of the job. Nothing is ever blocked. 0 turns it off.",
       "default": 350
+    },
+    "weekly_warn_pct": {
+      "type": "string",
+      "title": "Weekly plan warning: percentages",
+      "description": "Default \"75,90\". When the weekly plan use reaches each of these percentages, the lead gets one note with the percent used and what is left, once per percentage per plan week. The figure is the newest plan meter reading of the week, or this session's own plan units when higher; with no reading only this session is counted. Checked on each lead prompt and each foreground Agent return. Nothing is blocked. 0 turns it off.",
+      "default": "75,90"
     },
     "subagent_context_notice_tokens": {
       "type": "number",

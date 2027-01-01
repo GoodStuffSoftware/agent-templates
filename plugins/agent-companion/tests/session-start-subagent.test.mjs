@@ -36,8 +36,8 @@ test('git-brief session-start: the lead gets its line, a compacting subagent doe
     const l = runHook('hooks/git-brief.mjs', lead(here), { args: ['--event', 'session-start'], env });
     assert.ok(l.json?.hookSpecificOutput?.additionalContext?.startsWith('Git:'), `control: ${l.stdout} ${l.stderr}`);
     quiet(runHook('hooks/git-brief.mjs', worker(here), { args: ['--event', 'session-start'], env }));
-    const s = runHook('hooks/git-brief.mjs', worker(here), { args: ['--event', 'subagent-start'], env });
-    assert.equal(s.json?.hookSpecificOutput?.hookEventName, 'SubagentStart', `the start event keeps its line: ${s.stdout}`);
+    const s = runHook('hooks/git-brief.mjs', worker(here), { args: ['--event', 'subagent-start'], env: { ...env, CLAUDE_PLUGIN_OPTION_GIT_BRIEF_SCOPE: 'all' } });
+    assert.equal(s.json?.hookSpecificOutput?.hookEventName, 'SubagentStart', `with scope all the start event keeps its line: ${s.stdout}`);
   } finally { cleanup(); }
 });
 

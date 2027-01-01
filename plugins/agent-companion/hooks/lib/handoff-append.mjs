@@ -266,23 +266,52 @@ export function shellHandoffCheck(command, { record = null, deliverable = null }
 }
 
 // --- The deliverable a brief names -------------------------------------------------------------------------
-// The one file this worker is told to write: an absolute path to a detail, plan or review .md file that the brief names where it says
-// the worker writes it. Default-deny: a path counts only when
-//   - its file name holds detail, plan or review as a whole word and ends in .md (rejoin-review.md, REVIEW-s45.md, x-plan-2026-12-16.md),
+// The one file this worker is told to write: an absolute path to a .md file that the brief names where it says the worker writes it.
+// Default-deny: a path counts only when
+//   - its file name holds detail, plan, review, findings or design as a whole word and ends in .md (REVIEW-s45.md, x-plan-2026-12-16.md);
+//     a sentence that calls it the one output file (ONLY_OUTPUT) takes any .md name but a repo document (REPO_DOC),
 //   - one sentence before it says, in one of the fixed ways below, that this worker writes or saves findings, notes, the plan, the detail
-//     or the review there (write/save/put <what> to|in|into|at <path>; <what> go(es) to <path>; produce ... at|as <path>; a "Detail file:",
-//     "Output:" or "Full notes:" label; "Plan file:", "Review file:", "Detail:" and "Findings:" label inputs as often, so they are no cue), and
+//     or the review there (write/save/put <what> to|in|into|at <path>; <what> go(es) to <path>; produce ... at|as <path>; revise the design
+//     in <path>; a "Detail file:", "Output:" or "Full notes:" label; "Plan file:", "Review file:", "Detail:" and "Findings:" label inputs
+//     as often, so they count only after "your only output file is the plan"), or the path opens a line or list item under an OUTPUT or
+//     DELIVERABLES heading, and
 //   - no word of that sentence marks it as an input (read, evidence, earlier, based on, under review, ...), and no other mention of the same
 //     file does either.
 // Exactly one such file: it is the deliverable. Two or none: null. A placeholder such as <task>-detail.md is not an absolute path, so never one.
-const NAME = /(?:^|[^A-Za-z0-9])(?:detail|plan|review)(?:[^A-Za-z0-9].*)?\.md$/i;
+const NAME = /(?:^|[^A-Za-z0-9])(?:detail|plan|review|findings|design)(?:[^A-Za-z0-9].*)?\.md$/i;
+const REPO_DOC = /^(?:readme|changelog|claude|agents|skill|decisions|backlog|todo|memory)\.md$/i;
+const ONLY_OUTPUT = [
+  /\b(?:only|one|single)\s+output(?:\s+file)?\s+is\s*:?\s*(?:(?:the|a)\s+(?:plan|review|detail|design)\s+file)?$/i, // "Your one output file is <path>"
+  /\boutput\s+file\s+is\s*:?$/i,
+  /\boutput\s+(?:exactly\s+)?one\s+file\s*[,:]?$/i, // "Output one file, <path>"
+  /\bproduce\b[^.!?\n]*\bas\s+a\s+markdown\s+file\s+at$/i,
+];
+const DECLARED = /\b(?:only|one|single)\s+output(?:\s+file)?\s+is\s+(?:the|a)\s+(plan|review|detail)\b/i; // then "PLAN FILE: <path>" names it
+const HEADING = /^\s*(?:#{1,6}\s*|\*\*\s*)?(?:outputs?|deliverables?|deliver)\s*(?:\*\*)?\s*:?\s*$/i;
+const ITEM = /^\s*(?:(?:\d{1,2}[.)]|[-*])\s|\s{2,}\S|$)/; // a list item, its indented continuation, or a blank line
+const LEAD = /^\s*(?:(?:\d{1,2}[.)]|[-*])\s+)?[\`"'*]*$/; // all that may stand before a path that opens its line
+const ALIAS = /(?:^|[\s(,;])([A-Z][A-Za-z]{0,3})[ \t]*=[ \t]*[\`"']?((?:[A-Za-z]:[\\/]|\/)[^\s"'\`<>|*?()[\]{},;]+)/g; // "W = C:\x\y", then W\notes.md
+
+// Does the path at `at` open a line, or a list item, under an OUTPUT or DELIVERABLES heading?
+function underOutputHeading(text, at) {
+  const start = text.lastIndexOf('\n', at - 1) + 1;
+  if (!LEAD.test(text.slice(start, at))) return false;
+  const above = text.slice(Math.max(0, start - 4000), start).split('\n').slice(0, -1);
+  for (let i = above.length - 1; i >= 0; i--) {
+    const line = above[i].replace(/\r$/, '');
+    if (HEADING.test(line)) return true;
+    if (!ITEM.test(line)) return false;
+  }
+  return false;
+}
 const PATH_G = /(?<![A-Za-z0-9_.~\\/-])(?:[A-Za-z]:[\\/]|\/)[^\s"'`<>|*?()[\]{},;]+/g;
 const INPUT_CUE = /\b(?:read|reads|reading|input|inputs|evidence|under review|to review|review of|build from|built from|based on|earlier|previous|prior|existing|reference|references|context|source|sources|see|per|from|given|attached|baseline|spec|follow|follows|following|according|implement|implements|implementing|using|use|uses|consult|check|compare|against|old|older|original|first)\b/i;
 const NOT = /n't\b|\b(?:not|never)\b/i; // a negation in the sentence before the path: it is no instruction to write
 const NOT_AFTER = /^[\s()"'*]*(?:(?:is|are|was|were)\s+not\b|(?:isn|aren|wasn|weren)'t\b|not\s+(?:wanted|needed|required)\b|no need\b)/i; // "Write it to <path> is NOT wanted": a negation right after the path
-const NOUN = '(?:it|detail|details|detailed notes|plan|review|findings?|notes?|results?|report|output|analysis|answer|deliverable|write-?up)';
+const NOUN = '(?:it|detail|details|detailed notes|plan|review|findings?|notes?|results?|report|output|analysis|answer|deliverable|write-?up|list)';
 const WRITE_CUES = [
-  new RegExp(`\\b(?:write|writes|save|saves|put|puts|append|store|place)\\s+(?:(?:your|the|all|a|an|my|its|this|that|full|final|longer|detailed|short)\\s+)*${NOUN}(?:\\s+(?:file|document|doc))?(?:\\s+so far)?\\s+(?:to|in|into|at)\\s*:?\\s*$`, 'i'),
+  new RegExp(`\\b(?:write|writes|save|saves|put|puts|append|store|place)\\s+(?:(?:your|the|all|a|an|my|its|this|that|full|final|longer|detailed|short)\\s+)*${NOUN}(?:\\s+(?:file|document|doc))?(?:\\s+so far)?(?:\\s*,[^,]{0,40},)?\\s+(?:to|in|into|at)\\s*:?\\s*$`, 'i'),
+  /\b(?:revise|rewrite)\s+the\s+(?:[\w-]+\s+){0,2}(?:design|plan|review)\s+in$/i, // "revise the design in <path>"
   new RegExp(`\\b${NOUN}\\s+(?:go|goes|belong|belongs)\\s+(?:to|in|into)\\s*:?\\s*$`, 'i'),
   /^\s*(?:[-*>]\s*)*\**\s*(?:the\s+)?(?:detail\s+(?:file|path)|(?:output|report|deliverable)(?:\s+(?:file|path))?|(?:full|longer)\s+(?:notes|findings))\s*\**\s*[:=]\s*$/i, // a label that names the output; Plan file, Review file, Detail and Findings label inputs as often
   /\b(?:write|save|create)\s*$/i, // "Write <path>": the verb straight before the path
@@ -327,27 +356,39 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
       }
       return (roots = c ? [c] : []); // no .git found: the worker's own folder only
     };
+    const aliases = new Map(); // "W" -> the one folder the brief says it stands for, or null when it says two
+    for (const m of text.matchAll(ALIAS)) {
+      const dir = m[2].replace(TRIM_TAIL, '').replace(/[\\/]+$/, '');
+      aliases.set(m[1], aliases.has(m[1]) && aliases.get(m[1]) !== dir ? null : dir);
+    }
+    const declared = DECLARED.exec(text);
+    const label = declared && new RegExp(`^\\s*(?:[-*>]\\s*)*\\**\\s*${declared[1]}\\s+file\\s*\\**\\s*:$`, 'i');
     const writes = new Map(); // key -> { spelling, ids }
     const inputs = new Set();
     for (const m of [...text.matchAll(PATH_G), ...(opts ? text.matchAll(REL) : [])]) {
-      const p = m[0].replace(TRIM_TAIL, '');
+      let p = m[0].replace(TRIM_TAIL, '');
       const at = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
-      if (!NAME.test(p.slice(at + 1))) continue;
+      const named = NAME.test(p.slice(at + 1));
+      if (!named && (!/\.md$/i.test(p) || REPO_DOC.test(p.slice(at + 1)))) continue;
+      const end = m.index + p.length;
+      const alias = /^([A-Z][A-Za-z]{0,3})[\\/]/.exec(p);
+      if (alias && aliases.get(alias[1])) p = aliases.get(alias[1]) + p.slice(alias[1].length);
       const rel = !/^(?:[A-Za-z]:|[\\/])/.test(p);
       let full = rel ? null : (win ? p.replace(/^\/([A-Za-z])(?=\/|$)/, (_, d) => `${d.toUpperCase()}:`) : p); // /c/x is C:/x, the spelling every tool takes
       if (rel) {
         const q = win ? p.replace(/\\/g, '/') : p;
         const cut = q.lastIndexOf('/');
-        const dirs = cut < 0 ? [folderNear(m.index, WHERE.test(text.slice(m.index + p.length, m.index + p.length + 40)))] : cwdRoots().map((r) => `${r}/${q.slice(0, cut)}`);
+        const dirs = cut < 0 ? [folderNear(m.index, WHERE.test(text.slice(end, end + 40)))] : cwdRoots().map((r) => `${r}/${q.slice(0, cut)}`);
         const dir = dirs.find((d) => d && exists(d));
         if (dir) full = `${dir}/${q.slice(cut + 1)}`;
       }
       const key = full && pathKey(full, platform, true);
-      const ids = rel ? [`name:${p.slice(at + 1).toLowerCase()}`, key] : [key];
+      const ids = rel ? [`name:${p.slice(p.lastIndexOf('/') + 1).split('\\').pop().toLowerCase()}`, key] : [key];
       const line = text.slice(text.lastIndexOf('\n', m.index - 1) + 1, m.index);
       const before = line.split(/[.!?;]\s+/).pop().replace(/[\s"'`(<[]+$/, '');
-      if (INPUT_CUE.test(before) || NOT.test(before) || NOT_AFTER.test(text.slice(m.index + p.length, m.index + p.length + 60))) ids.forEach((i) => i && inputs.add(i));
-      else if (key && WRITE_CUES.some((re) => re.test(before)) && !writes.has(key)) writes.set(key, { full, ids });
+      if (INPUT_CUE.test(before) || NOT.test(before) || NOT_AFTER.test(text.slice(end, end + 60))) ids.forEach((i) => i && inputs.add(i));
+      else if (key && !writes.has(key) && (ONLY_OUTPUT.some((re) => re.test(before))
+        || (named && (WRITE_CUES.some((re) => re.test(before)) || label?.test(before) || underOutputHeading(text, m.index))))) writes.set(key, { full, ids });
     }
     const ok = [...writes.values()].filter((w) => !w.ids.some((i) => i && inputs.has(i)));
     return ok.length === 1 ? ok[0].full : null;
