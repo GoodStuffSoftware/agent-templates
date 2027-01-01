@@ -412,6 +412,7 @@ export function deriveTokens({
   users = [],
   ownNames = [],
   publicNames = [],
+  marketplaceNames = [],
   scanRoot = null,
 } = {}) {
   const notes = [];
@@ -522,8 +523,11 @@ export function deriveTokens({
   // collapsing: collapsing drops a longer name covered by a shorter kept
   // one, so subtracting afterwards would take a PRIVATE "<public>-<more>"
   // down together with the public name that covered it.
+  // Marketplace and owner names come from repo content, so they never remove a token-file name.
   const exactPublic = new Set(publicNames.map(exactNameKey).filter(Boolean));
-  const isPublicName = (n) => exactPublic.has(exactNameKey(n));
+  const exactMarket = new Set(marketplaceNames.map(exactNameKey).filter(Boolean));
+  const listed = new Set([...explicit].map(exactNameKey));
+  const isPublicName = (n) => exactPublic.has(exactNameKey(n)) || (exactMarket.has(exactNameKey(n)) && !listed.has(exactNameKey(n)));
   names = names.filter((n) => !isPublicName(n));
 
   // (e) Cluster: a first segment shared by >= 2 derived names is itself a
@@ -923,10 +927,11 @@ export function buildScanContext(opts = {}, env = process.env) {
     // This repo's OWN name/owner (ownRepoNames) stays on the separate,
     // segment-based `ownNames` self-exemption, unaffected by this list.
     const publicNames = splitList(opts.ownNames || env.LEAK_CHECK_OWN_NAMES);
+    const marketplaceNames = splitList(env.LEAK_CHECK_MARKETPLACE_NAMES);
     const ownNames = ownRepoNames(root);
     let tokens;
     try {
-      tokens = deriveTokens({ devRoots, claudeProjectsDir, tokenFile, users, ownNames, publicNames, scanRoot: root });
+      tokens = deriveTokens({ devRoots, claudeProjectsDir, tokenFile, users, ownNames, publicNames, marketplaceNames, scanRoot: root });
     } catch (err) {
       return { error: err.message };
     }

@@ -216,7 +216,7 @@ export function exactNameKey(s) {
 }
 
 export function deriveTokens({
-  devRoots = [], claudeProjectsDir = null, tokenFile = null, users = [], ownNames = [], publicNames = [], scanRoot = null,
+  devRoots = [], claudeProjectsDir = null, tokenFile = null, users = [], ownNames = [], publicNames = [], marketplaceNames = [], scanRoot = null,
 } = {}) {
   const notes = [];
   const ownSegments = new Set(ownNames.flatMap((n) => [...segmentsOf(n), `=${segmentsOf(n).join('')}`]));
@@ -308,8 +308,11 @@ export function deriveTokens({
   // by segment — applied BEFORE clustering and collapsing: collapsing drops
   // a longer name covered by a shorter kept one, so subtracting afterwards
   // would take a PRIVATE "<public>-<more>" down with the public name.
+  // Marketplace and owner names come from repo content, so they never remove a token-file name.
   const exactPublic = new Set(publicNames.map(exactNameKey).filter(Boolean));
-  const isPublicName = (n) => exactPublic.has(exactNameKey(n));
+  const exactMarket = new Set(marketplaceNames.map(exactNameKey).filter(Boolean));
+  const listed = new Set([...explicit].map(exactNameKey));
+  const isPublicName = (n) => exactPublic.has(exactNameKey(n)) || (exactMarket.has(exactNameKey(n)) && !listed.has(exactNameKey(n)));
   names = names.filter((n) => !isPublicName(n));
 
   const firstSeg = new Map();
@@ -623,7 +626,7 @@ export function ownRepoNames(root) {
 // explicitly listed — see publication-sweep.mjs.
 export function scanRepo({
   root, devRoots: devRootsOpt, claudeProjectsDir: claudeProjectsDirOpt, tokenFile = null,
-  users: usersOpt, ownNames: ownNamesOpt, publicNames = [], noDerived = false, literals = [], exempt = {},
+  users: usersOpt, ownNames: ownNamesOpt, publicNames = [], marketplaceNames = [], noDerived = false, literals = [], exempt = {},
   strict = true,
 }) {
   const resolvedRoot = resolve(root);
@@ -656,7 +659,7 @@ export function scanRepo({
     // devRoots/claudeProjectsDir deliberately empty here, so nothing derived
     // from "what other projects exist on this machine" leaks into the
     // always-on set.
-    const universal = deriveTokens({ devRoots: [], claudeProjectsDir: null, tokenFile, users, ownNames, publicNames, scanRoot: resolvedRoot });
+    const universal = deriveTokens({ devRoots: [], claudeProjectsDir: null, tokenFile, users, ownNames, publicNames, marketplaceNames, scanRoot: resolvedRoot });
     notes.push(...universal.notes);
     let names = universal.names;
     let joined = universal.joined;
@@ -665,7 +668,7 @@ export function scanRepo({
     realUsers = new Set([...realUsers, ...universal.realUsers, ...universal.users.map((u) => u.toLowerCase())]);
 
     if (strict) {
-      const full = deriveTokens({ devRoots, claudeProjectsDir, tokenFile, users, ownNames, publicNames, scanRoot: resolvedRoot });
+      const full = deriveTokens({ devRoots, claudeProjectsDir, tokenFile, users, ownNames, publicNames, marketplaceNames, scanRoot: resolvedRoot });
       names = [...new Set([...names, ...full.names])];
       joined = [...joined, ...full.joined];
       prefixes = [...new Set([...prefixes, ...full.prefixes])];

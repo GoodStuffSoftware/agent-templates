@@ -325,11 +325,15 @@ export function publicNameTokens(discovered) {
 // repos discovery confirmed public, from a local checkout or an installed
 // marketplace clone. Only the PUBLISHED copy (the origin default branch) is
 // read: a name typed into a working tree but never pushed is not public yet.
-// Returns exact-match names, same rule as publicNameTokens().
+// Only repos under one of `ownOwners` (the operator's own confirmed owners,
+// lower case) count, so another owner's manifest exempts nothing.
+// Returns exact-match names; the caller passes them as `marketplaceNames`,
+// which never remove a name listed in the token file.
 export function marketplacePublicNames({
-  publicUrls = [], localRepos = [], knownMarketplacesPath, exec = defaultExec,
+  publicUrls = [], ownOwners = new Set(), localRepos = [], knownMarketplacesPath, exec = defaultExec,
 } = {}) {
-  const wanted = new Set(publicUrls.map((u) => normalizeGitUrl(u)));
+  const own = publicUrls.filter((u) => ownOwners.has(githubOwnerRepo(u)?.owner.toLowerCase()));
+  const wanted = new Set(own.map((u) => normalizeGitUrl(u)));
   const dirs = [];
   for (const r of localRepos) {
     if (r.checkoutPath && wanted.has(normalizeGitUrl(r.htmlUrl))) dirs.push(r.checkoutPath);

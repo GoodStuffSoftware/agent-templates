@@ -1183,7 +1183,7 @@ test('canary --if-enabled: the sweep switch alone runs it (publication_leak_repo
   assert.match(routine, /Sweep canary\*\*: run this as part of STEP 2\.5 whenever `publication_leak_sweep`/);
 });
 
-test('detect.mjs: a public marketplace name is no derived-project-name hit; a private name still is', () => {
+test('detect.mjs: a marketplace name never overrides a token-file name; private names still hit', () => {
   const { dir, cleanup } = makeFixture();
   const repo = buildRepoWith({ 'README.md': 'install from zzzmarket by Zzz Maker\nalso zzzsecretproj and zzzdraftname\n' });
   try {
@@ -1223,8 +1223,8 @@ test('detect.mjs: a public marketplace name is no derived-project-name hit; a pr
     const leaks = res.json.signals.filter((x) => x.kind === 'publication_leak');
     const detail = JSON.stringify(leaks);
     assert.match(detail, /derived-project-name/, JSON.stringify(res.json.signals));
-    // One signal per hit: README line 1 holds only public names, line 2 only private ones.
-    assert.doesNotMatch(detail, /README[.]md:1(?![0-9])/);
+    // Line 1 holds the marketplace names, listed in the token file too: they still hit.
+    assert.match(detail, /README[.]md:1(?![0-9])/);
     assert.match(detail, /README[.]md:2(?![0-9])/);
   } finally { cleanup(); repo.cleanup(); }
 });
@@ -1237,8 +1237,10 @@ test('marketplacePublicNames: reads an installed clone of a public repo, never o
     const known = join(dir, 'known_marketplaces.json');
     writeFileSync(known, JSON.stringify({ m: { source: { source: 'github', repo: 'example-org/mkt' }, installLocation: clone } }));
     const exec = () => JSON.stringify({ name: 'zzzmarket', owner: { name: 'Zzz Maker' } });
-    const names = (publicUrls) => marketplacePublicNames({ publicUrls, knownMarketplacesPath: known, exec });
+    const names = (publicUrls, owner = 'example-org') => marketplacePublicNames({ publicUrls, ownOwners: new Set([owner]), knownMarketplacesPath: known, exec });
     assert.deepEqual(names(['https://github.com/example-org/mkt']), ['zzzmarket', 'Zzz Maker']);
     assert.deepEqual(names(['https://github.com/example-org/other']), []);
+    // A repo under another owner (a fork, say) exempts nothing, public or not.
+    assert.deepEqual(names(['https://github.com/example-org/mkt'], 'operator'), []);
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
