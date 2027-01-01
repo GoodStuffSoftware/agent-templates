@@ -69,7 +69,7 @@ export const REGISTRY = [
   { id: 'self_review_parity', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['self_review_parity'], hooks: [], guards: [], cost: 'inject',
     saving: hold('review FIX rate and post-pass defects per writer, held-out vs control'), benefit: null },
   // unitsPer 0.077: the 10-16 measured units of one gh poll result, used as the stand-in for one git-state call result.
-  { id: 'git_brief', class: T, holdout: ho('off', 'git_state_calls', 0.077), options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
+  { id: 'git_brief', class: T, holdout: ho('off', 'git_state_calls', 0.077), options: ['git_brief', 'git_brief_scope'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
     saving: hold('git-state Bash calls per session, held-out vs control'), benefit: null },
   { id: 'subagent_handoff_limits', class: T, options: ['subagent_*'], hooks: ['subagent-context.mjs'], guards: ['handoff-hard-limit'],
     cost: 'inject+deny', saving: none('context growth of workers capped'), benefit: { ...obs('context handoffs (workers told to hand off before overflow) and workers stopped at the hard limit'), context_handoffs: true } },
