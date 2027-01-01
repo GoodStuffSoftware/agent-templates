@@ -451,7 +451,7 @@ test('cli: prints the line, exits 0, and logs a run row; outside a repository it
 const HOOK = 'hooks/git-brief.mjs';
 
 test('hook: SessionStart and SubagentStart each inject one additionalContext line with no refresh clause, and log it', () => withRepos(({ work, fx }) => {
-  const env = { AGENT_COMPANION_STATE_DIR: fx.stateDir };
+  const env = { AGENT_COMPANION_STATE_DIR: fx.stateDir, CLAUDE_PLUGIN_OPTION_GIT_BRIEF_SCOPE: 'all' };
   const s = runHook(HOOK, { session_id: 'sess-1', cwd: work, source: 'startup' }, { env, args: ['--event', 'session-start'] });
   assert.equal(s.status, 0);
   assert.equal(s.json.hookSpecificOutput.hookEventName, 'SessionStart');
@@ -526,7 +526,29 @@ test('hooks.json registers the hook on SessionStart and SubagentStart; plugin.js
   const plugin = JSON.parse(readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8'));
   assert.equal(plugin.userConfig.git_brief.type, 'boolean');
   assert.equal(plugin.userConfig.git_brief.default, true);
+  assert.equal(plugin.userConfig.git_brief_scope.default, 'main');
 });
+
+// [name, env, does a subagent get the line]. The main session gets it in every case but "off".
+const SCOPES = [
+  ['unset: main session only', {}, false],
+  ['git_brief set true by hand keeps subagents', { CLAUDE_PLUGIN_OPTION_GIT_BRIEF: 'true' }, true],
+  ['scope all', { CLAUDE_PLUGIN_OPTION_GIT_BRIEF_SCOPE: 'all' }, true],
+  ['scope main beats an explicit git_brief true', { CLAUDE_PLUGIN_OPTION_GIT_BRIEF: 'true', CLAUDE_PLUGIN_OPTION_GIT_BRIEF_SCOPE: 'main' }, false],
+  ['empty git_brief reads as unset', { CLAUDE_PLUGIN_OPTION_GIT_BRIEF: '' }, false],
+];
+for (const [name, extra, worker] of SCOPES) {
+  test(`hook scope: ${name}`, () => withRepos(({ work, fx }) => {
+    const env = { AGENT_COMPANION_STATE_DIR: fx.stateDir, CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE: '0', ...extra };
+    const s = runHook(HOOK, { session_id: 'sc', cwd: work }, { env, args: ['--event', 'session-start'] });
+    assert.match(s.json.hookSpecificOutput.additionalContext, /^Git: /);
+    const a = runHook(HOOK, { session_id: 'sc', agent_id: 'ag', cwd: work }, { env, args: ['--event', 'subagent-start'] });
+    assert.equal(a.status, 0);
+    assert.equal(a.stdout !== '', worker);
+    const rows = readJsonl(join(fx.stateDir, 'telemetry', 'git-brief.jsonl'));
+    assert.equal(rows.length, worker ? 2 : 1, 'a skipped subagent start writes no row');
+  }));
+}
 
 // --- speed: cache, deadline, no-repo path ---------------------------------------
 
@@ -602,7 +624,7 @@ test('no-repo path: nothing is spawned, outcome not-repo, no cache written', () 
 });
 
 test('hook: a repeat start within the TTL is answered from the cache with one git status', () => withRepos(({ work, fx }) => {
-  const env = { AGENT_COMPANION_STATE_DIR: fx.stateDir };
+  const env = { AGENT_COMPANION_STATE_DIR: fx.stateDir, CLAUDE_PLUGIN_OPTION_GIT_BRIEF_SCOPE: 'all' };
   const args = ['--event', 'subagent-start'];
   const a = runHook(HOOK, { session_id: 's5', agent_id: 'a', cwd: work }, { env, args });
   const b = runHook(HOOK, { session_id: 's5', agent_id: 'b', cwd: work }, { env, args });
