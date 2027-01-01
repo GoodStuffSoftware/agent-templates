@@ -9,6 +9,9 @@ import { makeFixture, runHook, decisionOf } from './helpers.mjs';
 import { parseShellRead, resolveRange, isOutputFile, outlineOf, outlineKind, countLinesIn, mayBeShellRead } from '../hooks/lib/read-shell.mjs';
 import { decide, decideShell, invalidate, record } from '../hooks/lib/read-dedupe.mjs';
 
+// These cases are written against a 300 line cap; the shipped default is covered in shipped-defaults.test.mjs.
+process.env.CLAUDE_PLUGIN_OPTION_READ_CAP_LINES = '300';
+
 // --- unit: parseShellRead -----------------------------------------------------
 
 const P = (c) => parseShellRead(c);
