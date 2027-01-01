@@ -265,8 +265,9 @@ function leadSessionsOf(rows) {
   for (const r of rows || []) {
     const mainReq = Object.values(r.tok || {}).reduce((a, mt) => a + ((mt && mt.m && mt.m[5]) || 0), 0);
     if (mainReq <= 0) continue;
-    const e = sess.get(r.sid) || { sid: r.sid, proj: null };
+    const e = sess.get(r.sid) || { sid: r.sid, proj: null, hours: new Set() };
     if (!e.proj && r.proj) e.proj = r.proj;
+    e.hours.add(r.hour);
     sess.set(r.sid, e);
   }
   return sess;
@@ -327,6 +328,7 @@ export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = 
   let unreadable = 0;
   const unreadFiles = []; // which ones (the first MAX_UNREAD_LISTED), so a later run can tell whether a file has changed
   let noFigure = 0;
+  let sessionHours = 0; // active hours of the sessions that were read: the denominator of autoPerSessionHour
   let cur = null;
   const lost = (why, st) => {
     unreadable += 1;
@@ -345,10 +347,11 @@ export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = 
     if (!st) { lost('missing', null); continue; }
     const v = buildVersionOfTail(path);
     if (v) versions[v] = (versions[v] || 0) + 1;
-    if (st.mtimeMs < fromMs) continue; // nothing was written to it on or after the day's start
+    if (st.mtimeMs < fromMs) { sessionHours += e.hours.size; continue; } // nothing was written to it on or after the day's start
     if (stop && stop()) return deferredPart();
     let recs = [];
     try { recs = compactionRecordsOfFile(path, { chunkBytes }); } catch { lost('read error', st); continue; }
+    sessionHours += e.hours.size;
     const mine = [];
     for (const j of recs) {
       const t = Date.parse(j.timestamp);
@@ -368,7 +371,9 @@ export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = 
   return {
     leadSessions: sess.size, unreadable, ...(unreadFiles.length ? { unreadFiles } : {}),
     ...(unreadable > unreadFiles.length ? { statesDigest: leadStatesDigest({ rows, transcriptsRoot, locate }) } : {}), sessionsWithCompaction: out.length,
-    total: out.reduce((a, s) => a + s.n, 0), withoutTokenFigure: noFigure, medianPreTokens: median(all),
+    total: out.reduce((a, s) => a + s.n, 0), sessionHours,
+    autoPerSessionHour: sessionHours ? Math.round((out.reduce((a, s) => a + s.auto, 0) / sessionHours) * 1000) / 1000 : null,
+    withoutTokenFigure: noFigure, medianPreTokens: median(all),
     rows: out.map(({ pre, ...rest }) => rest), versions,
   };
 }

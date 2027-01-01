@@ -47,6 +47,7 @@ import { scanPinnedModels, findingKey } from './lib/pinned-model.mjs';
 import { routineModelDrift, sessionRecordRoot } from './lib/routine-model-drift.mjs';
 import { deriveTokens } from './lib/leak-scan-core.mjs';
 import { makeScrubber } from './lib/scrub.mjs';
+import { applyCadence, weeklyKinds, WEEKLY_KINDS_DEFAULT } from './lib/scout-cadence.mjs';
 import { checkWindowDrift, settingForms } from './lib/cache-advisor.mjs';
 import { stateDir as advisorStateDir } from '../hooks/lib/context.mjs';
 import { sessionStartOverflow, overflowLine, readRules, isOperatorRule } from '../hooks/lib/rules.mjs';
@@ -1942,13 +1943,24 @@ if (opt('decision_register', true) && !suppressedKinds.has('decision_review_due'
   } catch { /* the register is advisory: never block the scout */ }
 }
 
+// Weekly kinds leave the daily report here, after the decision register has seen them.
+const cadence = applyCadence({
+  signals,
+  kinds: weeklyKinds(opt('scout_weekly_kinds', WEEKLY_KINDS_DEFAULT)),
+  held: baseline.weeklyHeld,
+  weeklyAt: baseline.weeklyAt,
+  nowMs: nowDate().getTime(),
+});
+signals.splice(0, signals.length, ...cadence.signals);
+Object.assign(next, cadence.next);
+
 writeFileSync(baselineFile, JSON.stringify({ ...baseline, ...next }, null, 2));
 
 // Persist the latest result too. A locally SCHEDULED scout has no human at the
 // keyboard when it runs; writing this lets the SessionStart hook surface any
 // unresolved signal in the next interactive session — the zero-token way for a
 // scheduled check to reach a person without waking a model to relay it.
-const scoutResult = { checkedAt: now, changed: signals.length > 0, signals };
+const scoutResult = { checkedAt: now, changed: signals.length > 0, signals, held: cadence.heldKinds };
 try {
   writeFileSync(stateFile('scout-latest.json'), JSON.stringify(scoutResult, null, 2));
 } catch { /* reporting still goes to stdout */ }

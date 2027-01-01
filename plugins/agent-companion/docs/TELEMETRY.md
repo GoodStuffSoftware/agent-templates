@@ -29,6 +29,7 @@ ${AGENT_COMPANION_STATE_DIR}                      # override, mostly for tests
     resource-gate.jsonl           # one row per resource-gate decision (denied, hinted, rewritten)
     unknown-agent-types.jsonl    # harness drift signal
     struggle.jsonl               # one row per scored operator prompt (scores only; struggle detector)
+    compactions.jsonl             # one row per compaction (time, session, auto or manual)
     fixtures.jsonl                # every row from a test/verify session (see Fixtures below)
   state/
     baseline.json                 # last-seen harness version + counters

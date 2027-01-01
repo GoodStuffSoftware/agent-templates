@@ -6,6 +6,8 @@
 //               then prints one stdout line pointing the summary at the marker and the state file
 //   compact     SessionStart(compact): re-inject the marker's pointers and the tail of its state file, only when the
 //               marker's first file is a SESSION-STATE.md (otherwise nothing; the last-compaction time is still kept)
+// The two compaction events also carry the note for a session that keeps auto-compacting (scripts/lib/compact-loop.mjs),
+// which has its own option and works with checkpoint off.
 // Main session only. Fails open: any error is silence (exit 0, no output). The marker contract and the helpers live in
 // scripts/lib/checkpoint.mjs; docs/CHECKPOINT.md (stage 3) describes the whole flow.
 //
@@ -15,6 +17,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readStdin, opt, passthrough, sessionIsSubagent } from './lib/context.mjs';
 import { parseTrigger, readMarker, markerPath, autoPrecompact, writeLastCompact } from '../scripts/lib/checkpoint.mjs';
+import { recordCompaction, loopNote } from '../scripts/lib/compact-loop.mjs';
 
 const REINJECT_DEFAULT = 3000;
 const REINJECT_CEILING = 9000;
@@ -81,9 +84,7 @@ function onPrecompact(p) {
   process.exit(0);
 }
 
-function onCompact(p) {
-  if (sessionIsSubagent(p)) return;
-  if (p.source !== undefined && p.source !== 'compact') return;
+function checkpointText(p) {
   const sid = String(p.session_id || '');
   // A compaction really happened: only now does "since the last compaction" move (a PreCompact
   // that failed or was cancelled must not downgrade a model-run marker).
@@ -111,17 +112,33 @@ function onCompact(p) {
       if (tail) lines.push(`--- ${short(m.files[0])} (SESSION-STATE, last ${tail.length} chars) ---`, tail);
     }
   } catch { /* pointers only */ }
-  emit('SessionStart', lines.join('\n'));
+  return lines.join('\n');
+}
+
+function onCompact(p, checkpoint) {
+  if (sessionIsSubagent(p)) return;
+  if (p.source !== undefined && p.source !== 'compact') return;
+  let text;
+  try { text = checkpoint ? checkpointText(p) : undefined; } catch { /* the note still goes out */ }
+  let note;
+  try { note = loopNote(String(p.session_id || '')); } catch { /* fail open */ }
+  const both = [text, note].filter(Boolean).join('\n\n');
+  if (both) emit('SessionStart', both);
 }
 
 try {
   const p = readStdin();
-  if (opt('checkpoint', true) && p && typeof p === 'object') {
+  if (p && typeof p === 'object') {
     const ev = eventArg();
-    if (ev === 'prompt') onPrompt(p);
+    const checkpoint = opt('checkpoint', true);
+    if (ev === 'precompact' && !sessionIsSubagent(p)) {
+      try { recordCompaction(String(p.session_id || ''), p.trigger); } catch { /* fail open */ }
+    }
+    if (ev === 'compact') onCompact(p, checkpoint);
+    else if (!checkpoint) { /* nothing else to do */ }
+    else if (ev === 'prompt') onPrompt(p);
     else if (ev === 'chapter') onChapter(p);
     else if (ev === 'precompact') onPrecompact(p);
-    else if (ev === 'compact') onCompact(p);
   }
 } catch { /* fail open */ }
 passthrough();

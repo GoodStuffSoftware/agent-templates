@@ -19,6 +19,11 @@ import { openCodeDb, internName, closeDb } from '../scripts/lib/code-index/db.mj
 import { normPath } from '../scripts/lib/code-index/repos.mjs';
 import { indexDir } from '../hooks/lib/code-index-hook.mjs';
 
+// These cases exercise the knowledge check, which ships off; the shipped default is covered in shipped-defaults.test.mjs.
+process.env.CLAUDE_PLUGIN_OPTION_KNOWLEDGE_CHECK = '1';
+// A hold-out leaves an explicit setting alone unless told otherwise.
+process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_OVERRIDE_EXPLICIT = 'knowledge_check';
+
 const RATE = 0.1;
 const ENV = { CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE: String(RATE) };
 

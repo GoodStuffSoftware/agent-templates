@@ -13,6 +13,9 @@ import {
 } from '../hooks/lib/resource-line.mjs';
 import { evaluate } from '../hooks/lib/poll-guard.mjs';
 
+// These cases exercise keep-warm, which ships off; the shipped default is covered in shipped-defaults.test.mjs.
+process.env.CLAUDE_PLUGIN_OPTION_KEEP_WARM = '1';
+
 const HOOK = 'hooks/advisory-b.mjs';
 const SID = 'kw-lead-1';
 const run = (event, payload, env) => runHook(HOOK, payload, { args: ['--event', event], env });
