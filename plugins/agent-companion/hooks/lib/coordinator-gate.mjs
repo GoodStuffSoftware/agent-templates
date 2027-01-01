@@ -20,17 +20,18 @@ import { homeRoot, readJson, writeJsonAtomic, stateFile } from './context.mjs';
 
 export const TAGS = Object.freeze(['QUESTION', 'BLOCKED', 'DONE', 'CHANGE', 'FINDING', 'ANSWER', 'CLOUD-TEST']);
 export const MODES = Object.freeze(['block', 'warn', 'off']);
-export const DEFAULT_MODE = 'warn';
+export const DEFAULT_MODE = 'off';
 export const DENY_REASON = 'Messages to your coordinator start with a tag: QUESTION, BLOCKED, DONE, CHANGE, FINDING, ANSWER (each in capitals, with or without a colon) or CLOUD-TEST: <branch> <40-hex sha> [suite] (exactly that shape). Put status on your card or task list. If this needs the coordinator, resend it with the right tag.';
 export const WARN_NOTE = 'agent-companion: your message to the coordinator was sent, but it has no tag. Start the next one with QUESTION, BLOCKED, DONE, CHANGE, FINDING or ANSWER (capitals), and put status on your card or task list.';
 export const STANDING_RULE_TEXT = 'Messages to your coordinator start with QUESTION: (decision needed), BLOCKED: (stuck), DONE: (hand-back), CHANGE: (plan changed), FINDING: (new risk or fact), ANSWER: (reply) or CLOUD-TEST: <branch> <sha40> [suite] (a cloud test run request).\nStatus goes on your task card or task list; never message the coordinator to report progress or acknowledge.';
 
-// block, warn (the default) or off; the plain off spellings (false, 0, no) read as off like the other guards' options;
-// anything else is the shipped default.
+// block, warn or off (the default, also when unset). The plain off spellings (false, 0, no) read as off like the other guards'
+// options; any other value someone set reads as warn, as it did while warn was the default.
 export function modeFrom(value) {
   const v = String(value ?? '').trim().toLowerCase();
   if (/^(false|0|no|none|disabled)$/.test(v)) return 'off';
-  return MODES.includes(v) ? v : DEFAULT_MODE;
+  if (!v) return DEFAULT_MODE;
+  return MODES.includes(v) ? v : 'warn';
 }
 
 const CLOUD_TEST_SHAPE = /^\s*(?:\*\*|__)?\s*[A-Za-z0-9._/-]{1,200} [0-9a-f]{40}(?: [A-Za-z0-9._-]{1,60})?\s*$/;

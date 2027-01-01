@@ -120,7 +120,7 @@ test('registered beside read-dedupe on the Read matcher, with the options declar
   assert.ok(block.hooks.some((h) => h.args.some((a) => a.endsWith('hooks/read-cap.mjs'))));
   const cfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig;
   assert.equal(cfg.read_cap.default, true);
-  assert.equal(cfg.read_cap_lines.default, 300);
+  assert.equal(cfg.read_cap_lines.default, 700);
   assert.equal(cfg.interrupted_worker_notice.default, true);
 });
 

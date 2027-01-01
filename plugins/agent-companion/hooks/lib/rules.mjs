@@ -494,7 +494,7 @@ export function effectiveRule(r) {
   if (r && r.scheduleInvalid) return { ...r, enabled: false };
   // The shipped knowledge check replaces these two hand-written rules: while it is on they stay in the file and in
   // `rules list` (marked superseded) but never fire, so the check is not doubled. With knowledge_check off they work as written.
-  if (r && r.superseded && opt('knowledge_check', true) !== false) return { ...r, enabled: false };
+  if (r && r.superseded && opt('knowledge_check', false) !== false) return { ...r, enabled: false };
   if (!r || !r.activeFrom) return r;
   const reached = rolloutActive(r.activeFrom);
   if (!r.after) return reached ? r : { ...r, enabled: false };
@@ -758,8 +758,8 @@ export function gateSatisfied(gate, sessionId, assumeChild = false, text = '', c
     }
   }
 
-  // gate:'knowledge_check' is the knowledge_check option (default on), the switch for the whole shipped knowledge check.
-  if (gate === 'knowledge_check') return opt('knowledge_check', true) !== false;
+  // gate:'knowledge_check' is the knowledge_check option (default off), the switch for the whole shipped knowledge check.
+  if (gate === 'knowledge_check') return opt('knowledge_check', false) !== false;
 
   // gate:'cloud-test-runners' holds while the private runner registry (config/cloud-test-runners.json) lists a trigger for the
   // repo that `cwd` belongs to (origin read from the git config files, a worktree resolving to its main repo). No cwd, a cwd

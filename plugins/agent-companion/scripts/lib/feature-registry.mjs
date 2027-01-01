@@ -66,7 +66,7 @@ export const REGISTRY = [
   // Held out with option self_review_parity (boolean, default true; added to the manifest by the switches leg).
   // unitsPer 1.0: one review FIX round (a reviewer pass plus a fix pass) is roughly one 1.14 u cache rebuild at 200K opus;
   // conservative estimate, no measured figure.
-  { id: 'self_review_parity', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['self_review_parity'], hooks: [], guards: [], cost: 'inject',
+  { id: 'self_review_parity', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['self_review_parity', 'self_review_holdout_rate'], hooks: [], guards: [], cost: 'inject',
     saving: hold('review FIX rate and post-pass defects per writer, held-out vs control'), benefit: null },
   // unitsPer 0.077: the 10-16 measured units of one gh poll result, used as the stand-in for one git-state call result.
   { id: 'git_brief', class: T, holdout: ho('off', 'git_state_calls', 0.077), options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
@@ -99,7 +99,7 @@ export const REGISTRY = [
   { id: 'struggle_detector', class: T, holdout: ho('off', 'corrections', 0.5, true), options: ['struggle_detector'], hooks: ['struggle-detector.mjs'], guards: [], cost: 'inject',
     saving: hold('flagged prompts after a fire and operator corrections per session, held-out vs control'), benefit: null },
   // unitsPer 1.0: one review blocker or partial costs a fix round (see self_review_parity); conservative estimate.
-  { id: 'knowledge_check', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['knowledge_check*'], hooks: [], guards: [], cost: 'inject',
+  { id: 'knowledge_check', class: T, holdout: { ...ho('off', 'review_fix', 1.0), shippedOff: true }, options: ['knowledge_check*'], hooks: [], guards: [], cost: 'inject',
     saving: hold('review blockers and partials per builder worker, held-out vs control'), benefit: null },
   { id: 'knowledge_capture', class: T, holdout: ho('off', 'corrections', 0.5, true), options: ['knowledge_capture', 'knowledge_actions'], hooks: ['knowledge-capture.mjs'], guards: [], cost: 'inject',
     saving: hold('operator corrections per 100 prompts, held-out vs control. Use: worker LESSON lines go to a log (not into rules); a script turns the repeats into a list of at most ten (knowledge.mjs repeats) that the maintainer reads when planning a release. Kept only if the list led to a permanent fix within four weeks of 0.36.20'), benefit: null },
