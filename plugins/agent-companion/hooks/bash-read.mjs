@@ -6,7 +6,8 @@
 // a Read (hooks/lib/read-dedupe.mjs: decideShell), so a shell read and a Read of the same lines count once:
 //   - the lines are already in this agent's context and the file is unchanged   -> deny (read_dedupe)
 //   - the call reads more than read_cap_lines lines at once                     -> deny (read_cap)
-//   - the first read of a file over 400 lines                                   -> allow, with a compact outline as additionalContext
+//   - the first whole-file read of a file over 400 lines                        -> allow, with a compact outline as additionalContext
+//     (the denial of a repeat whole-file read carries it too; a range is never outlined)
 // A denial names the equivalent Read call (file_path, offset, limit); the identical command, repeated, runs (dedupe's escape hatch).
 //
 // Also two denies that are not reads, both for a subagent only (the main thread is untouched):
@@ -123,6 +124,8 @@ try {
     let msg;
     if (v.reason === 'covered') {
       msg = `Unchanged since your earlier read (lines ${a}-${b}). If that content is no longer in your context, repeat this command and it will run. Equivalent: ${readCall(a, b - a + 1)}.`;
+      const o = a === 1 && b === total && bigLines > rd.OUTLINE_MIN_LINES ? outlineOf(text, file, OUTLINE_MAX_CHARS) : '';
+      if (o) msg += `\n[agent-companion] outline of ${r.file} (${total} lines, name:line): ${o}. Read offset/limit from these line numbers.`;
     } else if (v.reason === 'cap') {
       msg = `That reads ${b - a + 1} lines in one call, over the ${v.cap}-line cap. Read ${v.cap} at a time: ${readCall(a, v.cap)}, or grep -n for the symbol you need first and Read offset/limit 80. ${REPEAT}`;
     }

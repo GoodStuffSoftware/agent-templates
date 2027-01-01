@@ -753,7 +753,7 @@ contend for a lock.
 | `est_chars_avoided` | number | `deny`: estimated characters the denied read would have returned (lines x (average line length + 7)); every other outcome: 0 |
 | `est_chars` | number \| absent | the same estimate, kept on `allow` and `retry-ran` rows too: what that read cost, or would have cost had it been denied |
 | `outcome` | `deny` \| `retry-ran` \| `allow` \| `lock-timeout` | `deny`: the read was refused. `retry-ran`: the same request came again after a denial and ran. `allow`: a repeat-eligible read ran (see `allow_reason`). `lock-timeout`: the state lock was not taken within its wait, the hook failed open (for a `post`, a read went unrecorded) |
-| `deny_chars` | number \| absent | `deny` only: characters of the denial text the model received (the cost side of `est_chars_avoided`) |
+| `deny_chars` | number \| absent | `deny` only: characters of the denial text the model received, outline included (the cost side of `est_chars_avoided`) |
 | `age_ms` | number \| absent | `deny`, `allow` (repeat-eligible) and `retry-ran`: the time since the file's original read was recorded |
 | `deny_at` | ISO 8601 string \| absent | `retry-ran` only: when the denial that was retried happened |
 | `allow_reason` | string \| absent | `allow` only: `aged` (the record outlived the age cap), `uncovered` (the lines were not all in earlier reads), `small` (under the size threshold). Rows written before 0.31.48 may also carry `builtin-last` (the exact repeat of the last read, then left to Claude Code's own stub, removed in 2.1.317) |
@@ -764,7 +764,7 @@ contend for a lock.
 | `source` | `shell` \| absent | `shell`: the row came from `hooks/bash-read.mjs` (a `sed -n`, `cat`, `head`, `tail`, `Get-Content` or `awk` read) rather than from a Read; it shares the Read's per-agent ledger |
 | `reason` | `covered` \| `cap` \| absent | `deny` rows of the shell hook: which rule refused (`covered`: already in context; `cap`: over `read_cap_lines`). Rows written before 0.36.22 may also say `budget` (a retired per-file budget); they count for nothing |
 
-The `outline` outcome marks a first read of a file over 400 lines that carried its outline. Rows written before 0.36.22 may also hold a `nudge` outcome or a `lines_read` field from the retired budget; nothing reads them.
+The `outline` outcome marks a whole-file read of a file over 400 lines that ran and carried its outline; ranged reads never get one. An outline sent with a denial is counted in that row's `deny_chars`. Rows written before 0.36.22 may also hold a `nudge` outcome or a `lines_read` field from the retired budget; nothing reads them.
 
 The effect for a review: `sum(est_chars_avoided) - sum(deny_chars)` is what stayed
 out of context, a ceiling, because a `retry-ran` row means the agent did not have
