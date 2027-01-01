@@ -2,8 +2,12 @@
 // plugins/agent-companion/skills/docs-standard/SKILL.md (Checks section).
 {
   // The base rules live in the plugin skill; this repo extends them.
-  "config": { "extends": "./plugins/agent-companion/skills/docs-standard/markdownlint.jsonc" },
-  "customRules": ["markdownlint-rule-relative-links", "markdownlint-rule-search-replace", "./plugins/agent-companion/skills/docs-standard/size-caps.cjs"],
+  "config": {
+    "extends": "./plugins/agent-companion/skills/docs-standard/markdownlint.jsonc",
+    // Rule 12 starts at the oldest version whose entries, and all after, pass.
+    "changelog-entries": { "since": "0.36.23" }
+  },
+  "customRules": ["markdownlint-rule-relative-links", "markdownlint-rule-search-replace", "./plugins/agent-companion/skills/docs-standard/size-caps.cjs", "./plugins/agent-companion/skills/docs-standard/changelog-entries.cjs"],
   "globs": [
     "**/*.md",
     "!node_modules/**",
