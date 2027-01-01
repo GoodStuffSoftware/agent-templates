@@ -54,3 +54,28 @@ test('at the limit only the named file may be written', () => {
   const none = { record: () => null, deliverable: () => BD('Fix the login page.'), platform: 'win32' };
   assert.equal(handoffExtra({ tool_name: 'Write', tool_input: { file_path: 'C:/Box/w/drafts/moves-plan.md' } }, none), null);
 });
+
+test('a relative path written from above a folder with no .git means the worker folder itself', () => {
+  const cwd = 'C:/Box/loose/drafts/research/maker';
+  const at = (brief, dir = cwd) => briefDeliverable(brief, 'win32', { cwd: dir, exists: (p) => p === dir });
+  const rel = back('drafts/research/maker/rails-findings.md');
+  assert.equal(at(`Write it to ${rel} as you go.`), `${cwd}/rails-findings.md`);
+  assert.equal(at(`Read first, in ${back(cwd)}: a.txt. \nWrite it to ${rel}.`), `${cwd}/rails-findings.md`);
+  assert.equal(at(`The same layout is in C:/Box/other/drafts/research/maker. \nWrite it to ${rel}.`), null);
+  assert.equal(at('Write it to research/other/rails-findings.md.'), null); // not the folder's own names
+  assert.equal(at('Write it to maker/rails-findings.md.'), null); // one folder name is too little to go on
+  assert.equal(briefDeliverable(`Write it to ${rel}.`, 'win32', { cwd, exists: (p) => p === cwd || p === `${cwd}/.git` }), null); // a repo root
+});
+
+test('at the limit no other write and no other command is let through', () => {
+  const brief = SHAPES[0][1];
+  const find = { record: () => null, deliverable: () => BD(brief), platform: 'win32' };
+  const other = 'C:/Box/w/drafts/other-plan.md';
+  for (const tool_name of ['Write', 'Edit', 'MultiEdit']) assert.equal(handoffExtra({ tool_name, tool_input: { file_path: other } }, find), null, tool_name);
+  for (const command of [
+    'node C:/Box/w/run.mjs', 'git commit -m done', 'rm C:/Box/w/drafts/moves-plan.md', `echo x >> ${other}`, `echo x > ${other}`,
+    'echo x >> C:/Box/w/drafts/moves-plan.md && node C:/Box/w/run.mjs', 'cat C:/Box/w/drafts/moves-plan.md | sh',
+  ]) assert.notEqual(handoffExtra({ tool_name: 'Bash', tool_input: { command } }, find), true, command);
+  assert.equal(handoffExtra({ tool_name: 'PowerShell', tool_input: { command: 'node run.mjs' } }, find), null);
+  assert.equal(handoffExtra({ tool_name: 'Agent', tool_input: {} }, find), null);
+});

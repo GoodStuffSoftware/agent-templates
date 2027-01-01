@@ -324,7 +324,7 @@ const REL = /(?<![A-Za-z0-9_.~\\/<>-])(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]*[A
 const WHERE = /^\s*(?:in|into|under|inside|next to|beside|alongside)\s/i; // "REVIEW-a.md in that folder"
 
 // With a third argument `{ cwd, exists }` (exists defaults to fs.existsSync) a relative name is read too: one with a folder part is tried against cwd,
-// then each parent up to and including the folder that holds .git (file or folder), nearest first (no .git: cwd only); a bare one joins the one
+// then each parent up to and including the folder that holds .git (file or folder), nearest first (no .git: cwd only, and see ownFolder); a bare one joins the one
 // absolute folder its own sentence or the sentence directly before names (a path to a file there counts as its folder only when the name is followed by "in|next to ..."). Either way the folder must exist. Without it, only absolute paths count.
 export function briefDeliverable(brief, platform = process.platform, opts = null) {
   try {
@@ -356,6 +356,22 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
       }
       return (roots = c ? [c] : []); // no .git found: the worker's own folder only
     };
+    // No .git anywhere above, so no parent can be tried: a path whose folders (two or more) are the last folders of the worker's own folder means
+    // that folder. Not when the brief also writes those folder names inside a different absolute path: then it may mean the other one.
+    const ownFolder = (dir) => {
+      const [own, ...more] = cwdRoots();
+      if (!own || more.length || !dir.includes('/') || exists(own + '/.git')) return null;
+      const fold = (s) => (win ? s.toLowerCase() : s);
+      const tail = fold(`/${dir}/`);
+      if (!fold(`${own}/`).endsWith(tail)) return null;
+      for (const f of text.matchAll(PATH_G)) {
+        const p = `${f[0].replace(TRIM_TAIL, '').replace(/\\+/g, '/').replace(/\/+$/, '')}/`;
+        for (let i = fold(p).indexOf(tail); i >= 0; i = fold(p).indexOf(tail, i + 1)) {
+          if (pathKey(p.slice(0, i + tail.length - 1), platform, true) !== pathKey(own, platform, true)) return null;
+        }
+      }
+      return own;
+    };
     const aliases = new Map(); // "W" -> the one folder the brief says it stands for, or null when it says two
     for (const m of text.matchAll(ALIAS)) {
       const dir = m[2].replace(TRIM_TAIL, '').replace(/[\\/]+$/, '');
@@ -379,7 +395,7 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
         const q = win ? p.replace(/\\/g, '/') : p;
         const cut = q.lastIndexOf('/');
         const dirs = cut < 0 ? [folderNear(m.index, WHERE.test(text.slice(end, end + 40)))] : cwdRoots().map((r) => `${r}/${q.slice(0, cut)}`);
-        const dir = dirs.find((d) => d && exists(d));
+        const dir = dirs.find((d) => d && exists(d)) ?? (cut < 0 ? null : ownFolder(q.slice(0, cut)));
         if (dir) full = `${dir}/${q.slice(cut + 1)}`;
       }
       const key = full && pathKey(full, platform, true);
