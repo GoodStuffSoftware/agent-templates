@@ -55,17 +55,17 @@ effect in user or managed scope. A user who already has options there can run
 `/ac settings migrate --dry-run`, then `/ac settings migrate`, to copy them into
 the settings home (it never edits `settings.json`; it lists the keys that can now
 be removed). The README's "Settings" section has the order the sources are read
-in. The defaults are the recommended ones. Two are worth a conscious decision:
+in. The defaults are the recommended ones. These are worth a conscious decision:
 
 - `telemetry_endpoint`: empty means telemetry stays on this machine. Set it
   only if an Agent Audit ingest exists to receive it; the token goes in the
   `AGENT_AUDIT_TOKEN` environment variable, never in plugin config.
-- `premium_max_concurrent`: the Fable/Opus instance cap. Default 2.
+- `premium_max_concurrent`: the Fable/Opus instance cap. Default 2. To size
+  fan-out width for this machine: `node scripts/capacity.mjs --text`.
 - `inherit_guard`: `"warn"` (default) or `"block"`. Block denies a spawn
   that would inherit BOTH model and effort from a premium-tier lead (opus,
   fable, mythos) with no `WEIGHT:` line and no `TYPE:` the table knows
   (un-TYPEd Explore/Plan spawns included); the deny says what to add.
-- `capacity_probe`: deprecated since 0.36.1, no effect (the line now comes with `shared_resources_line`). A session-start line estimating how many concurrent Claude Code SESSIONS (not individual subagents/teammates, which run in-process) THIS machine can carry, from free memory and cpu count, with a policy of idle-teammates-ok or stop-between-rounds. Useful alongside `premium_max_concurrent` when sizing fan-out width: `node scripts/capacity.mjs --text`.
 - `publication_leak_sweep`: EMPTY/OFF BY DEFAULT (fully disabled, silent,
   zero git/API activity). The master switch for the daily scout's
   after-the-fact backstop against a real-name leak reaching origin, not a
@@ -81,7 +81,7 @@ in. The defaults are the recommended ones. Two are worth a conscious decision:
 
 **Why local:** the stateful signals (harness version delta, zero denials across
 real spawn activity, inherited-model spawns, unknown agent types) live in
-`~/.claude/plugins/data/agent-companion-<marketplace>/`. Only a session on this
+`~/.claude/agent-companion/`. Only a session on this
 machine can read them.
 
 Use the desktop app's `scheduled-tasks` MCP (the `schedule` skill wraps it)
@@ -103,20 +103,19 @@ routine placement note. Full text: the plugin README, "Routine pin rule".
 
 **Pin the task's model (required follow-up).** `create_scheduled_task` takes no
 model, and a scheduled run whose `SKILL.md` has no `model:` line starts on the
-composer's last-selected model in the desktop app (the scout once ran on Fable at
-high that way, because an interactive session had last used Fable). After the
+composer's last-selected model in the desktop app (which may be a premium one). After the
 task exists, tell the user to add one line to its frontmatter, right after
 `description:`, in `~/.claude/scheduled-tasks/agent-companion-scout/SKILL.md`:
 
 ```yaml
-model: opus
+model: sonnet
 ```
 
 Use the alias, never a full model id (`pinned_model_id` flags a pinned id, and an
 alias follows the next release). The app reads the line at every run and keeps it
 through `update_scheduled_task` prompt edits. The alias comes from
-`node "$AC/scripts/recommend.mjs" --type operate`'s parent route, or `opus` for the
-shipped scout. The effort pin of the task's folder is keyed to one model id, so it
+`node "$AC/scripts/recommend.mjs" --type operate` (`sonnet` for the shipped
+scout, as in the routine's own frontmatter). The effort pin of the task's folder is keyed to one model id, so it
 only applies when the run is on that model: the `routine_model_drift` scout signal
 compares each run's recorded model and effort with this line and the pin, and lists
 tasks that have no `model:` line. Never edit the task file yourself on the user's
@@ -148,10 +147,8 @@ Use the Claude Code `schedule` skill, which calls `RemoteTrigger`:
   it prints a (model, effort) pair. Write the model as its ALIAS (`sonnet`,
   `opus`, `haiku`), exactly as `recommend.mjs` prints it, never as a full id
   such as that tier's `resolvesTo.modelId` in `config/model-tiers.json`: an
-  alias follows the next release, a pinned id does not (a routine pinned to
-  `claude-sonnet-5` kept running Sonnet 5 after Sonnet 5.5 shipped; the routine
-  API accepts the alias, measured 2026-10-12). Name the resolved model to the
-  user for information. Name BOTH halves to the user. If the routine API has no effort field, the routine runs at the
+  alias follows the next release, a pinned id does not (the routine API accepts the alias).
+  Name both the resolved model and the effort to the user. If the routine API has no effort field, the routine runs at the
   model's own default effort (the same tier's `resolvesTo.defaultEffort`),
   so tell the user that effort, not the route's
 - `session_context.sources`: the marketplace repo (the plugin lives in it)
@@ -195,11 +192,10 @@ re-implements one. Re-run the copy after a plugin update that changes it.
 
 ## If ladder agents won't spawn: user-level fallback (documented, never auto-run)
 
-Observed (2026-09-24): `agent-companion:ac-opus-low` (or the bare `ac-opus-low`)
-can fail with "Agent type not found" even right after a `/reload-plugins` that
-itself reported success. In the observed case the session had loaded ONLY a
-stale 0.22.0 copy (no `agents/` folder), not the installed one, so nothing
-inside that session could say so. Two checks cover it:
+`agent-companion:ac-opus-low` (or the bare `ac-opus-low`) can fail with "Agent
+type not found" even right after a `/reload-plugins` that reported success. The
+session may have loaded only a stale copy with no `agents/` folder, so nothing
+inside that session can say so. Two checks cover it:
 
 - **Across sessions (daily scout):** the spawn guard stamps its own version,
   install scope and the session's plugin-load time into every `spawns.jsonl`
@@ -217,9 +213,8 @@ inside that session could say so. Two checks cover it:
     latest install and still runs what was installed then. That is an old
     session, not a stale copy. Remedy: restart or `/reload-plugins` that
     session; never the remove-entry remedy. It stays quiet until the session
-    has been loaded for 24 hours (at its latest spawn) AND has missed two or
-    more updates; updates within 5 minutes of each other count as one. At the
-    current pace of a patch per track (about 8 updates in 43 hours), a
+    has been loaded for 24 hours (at its latest spawn) and has missed two or
+    more updates; updates within 5 minutes of each other count as one. A
     session younger than a day says nothing.
   - A session whose load time is unknown is neither: it is reported only as
     a count, "N sessions with unknown load time", with no remedy.
@@ -246,17 +241,13 @@ inside that session could say so. Two checks cover it:
 - A guard from 0.29.0 through 0.29.5 writes no version
   stamp, so its rows are never judged by the scout. That includes a stale
   0.29.x copy only one release behind its install, such as a 0.29.2 copy
-  running while 0.29.3 is installed: only guards that stamp (this release on)
+  running while 0.29.3 is installed: only guards that stamp (0.29.6 on)
   can be proven stale one release behind.
 - A stale copy is proven only with a known load time. With the load time
   unknown (self-update off and no `CLAUDE_PID`, or a load record from a
   version before this one), it is only counted.
-- The 2026-09-24 stale-copy incident itself would NOT have been flagged. Its
-  0.22.0 guard wrote no version stamp and recorded no load time this version
-  trusts, so the scout shows it only as "4 sessions with unknown load time".
-  Future stale copies are caught: guards from this release on record their
-  version and load time, and a stale copy is flagged whenever its session's
-  load time is known (`CLAUDE_PID`, or self-update on).
+- A stale copy is flagged whenever its session's load time is known
+  (`CLAUDE_PID`, or self-update on) and its guard records the version.
 - A stale copy one update behind its install, whose session loaded before
   that update, cannot be told from an old session unless the plugin cache
   still shows its version had been replaced before it loaded. With no
@@ -372,11 +363,11 @@ Optional: `version_notice` already works without it, just one
 
 ### Optional: re-inject saved state after compaction (ask first)
 
-Since 0.31.97 the plugin itself re-injects a session's checkpoint state
+The plugin itself re-injects a session's checkpoint state
 after compaction (see `docs/CHECKPOINT.md`), so this shim is only for sessions
 that never checkpoint (they write `SESSION-STATE.md` or `HANDOFF.md` by hand).
 Installing both would inject state twice: say so when offering it. The shim
-now finds the scratchpad by session id (the checkpoint marker, then
+finds the scratchpad by session id (the checkpoint marker, then
 `<tmp>/claude/*/<session_id>/scratchpad`), not from the working directory.
 
 Not installed by default. OFFER it and run it only after the operator says

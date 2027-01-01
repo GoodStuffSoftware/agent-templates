@@ -76,8 +76,8 @@ The spawn guard applies the same table to every brief that declares `WEIGHT:`
 - **No model named** → the guard **fills in** the table's model for that
   weight (`fit_autofill`). It fills the model only, not the effort: the spawn
   still runs at the lead's effort unless it targets the ladder agent for the
-  route. The spawn no longer inherits the lead's tier by
-  accident; the inheritance hazard is closed at its source. A weight the table
+  route. So the spawn does not inherit the lead's tier by
+  accident. A weight the table
   routes to a premium tier still needs a `WARRANT:` line.
 - **Named model, under-provisioned** → allowed, said out loud.
 - **Named cheap model, over-provisioned** → allowed, said out loud.

@@ -88,7 +88,7 @@ you expected to run reports `SKIP`, find out why before concluding anything.
 - **spawn-audit**: recorded spawn mix; flags inherited-model spawns and an
   unused cheap tier.
 - **memory-index-ceiling**: Claude Code's native memory loader only reads the
-  first 200 lines or 25KB of `MEMORY.md`, whichever hits first. The CLI now
+  first 200 lines or 25KB of `MEMORY.md`, whichever hits first. The CLI
   warns natively when an index is over that size, so this check only mirrors
   the same limits (WARN over either one) and names the worst offender;
   reachability (memory-index) is the audit's real memory check. Read-only; not

@@ -42,7 +42,7 @@ node "$AC/scripts/detect.mjs"
 
 Returns `{ changed, signals[], baseline }`. Each signal names its own `dispatch`.
 
-**If `changed` is false: stop. Emit nothing.** Do not summarise, do not confirm,
+**If `changed` is false: emit nothing.** Step 2b still runs on the scheduled scout. Do not summarise, do not confirm,
 do not report that you checked. Silence is the success case.
 
 ## Step 2: dispatch
@@ -177,7 +177,7 @@ surfaces here rather than as a reader trusting an old table.
 ### routing review
 
 Fetch the current model lineup and pricing. Compare against the routing table in
-the orchestration doctrine. Check specifically:
+`config/model-tiers.json`. Check specifically:
 
 - models present in the lineup with **no row** in the table (this is how a
   premium tier went unbudgeted for months)
@@ -185,7 +185,7 @@ the orchestration doctrine. Check specifically:
   maths as much as one getting dearer)
 - effort levels and thinking semantics that changed meaning
 
-Open a PR against the doctrine on any divergence. Do not silently correct it.
+Open a PR against `config/model-tiers.json` on any divergence. Do not silently correct it.
 The diff is the record.
 
 ### spend attribution
