@@ -151,6 +151,12 @@
       "description": "Append the self-review protocol to writer briefs on rungs that do not have it built in, so every rung checks its own work the same way before reporting.",
       "default": true
     },
+    "self_review_holdout_rate": {
+      "type": "number",
+      "title": "Self-review hold-out rate",
+      "description": "Trial, off by default. Share of writer spawns whose writer asks for no reviewer at low or mid risk (high risk still gets one), so the value of self-review can be measured. Critical work, REVIEW: lead, high-risk briefs and projects on the gates tier are left out. Each eligible spawn is chosen by a fixed hash; spawn rows record the arm. 0 (default) changes nothing; values above 0.5 count as 0.5; 0.5 is the value for a run.",
+      "default": 0
+    },
     "holdout_rate": {
       "type": "number",
       "title": "Feature holdout rate",
@@ -161,7 +167,7 @@
       "type": "string",
       "title": "Features eligible for holdout",
       "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. The shipped default lists every feature that carries a holdout mode; features without one in the registry are ignored.",
-      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index"
+      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,struggle_detector,delegation_guard,standing_rules,brevity,code_index"
     },
     "holdout_override_explicit": {
       "type": "string",

@@ -86,13 +86,15 @@ test('the step-down value always differs from the base, and a base already at th
   assert.equal(holdoutChange(brev, 'brevity_telemetry', { type: 'boolean', default: true }, undefined), null);
 });
 
-test('shipped defaults: rate 0.10, the 12 listed features, self_review_parity declared on', () => {
+test('shipped defaults: rate 0.10, the 11 listed features, self_review_parity declared on', () => {
   const m = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig ?? JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).options;
   assert.equal(m.holdout_rate.default, 0.1);
   const list = m.holdout_features.default.split(',');
-  assert.equal(list.length, 12);
-  for (const e of REGISTRY.filter((x) => x.holdout)) assert.ok(list.includes(e.id), e.id);
-  for (const f of ['checkpoint', 'git_brief', 'knowledge_capture', 'knowledge_check', 'poll_guard', 'question_dialog', 'self_review_parity', 'struggle_detector']) assert.ok(list.includes(f), f);
+  assert.equal(list.length, 11);
+  // self_review_parity is left out on purpose: its trial would mix with the per-spawn hold-out (self_review_holdout_rate).
+  for (const e of REGISTRY.filter((x) => x.holdout && x.id !== 'self_review_parity')) assert.ok(list.includes(e.id), e.id);
+  assert.ok(!list.includes('self_review_parity'));
+  for (const f of ['checkpoint', 'git_brief', 'knowledge_capture', 'knowledge_check', 'poll_guard', 'question_dialog', 'struggle_detector']) assert.ok(list.includes(f), f);
   assert.equal(m.self_review_parity.type, 'boolean');
   assert.equal(m.self_review_parity.default, true);
 });
@@ -119,7 +121,7 @@ test('every default holdout_features id is a registry entry with a holdout whose
   }
   assert.deepEqual(registryProblems(REGISTRY, { defaults }), [], 'no holdout mode equals its option default');
   for (const id of ['plan_allowance']) assert.ok(!list.includes(id), `${id} has no holdout`);
-  assert.deepEqual(REGISTRY.filter((x) => x.holdout && !list.includes(x.id)).map((x) => x.id), [], 'every registry holdout is in the default list');
+  assert.deepEqual(REGISTRY.filter((x) => x.holdout && !list.includes(x.id)).map((x) => x.id), ['self_review_parity'], 'every other registry holdout is in the default list');
 });
 
 test('holdout_rate is clamped to [0, 0.5]', () => {
