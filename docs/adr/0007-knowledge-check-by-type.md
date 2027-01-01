@@ -1,6 +1,6 @@
 # ADR 0007: the knowledge check is per task type, with a dated line the lead can pass down
 
-**Status:** Accepted (2026-11-16), shipped in agent-companion 0.31.57.
+**Status:** Accepted (2026-11-16), shipped in agent-companion 0.31.57. Off by default since 0.36.29; the design below applies when `knowledge_check` is on.
 **Date:** 2026-11-16
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
 
@@ -38,7 +38,7 @@ search" clause on every brief it matched, and a session-start rule. Aggregate nu
    current official docs and say the date. The pattern is narrow on purpose (near-misses are tested).
 5. **No session-start rule.** It cost budget in the block that was already over its cap and added nothing the
    spawn clause and the how-to rule do not.
-6. **One option turns it all off:** `knowledge_check` (default on, with its environment stated in
+6. **One option turns it all off:** `knowledge_check` (default off since 0.36.29, with its environment stated in
    `docs/DEFAULTS-ENVIRONMENT.md`, as the other shipped defaults are).
 7. **Migration.** The two old user rules (`knowledge-check-spawn`, `knowledge-check-session`) are held off while the
    option is on, so nothing is doubled. They stay in the user's file and work as written when the option is off.

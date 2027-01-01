@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.28",
+  "version": "0.36.29",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -40,8 +40,8 @@
     "type_line_required": {
       "type": "string",
       "title": "Require a TYPE line on ladder spawns",
-      "description": "A spawn of a ladder rung (agent-companion:ac-haiku ... ac-opus-max) whose brief has no TYPE: line, and no WEIGHT:, KIND: or weighted WARRANT: line standing in for it, records nothing about the work and checks no fit. \"deny\" (default): refuse it; the message gives the line to add and the nearest types (lookup, survey, bounded-feature ...). \"warn\": allow it with a note. \"off\": silent. Built-in, project and browser agents are never affected. A worker spawning its own sub-worker follows the same rule.",
-      "default": "deny"
+      "description": "A spawn of a ladder rung (agent-companion:ac-haiku ... ac-opus-max) whose brief has no TYPE: line, and no WEIGHT:, KIND: or weighted WARRANT: line standing in for it, records nothing about the work and checks no fit. \"warn\" (default): allow it with a note. \"deny\": refuse it; the message gives the line to add and the nearest types (lookup, survey, bounded-feature ...). \"off\": silent. Built-in, project and browser agents are never affected. A worker spawning its own sub-worker follows the same rule.",
+      "default": "warn"
     },
     "project_route_guard": {
       "type": "string",
@@ -151,6 +151,12 @@
       "description": "Append the self-review protocol to writer briefs on rungs that do not have it built in, so every rung checks its own work the same way before reporting.",
       "default": true
     },
+    "self_review_holdout_rate": {
+      "type": "number",
+      "title": "Self-review hold-out rate",
+      "description": "Trial, off by default. Share of writer spawns whose writer asks for no reviewer at low or mid risk (high risk still gets one), so the value of self-review can be measured. Critical work, REVIEW: lead, high-risk briefs and projects on the gates tier are left out. Each eligible spawn is chosen by a fixed hash; spawn rows record the arm. 0 (default) changes nothing; values above 0.5 count as 0.5; 0.5 is the value for a run.",
+      "default": 0
+    },
     "holdout_rate": {
       "type": "number",
       "title": "Feature holdout rate",
@@ -161,7 +167,7 @@
       "type": "string",
       "title": "Features eligible for holdout",
       "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. The shipped default lists every feature that carries a holdout mode; features without one in the registry are ignored.",
-      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index"
+      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,struggle_detector,delegation_guard,standing_rules,brevity,code_index"
     },
     "holdout_override_explicit": {
       "type": "string",
@@ -204,6 +210,12 @@
       "title": "Suppressed scout signals",
       "description": "Scout signal kinds to drop, separated by commas (for example \"model_benchmark_suggested,cli_release_available\"). A suppressed kind is neither emitted by the daily scout nor counted in its signal total, and the SessionStart line leaves it out. Empty (default) = every signal as before.",
       "default": ""
+    },
+    "scout_weekly_kinds": {
+      "type": "string",
+      "title": "Scout signals reported weekly",
+      "description": "Scout signal kinds the daily scout reports once a week instead of every day, separated by commas. They are still detected daily; one-off notices are held for the weekly report, and ongoing conditions appear there only if they still hold. Default: cli_release_available, model_tier_data_changed, oss_watch, project_agent_drift, session_churn, teammates_probe_suggested. Set to none to report everything daily.",
+      "default": "cli_release_available,model_tier_data_changed,oss_watch,project_agent_drift,session_churn,teammates_probe_suggested"
     },
     "scout_suppress_reason": {
       "type": "string",
@@ -796,8 +808,8 @@
     "knowledge_check": {
       "type": "boolean",
       "title": "Knowledge check",
-      "description": "Shipped default: on. Before a builder starts, one look at the current docs of what it will use. (1) A spawn brief whose TYPE is in knowledge_check_types gets one short clause: before the first edit, run ONE WebSearch (or WebFetch of the official docs or changelog) on the main library or tool it uses, open the report with \"Knowledge check <date>: confirmed\" or \"changed: <what>\", stop and report if it contradicts the brief. A brief that already carries a \"Knowledge check YYYY-MM-DD:\" line dated today or yesterday (local date) gets nothing: the worker uses that check. Other types, reviewers and a brief with no TYPE get nothing. (2) The first spawn of a session that gets the clause tells the lead, once, to run one check for the whole body of work and pass it down as a dated line. (3) The built-in standing rule knowledge-check-howto tells the lead to read the current official docs before giving setup steps. Task types are matched as written in the brief (aliases are not resolved). Off removes all three. Where the default comes from: 3,760 worker briefs on one developer's workstation (Windows 11, Claude Code on the highest individual plan, 2026-11-01 to 11-16): builder types searched early in 0-4% of cases, no check changed or contradicted a brief; see docs/adr/0007-knowledge-check-by-type.md and docs/DEFAULTS-ENVIRONMENT.md. Re-measure with the report line the clause asks for. Env override: CLAUDE_PLUGIN_OPTION_KNOWLEDGE_CHECK=0.",
-      "default": true
+      "description": "Shipped default: off, measured on the operator machine in December 2026. Before a builder starts, one look at the current docs of what it will use. (1) A spawn brief whose TYPE is in knowledge_check_types gets one short clause: before the first edit, run ONE WebSearch (or WebFetch of the official docs or changelog) on the main library or tool it uses, open the report with \"Knowledge check <date>: confirmed\" or \"changed: <what>\", stop and report if it contradicts the brief. A brief that already carries a \"Knowledge check YYYY-MM-DD:\" line dated today or yesterday (local date) gets nothing: the worker uses that check. Other types, reviewers and a brief with no TYPE get nothing. (2) The first spawn of a session that gets the clause tells the lead, once, to run one check for the whole body of work and pass it down as a dated line. (3) The built-in standing rule knowledge-check-howto tells the lead to read the current official docs before giving setup steps. Task types are matched as written in the brief (aliases are not resolved). Off removes all three. Where the default comes from: 3,760 worker briefs on one developer's workstation (Windows 11, Claude Code on the highest individual plan, 2026-11-01 to 11-16): builder types searched early in 0-4% of cases, no check changed or contradicted a brief; see docs/adr/0007-knowledge-check-by-type.md and docs/DEFAULTS-ENVIRONMENT.md. Re-measure with the report line the clause asks for. Env override: CLAUDE_PLUGIN_OPTION_KNOWLEDGE_CHECK=1 turns it on.",
+      "default": false
     },
     "knowledge_check_types": {
       "type": "string",
@@ -808,8 +820,8 @@
     "coordinator_message_gate": {
       "type": "string",
       "title": "Coordinator message gate",
-      "description": "In a CHILD session (one another session started), a message to its coordinator (the session that started it) should open with one of the tags QUESTION, BLOCKED, DONE, CHANGE, FINDING or ANSWER (capitals, colon optional, a short qualifier allowed: \"ANSWER (item 4): yes\", \"DONE all merged\") or CLOUD-TEST: <branch> <40-hex sha> [suite], because a status-only message wakes the coordinator for an expensive turn. \"warn\" (default): an untagged message is sent and its sender gets a short note naming the tags; \"block\": an untagged message is denied with a one-line reason; \"off\": no gate, no session-start rule. Applies to SendMessage and mcp__ccd_session_mgmt__send_message when the target is the coordinator, given as its session id (local_...) or as the reply address of a message it sent (uds:...). Messages between children, from a coordinator, to a subagent, and to a target that cannot be resolved pass. One telemetry row per gated decision (telemetry/coordinator-messages.jsonl). The default is our environment's default (warn since 0.36.22): a replay of one operator's real session messages (2026-11-11 to 11-14, 452 messages) found the old colon-only check refused 79, and a later replay found about 5 of 108 refusals right, so refusing is now opt-in; see docs/DEFAULTS-ENVIRONMENT.md.",
-      "default": "warn"
+      "description": "In a CHILD session (one another session started), a message to its coordinator (the session that started it) should open with one of the tags QUESTION, BLOCKED, DONE, CHANGE, FINDING or ANSWER (capitals, colon optional, a short qualifier allowed: \"ANSWER (item 4): yes\", \"DONE all merged\") or CLOUD-TEST: <branch> <40-hex sha> [suite], because a status-only message wakes the coordinator for an expensive turn. \"warn\": an untagged message is sent and its sender gets a short note naming the tags; \"block\": an untagged message is denied with a one-line reason; \"off\" (default): no gate, no session-start rule. Applies to SendMessage and mcp__ccd_session_mgmt__send_message when the target is the coordinator, given as its session id (local_...) or as the reply address of a message it sent (uds:...). Messages between children, from a coordinator, to a subagent, and to a target that cannot be resolved pass. One telemetry row per gated decision (telemetry/coordinator-messages.jsonl). Shipped default: off, measured on the operator machine in December 2026; see docs/DEFAULTS-ENVIRONMENT.md.",
+      "default": "off"
     },
     "resume_guard": {
       "type": "boolean",
@@ -892,8 +904,14 @@
     "git_brief": {
       "type": "boolean",
       "title": "Git brief",
-      "description": "Trial. At session start and at every subagent start, add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits), so agents stop running git status/fetch/rev-list by hand. The hook never fetches; scripts/git-brief.mjs (with a landed subcommand) fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
+      "description": "Trial. At session start (and at subagent start when git_brief_scope says so), add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits), so agents stop running git status/fetch/rev-list by hand. The hook never fetches; scripts/git-brief.mjs (with a landed subcommand) fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
       "default": true
+    },
+    "git_brief_scope": {
+      "type": "string",
+      "title": "Git brief: who gets the line",
+      "description": "main (default): the main session only. all: every subagent too. Unset, an explicit git_brief true keeps giving it to subagents. The main-only default was measured on the operator machine in December 2026: held out against on, -0.07% of a week of usage, low confidence, against a 0.15% cost.",
+      "default": "main"
     },
     "pr_wait": {
       "type": "boolean",
@@ -970,8 +988,8 @@
     "keep_warm": {
       "type": "boolean",
       "title": "Keep a lead warm while helpers run",
-      "description": "When the first background helper starts (none was running), tell the lead once, in one line, to arm ONE wakeup 55 minutes out (inside its 1-hour prompt cache window); a helper that starts while another runs, and a short helper (TYPE lookup, explore or verify, or a BUDGET under 40), get no line. At each ping tell it whether to re-arm: helpers still running and under the cap = re-arm; none running = stop. Nothing is armed while nothing runs (one trailing ping may fire after the last helper ends), no polling. Each ping costs about 1/9 of the cold re-read it prevents. Off = no keep-warm notes.",
-      "default": true
+      "description": "When the first background helper starts (none was running), tell the lead once, in one line, to arm ONE wakeup 55 minutes out (inside its 1-hour prompt cache window); a helper that starts while another runs, and a short helper (TYPE lookup, explore or verify, or a BUDGET under 40), get no line. At each ping tell it whether to re-arm: helpers still running and under the cap = re-arm; none running = stop. Nothing is armed while nothing runs (one trailing ping may fire after the last helper ends), no polling. Each ping costs about 1/9 of the cold re-read it prevents. Off = no keep-warm notes. Shipped default: off, measured on the operator machine in December 2026.",
+      "default": false
     },
     "keep_warm_max_minutes": {
       "type": "number",
@@ -1003,6 +1021,12 @@
       "description": "Count the new files a helper creates that its brief does not name (the brief is the first user message of the helper's transcript; its requested output, its detail or handoff file and temporary files never count). A lookup, research, survey, explore or verify helper is denied at the first one (\"Your brief asks for no new files: report the proposal instead.\"); a writer gets one note at the third and is denied from the fourth (\"Check in with the lead before building more beyond the brief.\"). The lead's own session is never counted. Off = no counting.",
       "default": true
     },
+    "scope_tripwire_mode": {
+      "type": "string",
+      "title": "Tripwire: refuse or warn",
+      "description": "What the new-file tripwire does where it would refuse a write. \"deny\" (default): refuse it. \"warn\": let the write through and add a note telling the helper the file is beyond its brief. Any other value reads as \"deny\". scope_tripwire off switches the whole tripwire off.",
+      "default": "deny"
+    },
     "scope_tripwire_lookup_deny": {
       "type": "number",
       "title": "Tripwire: lookup helpers denied at file",
@@ -1024,7 +1048,7 @@
     "read_dedupe": {
       "type": "boolean",
       "title": "Read dedupe",
-      "description": "Deny a Read of lines this agent already read, when the file is unchanged since and the read is at least 2,000 characters. Fills the gap Claude Code's own 'file unchanged' stub leaves: a range inside an earlier larger read, or a repeat of an earlier range after another one. The denial says so in one sentence and the same call, repeated, runs. Per agent; cleared by an edit, any change of the file, and compaction. Off = every Read runs. Also CLAUDE_PLUGIN_OPTION_READ_DEDUPE=0.",
+      "description": "Deny a Read of lines this agent already read, when the file is unchanged since and the read is at least 2,000 characters. Fills the gap Claude Code's own 'file unchanged' stub leaves: a range inside an earlier larger read, or a repeat of an earlier range after another one. The denial says so in one sentence (a repeat whole-file read of a file over 400 lines also gets its outline; ranged reads never do) and the same call, repeated, runs. Per agent; cleared by an edit, any change of the file, and compaction. Off = every Read runs. Also CLAUDE_PLUGIN_OPTION_READ_DEDUPE=0.",
       "default": true
     },
     "checkpoint": {
@@ -1057,6 +1081,12 @@
       "description": "After a compaction, when the checkpoint's first file is a SESSION-STATE.md, the last this-many characters of it are injected (plus the file pointers); otherwise nothing is injected. Default 3000; values above 9000 are capped at 9000 (the hook output limit is 10,000).",
       "default": 3000
     },
+    "compact_loop_note_hours": {
+      "type": "number",
+      "title": "Compaction loop note: hours between notes",
+      "description": "After 3 automatic compactions within an hour, the main session gets one note naming what fills the context and what to move to a short-lived worker; then no further note for this many hours. Manual compactions do not count. 0 turns the note off. Default 4.",
+      "default": 4
+    },
     "read_cap": {
       "type": "boolean",
       "title": "Read cap for subagents",
@@ -1066,8 +1096,8 @@
     "read_cap_lines": {
       "type": "number",
       "title": "Read cap: lines",
-      "description": "The cap of the subagent Read cap, in lines: a Read with no limit on a longer text file is limited to this many lines (a Read from an offset is capped only when more than this many lines remain).",
-      "default": 300
+      "description": "The cap of the subagent Read cap, in lines: a Read with no limit on a longer text file is limited to this many lines (a Read from an offset is capped only when more than this many lines remain). Shipped default: 700, measured on the operator machine in December 2026.",
+      "default": 700
     },
     "interrupted_worker_notice": {
       "type": "boolean",
@@ -1392,6 +1422,12 @@
       "title": "Session budget notice: plan units",
       "description": "Advisory only. The plan units this whole session has used, the lead plus every subagent (tokens priced at Sonnet 5 rates times the model's plan multiplier, so Opus counts 1.5), are added up on each lead prompt and each foreground Agent return. Each time the total crosses another multiple of this number the lead gets one notice that a hand-off does not save usage, that fewer and smaller spawns do, and that a hand-over is only for a plugin version change or the end of the job. Nothing is ever blocked. 0 turns it off.",
       "default": 350
+    },
+    "weekly_warn_pct": {
+      "type": "string",
+      "title": "Weekly plan warning: percentages",
+      "description": "Default \"75,90\". When the weekly plan use reaches each of these percentages, the lead gets one note with the percent used and what is left, once per percentage per plan week. The figure is the account's newest plan meter reading for this week, from the last 24 hours; with no such reading there is no note. Unattended runs get none. Checked on each lead prompt and each foreground Agent return. Nothing is blocked. 0 turns it off.",
+      "default": "75,90"
     },
     "subagent_context_notice_tokens": {
       "type": "number",

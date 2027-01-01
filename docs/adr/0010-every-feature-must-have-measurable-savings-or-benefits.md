@@ -84,7 +84,8 @@ never held out. The registry gains three fields so each feature can state a metr
    deprecation rule): `daily_ops`, `memory_vault`. `telemetry` stays infrastructure.
 5. **Holdout defaults.** `holdout_rate` rises from 0.05 to 0.10, so a session has at least one of the 12 features then listed off about
    72% of the time (46% at 0.05, which would double the time to a result; the list has 15 now). `holdout_features` lists every feature that
-   declares a holdout. The rate is a shipped default and is logged in the decision register.
+   declares a holdout, except `self_review_parity`, left out from 0.36.29 while the per-spawn self-review hold-out runs. The
+   rate is a shipped default and is logged in the decision register.
 6. **Estimators and telemetry.** New estimators and the rows that feed them are listed per feature in
    [TOKEN-SAVINGS.md](../../plugins/agent-companion/docs/TOKEN-SAVINGS.md); row formats are in
    [TELEMETRY.md](../../plugins/agent-companion/docs/TELEMETRY.md).

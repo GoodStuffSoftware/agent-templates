@@ -202,6 +202,20 @@ export const DAY_METRICS = [
     },
   },
   {
+    // Automatic compactions per active session-hour, from the hook's record (telemetry/compactions.jsonl). The day's
+    // usage report has the same figure read from transcripts, which also covers days before the record existed.
+    id: 'day.autoCompactionsPerSessionHour', source: 'facts', register: false, entity: 'day', label: 'M', unit: 'per session-hour', direction: 'up-is-worse', pool: 'ratio',
+    needs: ['F'], recordKinds: ['day', 'session'], params: { defaults: {} },
+    day() { return { gap: true, why: 'reads the compaction record, not the history record' }; },
+    stat(recs) {
+      const d = dayOf(recs);
+      if (!d || finite(d.autoCompactions) === null) return { gap: true, why: 'no compaction record reaches this day' };
+      const hours = sumBy(sessionsOf(recs), (r) => r.hours || 0);
+      if (!(hours > 0)) return { gap: true, why: 'no session-hours on the day' };
+      return { num: d.autoCompactions, den: hours, scale: 1, sample: hours, detail: { autoCompactions: d.autoCompactions, sessionHours: hours } };
+    },
+  },
+  {
     // The share of the day's units in its busiest hour (a storm or an overnight run shows as a high share).
     id: 'day.hours', source: 'facts', register: false, entity: 'day', label: 'M', unit: '% in the busiest hour', direction: 'up-is-worse', pool: 'ratio',
     needs: ['F'], recordKinds: ['day'], params: { defaults: {} },

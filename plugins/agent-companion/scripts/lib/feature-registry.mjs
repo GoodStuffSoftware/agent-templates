@@ -66,14 +66,14 @@ export const REGISTRY = [
   // Held out with option self_review_parity (boolean, default true; added to the manifest by the switches leg).
   // unitsPer 1.0: one review FIX round (a reviewer pass plus a fix pass) is roughly one 1.14 u cache rebuild at 200K opus;
   // conservative estimate, no measured figure.
-  { id: 'self_review_parity', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['self_review_parity'], hooks: [], guards: [], cost: 'inject',
+  { id: 'self_review_parity', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['self_review_parity', 'self_review_holdout_rate'], hooks: [], guards: [], cost: 'inject',
     saving: hold('review FIX rate and post-pass defects per writer, held-out vs control'), benefit: null },
   // unitsPer 0.077: the 10-16 measured units of one gh poll result, used as the stand-in for one git-state call result.
-  { id: 'git_brief', class: T, holdout: ho('off', 'git_state_calls', 0.077), options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
+  { id: 'git_brief', class: T, holdout: ho('off', 'git_state_calls', 0.077), options: ['git_brief', 'git_brief_scope'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
     saving: hold('git-state Bash calls per session, held-out vs control'), benefit: null },
   { id: 'subagent_handoff_limits', class: T, options: ['subagent_*'], hooks: ['subagent-context.mjs'], guards: ['handoff-hard-limit'],
     cost: 'inject+deny', saving: none('context growth of workers capped'), benefit: { ...obs('context handoffs (workers told to hand off before overflow) and workers stopped at the hard limit'), context_handoffs: true } },
-  { id: 'runaway', class: T, options: ['runaway_*', 'session_budget_units'], hooks: ['runaway-check.mjs', 'runaway-notice.mjs'], guards: [],
+  { id: 'runaway', class: T, options: ['runaway_*', 'session_budget_units', 'weekly_warn_pct'], hooks: ['runaway-check.mjs', 'runaway-notice.mjs'], guards: [],
     cost: 'inject', saving: none('runaway sessions stopped'), benefit: null, proposed: 'merge:plan_allowance' },
   { id: 'notice_hold', class: T, options: ['notice_hold'], hooks: [], guards: [], cost: 'inject',
     saving: est('lead context not re-read for held paused-worker notices (cache-read price) minus the handed-over text. A notice about a paused worker that names a merge, a landing, a deploy, a release or a go-live is let through (reason landing-words), because such notices were acted on more often; it gives up 0.03% and 0.06% of a week of usage in the two recorded periods. The note the app sends when side sessions the lead started have ended a turn (<side-sessions-event>) is a different kind of message and is never held: the only harmless rule would have saved 0.06% and 0.13% of a week of usage in those periods, below the 0.3% that would justify it, and a broader rule also held notes the lead acted on.', 'notice_hold'), benefit: null },
@@ -93,13 +93,15 @@ export const REGISTRY = [
   // ping figure at 200K opus); conservative stand-in, replaced by the measured mean Read result when the scan has it.
   { id: 'checkpoint', class: T, holdout: ho('off', 'post_compact_rereads', 0.13), options: ['checkpoint*'], hooks: ['checkpoint-trigger.mjs'], guards: [], cost: 'inject',
     saving: hold('post-compaction re-reads of already-read files per compaction, held-out vs control'), benefit: null },
+  { id: 'compact_loop_note', class: T, options: ['compact_loop_note*'], hooks: [], guards: [], cost: 'inject',
+    saving: none('auto-compactions per session-hour, before and after the note'), benefit: null },
   { id: 'scope_tripwire', class: T, options: ['scope_tripwire*'], hooks: ['scope-tripwire.mjs'], guards: ['scope-tripwire'], cost: 'deny', // 0.36.1: the spawn clause is cut, the deny path stays
     saving: none('scope growth avoided'), benefit: obs('scope overruns stopped') },
   // unitsPer 0.5: one operator correction costs about four cache-read turns of rework (4 x 0.13 u); conservative estimate.
   { id: 'struggle_detector', class: T, holdout: ho('off', 'corrections', 0.5, true), options: ['struggle_detector'], hooks: ['struggle-detector.mjs'], guards: [], cost: 'inject',
     saving: hold('flagged prompts after a fire and operator corrections per session, held-out vs control'), benefit: null },
   // unitsPer 1.0: one review blocker or partial costs a fix round (see self_review_parity); conservative estimate.
-  { id: 'knowledge_check', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['knowledge_check*'], hooks: [], guards: [], cost: 'inject',
+  { id: 'knowledge_check', class: T, holdout: { ...ho('off', 'review_fix', 1.0), shippedOff: true }, options: ['knowledge_check*'], hooks: [], guards: [], cost: 'inject',
     saving: hold('review blockers and partials per builder worker, held-out vs control'), benefit: null },
   { id: 'knowledge_capture', class: T, holdout: ho('off', 'corrections', 0.5, true), options: ['knowledge_capture', 'knowledge_actions'], hooks: ['knowledge-capture.mjs'], guards: [], cost: 'inject',
     saving: hold('operator corrections per 100 prompts, held-out vs control. Use: worker LESSON lines go to a log (not into rules); a script turns the repeats into a list of at most ten (knowledge.mjs repeats) that the maintainer reads when planning a release. Kept only if the list led to a permanent fix within four weeks of 0.36.20'), benefit: null },

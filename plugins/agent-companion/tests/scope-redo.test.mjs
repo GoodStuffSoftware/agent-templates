@@ -7,7 +7,7 @@ import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, decisionOf } from './helpers.mjs';
 import { briefSketch, sketchSimilarity, briefBody, firstUserText } from '../hooks/lib/brief-match.mjs';
-import { LOOKUP_DENY_REASON, WRITER_DENY_REASON, isNamedOrExempt, isTempFile } from '../hooks/lib/scope-tripwire.mjs';
+import { LOOKUP_DENY_REASON, WRITER_DENY_REASON, LOOKUP_WARN_NOTE, WRITER_WARN_NOTE, WRITER_WARN_THIRD_NOTE, isNamedOrExempt, isTempFile } from '../hooks/lib/scope-tripwire.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
 // --- Fixtures -------------------------------------------------------------------------
@@ -235,6 +235,29 @@ test('tripwire: thresholds are options; scope_tripwire off counts nothing', () =
     assert.equal(decisionOf(writeFile(dir, 'o2', LOOKUP_BRIEF, join(dir, 'y.mjs'), {}, env).json), 'deny');
     const off = writeFile(dir, 'o3', LOOKUP_BRIEF, join(dir, 'z.mjs'), {}, { CLAUDE_PLUGIN_OPTION_SCOPE_TRIPWIRE: 'false' });
     assert.equal(decisionOf(off.json), null);
+  } finally { cleanup(); }
+});
+
+test('tripwire: warn mode lets the write through with a note; the default and an unknown value still refuse', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const env = { CLAUDE_PLUGIN_OPTION_SCOPE_TRIPWIRE_MODE: 'warn' };
+    const note = (r) => {
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(decisionOf(r.json), 'proceed');
+      assert.equal(r.json.hookSpecificOutput.permissionDecision, undefined);
+      return r.json.hookSpecificOutput.additionalContext;
+    };
+    assert.equal(note(writeFile(dir, 'm1', LOOKUP_BRIEF, join(dir, 'probe.mjs'), {}, env)), LOOKUP_WARN_NOTE);
+    const w = (name) => writeFile(dir, 'm2', WRITER_BRIEF, join(dir, name), {}, env);
+    assert.equal(decisionOf(w('a.mjs').json), null);
+    assert.equal(decisionOf(w('b.mjs').json), null);
+    assert.equal(note(w('c.mjs')), WRITER_WARN_THIRD_NOTE);
+    assert.equal(note(w('d.mjs')), WRITER_WARN_NOTE);
+    assert.equal(note(w('six.mjs')), WRITER_WARN_NOTE);
+    assert.equal(decisionOf(writeFile(dir, 'm3', LOOKUP_BRIEF, join(dir, 'probe.mjs')).json), 'deny');
+    const other = { CLAUDE_PLUGIN_OPTION_SCOPE_TRIPWIRE_MODE: 'quiet' };
+    assert.equal(decisionOf(writeFile(dir, 'm4', LOOKUP_BRIEF, join(dir, 'probe.mjs'), {}, other).json), 'deny');
   } finally { cleanup(); }
 });
 

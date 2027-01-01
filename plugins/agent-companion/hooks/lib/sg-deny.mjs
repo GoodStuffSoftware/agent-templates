@@ -3,8 +3,21 @@
 // parameters are the guard's own locals this phase reads, the return value
 // the locals it declares or reassigns that later phases read.
 
-import { deny, recordDenial, routedRung, unknownTypeHint } from './context.mjs';
+import { deny, opt, pluginName, recordDenial, routedRung, unknownTypeHint } from './context.mjs';
+import { callerSpawnRow, isParityType } from './self-review.mjs';
 import { commonTypeRoutes } from './sg-helpers.mjs';
+
+// In the default "warn" mode two untyped spawns are still refused, because a missing TYPE: line would skip a real check: an Opus
+// rung (no warrant, fit or writer rewrite would run), and a spawn by a subagent whose own spawn row is a review type (reviewers
+// never spawn reviewers). The second follows review_recursion_guard; an unknown caller row allows.
+function untypedRefusal(p, input, subagentCaller) {
+  if (String(input.subagent_type || '').replace(`${pluginName()}:`, '').startsWith('ac-opus-')) return 'opus';
+  if (!subagentCaller || !opt('review_recursion_guard', true)) return null;
+  try {
+    const row = callerSpawnRow(p);
+    return row.state === 'found' && typeof row.row.declared_type === 'string' && isParityType(row.row.declared_type) ? 'reviewer' : null;
+  } catch { return null; }
+}
 
 export function hardDenials({
   gate1Action, p, input, typeRequiredMissing, typeRequiredMode, subagentCaller, inheritBlock, callerAlias,
@@ -34,7 +47,8 @@ export function hardDenials({
   // A rung spawn with no TYPE: (nor WEIGHT:, KIND:, a weighted WARRANT:) records
   // nothing about what the work was and checks no fit. Non-rung agents are never
   // gated. A worker spawning its own sub-worker gets the same rule.
-  if (typeRequiredMissing && typeRequiredMode === 'deny') {
+  const refusedAs = typeRequiredMissing && typeRequiredMode === 'warn' ? untypedRefusal(p, input, subagentCaller) : null;
+  if (typeRequiredMissing && (typeRequiredMode === 'deny' || refusedAs)) {
     recordDenial('type-required', p, `${input.subagent_type} brief has no TYPE:, WEIGHT: or KIND: line${subagentCaller ? ' (spawned by a subagent)' : ''}`);
     const trExamples = commonTypeRoutes();
     deny(
@@ -49,7 +63,9 @@ export function hardDenials({
       'Add ROLE: <reviewer|fixer|lander|writer|docs|lookup|operate|other> beside it. ' +
       'WEIGHT: or KIND: lines are still accepted when no type fits.' +
       (subagentCaller ? '\n\nYou are a worker spawning a worker: put the TYPE: line in the sub-worker brief yourself; the lead TYPE does not carry over.' : '') +
-      '\n\nSet type_line_required to "warn" to downgrade this to a note.'
+      (refusedAs === 'opus' ? '\n\nRefused because an Opus rung without a task type gets no warrant, fit or writer check.'
+        : refusedAs === 'reviewer' ? '\n\nRefused because you were spawned to review, and an untyped helper could be another reviewer.'
+          : '\n\nRefused because type_line_required is "deny"; "warn" (the default) makes this a note.')
     );
   }
 

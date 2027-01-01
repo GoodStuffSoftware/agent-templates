@@ -138,7 +138,7 @@ test('scout: project_agent_drift fires for a listed project with drift, silent w
       writeFileSync(cj, JSON.stringify({ projects: Object.fromEntries(projects.map((p) => [p, {}])) }));
       return runScript('scripts/detect.mjs', [], {
         cwd: clean,
-        env: { AGENT_COMPANION_DISCOVERY_CLAUDE_JSON: cj, AGENT_COMPANION_CI_STATUS_NO_GH: '1' },
+        env: { AGENT_COMPANION_DISCOVERY_CLAUDE_JSON: cj, AGENT_COMPANION_CI_STATUS_NO_GH: '1', CLAUDE_PLUGIN_OPTION_SCOUT_WEEKLY_KINDS: 'none' },
         timeout: 60000,
       });
     };

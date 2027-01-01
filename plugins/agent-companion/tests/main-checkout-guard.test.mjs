@@ -214,3 +214,35 @@ test('N5: global git options, bare stash, rm and mv count as mutators; stash lis
   assert.equal(gitMutation('git stash list', '/x'), null);
   assert.equal(gitMutation(['git', 'branch', '-d', 'x'].join(' '), '/x'), null);
 });
+
+test('safe to allow: worktree add and read-only diffs', () => {
+  for (const c of [
+    'git worktree add ../w -b b',
+    'git -C C:/Box/wt worktree add ../w2; git -C C:/Box/wt diff HEAD > p.diff; git -C C:/Box/w2 apply --check p.diff',
+    'git apply --check p.diff',
+    'git apply --stat --summary p.diff 2>&1 | head -5',
+    'git apply --numstat -p1 p.diff',
+    'git apply --check \\\n  p.diff',
+    'git apply --check p.diff && git diff',
+  ]) assert.equal(gitMutation(c, '/srv/u'), null, c);
+});
+
+test('must refuse: switch, checkout, reset, merge, commit, stash in the shared main checkout', () => {
+  for (const [c, verb] of [
+    ['git switch -c b', 'switch'], ['git checkout main', 'checkout'], ['git reset --hard HEAD', 'reset'],
+    ['git merge other', 'merge'], ['git commit -m m', 'commit'], ['git stash', 'stash'], ['git stash pop', 'stash'],
+    ['git apply --check p.diff && git switch -c b', 'switch'],
+    ['git apply --check p.diff; git apply p.diff', 'apply'],
+  ]) assert.equal(gitMutation(c, '/srv/u')?.verb, verb, c);
+});
+
+test('must refuse: a git apply that can write, whatever read-only flag it carries', () => {
+  for (const c of [
+    'git apply p.diff', 'git apply --index p.diff', 'git apply --check --apply p.diff', 'git apply --stat --app p.diff',
+    'git apply --check --no-check p.diff', 'git apply --check --build-fake-ancestor f p.diff', 'git apply --check $F p.diff',
+    'git apply --check "--apply" p.diff', 'git apply -3 --check p.diff', 'git apply --exclude --check p.diff',
+    'git apply -- --check', 'git apply p.diff; echo --check', 'git apply --check `\n--apply p.diff',
+    'git apply --check "a;b" --apply',
+    'git apply p.diff # --check', 'git apply p.diff #--stat', 'git apply --check p.diff\\\n--apply p.diff', 'git apply --check p.diff\\\r\n --apply',
+  ]) assert.equal(gitMutation(c, '/srv/u')?.verb, 'apply', c);
+});

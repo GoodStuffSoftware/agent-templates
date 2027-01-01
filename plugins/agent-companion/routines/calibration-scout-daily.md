@@ -397,6 +397,8 @@ clone-based approach was denied by exactly this kind of cloud classifier, so
 a denial here is a real, expected failure mode to report, not a fluke to
 shrug off.
 
+Kinds listed in the `scout_weekly_kinds` option come through once a week: one-off notices are held and merged until then, and conditions appear only if they still hold. On other days they are not in `signals`: that is the schedule, not a clean result.
+
 ## STEP 5: deliver
 
 1. Print the findings as this run's visible output: what changed, what it means, and the exact next action, one screen maximum. Lead with anything that means enforcement is currently weaker than believed.

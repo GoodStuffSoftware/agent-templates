@@ -331,16 +331,17 @@ function evictOld(files) {
 // `age_ms` is the time since the original read of the file was recorded.
 // `stat` is the file's stat now (null when unreadable: allow).
 // `bigLines` is the file's line count when the caller wants an outline considered (0 = no). An allow may carry { outline: true } (first
-// read of a big file).
+// whole-file read of a big file). A call with an offset or a limit is a range: it is deduped like any read and never carries an outline.
 export function decide(state, { agent, pk, input, stat, now = Date.now(), bigLines = 0 }) {
   const req = requestOf(input);
   if (!req || !stat || !pk) return { value: { action: 'allow' }, dirty: false };
+  const ranged = input.offset != null || input.limit != null;
   const idx = (state.reads | 0) + 1;
   state.reads = idx;
   const extras = {};
   // The outline is claimed only by a read that runs: a denied first read leaves it for the next one.
   const allow = (extra = {}) => {
-    if (bigLines > OUTLINE_MIN_LINES && claimOutline(state, agent, pk, now)) extras.outline = true;
+    if (!ranged && bigLines > OUTLINE_MIN_LINES && claimOutline(state, agent, pk, now)) extras.outline = true;
     return { value: { action: 'allow', idx, ...extras, ...extra }, dirty: true };
   };
 
@@ -377,7 +378,9 @@ export function decide(state, { agent, pk, input, stat, now = Date.now(), bigLin
     const deny_at = rec.deniedAt?.[eff];
     if (rec.deniedAt) delete rec.deniedAt[eff];
     remember();
-    return { value: { action: 'retry', idx, a, b, est, age_ms, deny_at }, dirty: true };
+    // A cap denial from a shell read leaves the outline unclaimed: a whole-file Read that runs on retry carries it.
+    if (!ranged && bigLines > OUTLINE_MIN_LINES && claimOutline(state, agent, pk, now)) extras.outline = true;
+    return { value: { action: 'retry', idx, a, b, est, age_ms, deny_at, ...extras }, dirty: true };
   }
 
   if (age_ms > MAX_AGE_MS) return eligible('aged');
@@ -408,9 +411,10 @@ export function decideShell(state, { agent, pk, a, b, total, stat, now = Date.no
   const cpl = Math.max(1, stat.size / total);
   const fresh = () => ({ mtimeMs: stat.mtimeMs, size: stat.size, ctimeMs: stat.ctimeMs, total, since: now, ranges: [], cpl, lines: 0, denied: [], t: now });
   const extras = {};
+  const whole = a === 1 && b === total;
   const run = (action, extra = {}) => {
-    // Claimed only by a read that runs: a denied first read leaves the outline for the next one.
-    if (bigLines > OUTLINE_MIN_LINES && claimOutline(state, agent, pk, now)) extras.outline = true;
+    // Claimed only by a whole-file read that runs: a denied first read leaves the outline for the next one.
+    if (whole && bigLines > OUTLINE_MIN_LINES && claimOutline(state, agent, pk, now)) extras.outline = true;
     const r = rec ?? (files[pk] = fresh());
     r.ranges = addRange(r.ranges, a, b);
     r.lines = (r.lines || 0) + span;

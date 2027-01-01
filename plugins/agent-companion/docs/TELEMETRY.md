@@ -29,6 +29,7 @@ ${AGENT_COMPANION_STATE_DIR}                      # override, mostly for tests
     resource-gate.jsonl           # one row per resource-gate decision (denied, hinted, rewritten)
     unknown-agent-types.jsonl    # harness drift signal
     struggle.jsonl               # one row per scored operator prompt (scores only; struggle detector)
+    compactions.jsonl             # one row per compaction (time, session, auto or manual)
     fixtures.jsonl                # every row from a test/verify session (see Fixtures below)
   state/
     baseline.json                 # last-seen harness version + counters
@@ -210,6 +211,8 @@ whose.
 | `review_by_subagent` | boolean | the broad count: a parity-sized review spawned by a subagent whose own row is not positively a review (found or not, any writer type). Absent on rows written before 2026-09-28 |
 | `review_route`, `review_route_reason` | string \| null | a review spawn: `api` or `subagent`, and why (`api`, `plan-alternation`, `plan-cap`, `high-risk`, `caller-no`, `caller-no-first`, `caller-no-ignored` (rows of 0.31.75 to 0.36.17), `needs-run`, `caller-plan`, `governor-fallback`, `unknown-target`, `error`, `repeat`, `off`, `no-range`, `ambiguous-range`; option `api_review_route`, 0.31.63); null for any other spawn |
 | `self_review_expected` | boolean \| null | for a spawn whose `TYPE:` is listed in `config/model-tiers.json` `selfReview.types`: true when the spawned definition carries the generated self-review protocol, or the guard appended it to the brief, and the brief has no `REVIEW: lead` line; false when it opted out, or the writer is a built-in type (or a pair no rung matches) that gets no protocol; null for any other type, and for an agent file this plugin does not generate (a project agent may carry its own wording) |
+| `self_review_arm` | string (absent when off) | only while `self_review_holdout_rate` is above 0: `held`, `control` or `excluded:<why>` (`non-writer`, `plan-leg`, `review-lead`, `critical-change`, `novel-design`, `consequence-critical`, `risk-high`, `tier-gates`, `no-protocol`, `no-id`). The first matching reason wins. A held writer is told to spawn no reviewer unless its stated risk is high, and to return `REVIEW: held-out` |
+| `self_review_rate` | number (absent when off) | the rate the arm was drawn at, clamped to 0 to 0.5 |
 | `self_review_injected` | boolean | the protocol was appended to this writer's brief: a listed type on a ladder rung whose definition does not carry it, sized to the rung that matches what runs; since 0.31.13 also a listed type on a project-pinned agent whose file holds no protocol block, sized to the pair its pin runs. Absent on rows written before 2026-09-28 |
 | `project_pinned` | boolean | the spawn is project-pinned and the `project_pins` option is on: `subagent_type` is a bare-named project agent (`<project>/.claude/agents`, the working directory or a parent up to the first `.git`, at most 8 levels) or user agent (`~/.claude/agents`) that is not a built-in type or a ladder rung, and whose definition sets a model the tier table knows and/or an effort level it knows (`model: inherit` does not count). A pinned spawn is not judged by task weight: no best-fit deny, no over/under/parity/WRITER notes, no WARRANT requirement, no model autofill or rung swap. `fit` and `fit_expected` are still recorded for it, so the table-versus-pin comparison stays measurable; the `spawn-audit` check counts these rows apart instead of warning on them. Another plugin's `<plugin>:<agent>` is never pinned. Absent on rows written before 0.31.13 |
 | `pin_scope` | string \| null | `project` or `user`: the agents folder the pinning definition was read from; null when not pinned |
@@ -405,6 +408,9 @@ subagent) cross another multiple of `session_budget_units`
 (`hooks/lib/session-budget.mjs`). One row per notice the lead is queued; a
 total that skips several multiples at once still writes one.
 
+A weekly plan warning (`weekly_warn_pct`) writes a row with `event` `weekly_warn`: `at`, `session_id`, `threshold_pct`, and
+`week_pct` (the plan meter figure).
+
 | field | type | meaning |
 |---|---|---|
 | `v` | number | schema version |
@@ -422,6 +428,16 @@ total that skips several multiples at once still writes one.
 | `estimated_turns` | number | requests counted at their own API list price because their weight in `config/plan-weights.json` is not measured (status `assumed` or `estimated`: haiku, fable) |
 | `unpriced_turns` | number | requests on a model with no price at all, counted as zero |
 | `by_account` | array | only with option `claude_accounts` set: `[{ id, units }]`, the session's units by the account active when each message was sent (`id` null = no listed account); the state file then also keeps `acct` (units by account) and `ts` (timestamp of the open request) |
+
+### `compactions.jsonl`: one record per compaction
+
+Written at SessionStart after a compaction has happened, so a failed or cancelled one is not recorded.
+
+| Field | Meaning |
+|---|---|
+| `at` | ISO time |
+| `session_id` | Session that compacted |
+| `trigger` | `auto` or `manual` |
 
 ### `subagent-context.jsonl`: one record per subagent context notice
 
@@ -751,7 +767,7 @@ contend for a lock.
 | `est_chars_avoided` | number | `deny`: estimated characters the denied read would have returned (lines x (average line length + 7)); every other outcome: 0 |
 | `est_chars` | number \| absent | the same estimate, kept on `allow` and `retry-ran` rows too: what that read cost, or would have cost had it been denied |
 | `outcome` | `deny` \| `retry-ran` \| `allow` \| `lock-timeout` | `deny`: the read was refused. `retry-ran`: the same request came again after a denial and ran. `allow`: a repeat-eligible read ran (see `allow_reason`). `lock-timeout`: the state lock was not taken within its wait, the hook failed open (for a `post`, a read went unrecorded) |
-| `deny_chars` | number \| absent | `deny` only: characters of the denial text the model received (the cost side of `est_chars_avoided`) |
+| `deny_chars` | number \| absent | `deny` only: characters of the denial text the model received, outline included (the cost side of `est_chars_avoided`) |
 | `age_ms` | number \| absent | `deny`, `allow` (repeat-eligible) and `retry-ran`: the time since the file's original read was recorded |
 | `deny_at` | ISO 8601 string \| absent | `retry-ran` only: when the denial that was retried happened |
 | `allow_reason` | string \| absent | `allow` only: `aged` (the record outlived the age cap), `uncovered` (the lines were not all in earlier reads), `small` (under the size threshold). Rows written before 0.31.48 may also carry `builtin-last` (the exact repeat of the last read, then left to Claude Code's own stub, removed in 2.1.317) |
@@ -762,7 +778,7 @@ contend for a lock.
 | `source` | `shell` \| absent | `shell`: the row came from `hooks/bash-read.mjs` (a `sed -n`, `cat`, `head`, `tail`, `Get-Content` or `awk` read) rather than from a Read; it shares the Read's per-agent ledger |
 | `reason` | `covered` \| `cap` \| absent | `deny` rows of the shell hook: which rule refused (`covered`: already in context; `cap`: over `read_cap_lines`). Rows written before 0.36.22 may also say `budget` (a retired per-file budget); they count for nothing |
 
-The `outline` outcome marks a first read of a file over 400 lines that carried its outline. Rows written before 0.36.22 may also hold a `nudge` outcome or a `lines_read` field from the retired budget; nothing reads them.
+The `outline` outcome marks a whole-file read of a file over 400 lines that ran and carried its outline; ranged reads never get one. An outline sent with a denial is counted in that row's `deny_chars`. Rows written before 0.36.22 may also hold a `nudge` outcome or a `lines_read` field from the retired budget; nothing reads them.
 
 The effect for a review: `sum(est_chars_avoided) - sum(deny_chars)` is what stayed
 out of context, a ceiling, because a `retry-ran` row means the agent did not have
@@ -865,7 +881,7 @@ Two sibling paths under `state/api-task/`: `claims/<task>@<slotMs>` (JSON `{t, p
 
 ### `scope-tripwire.jsonl`: the new-file tripwire
 
-Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the brief does not name reaches a threshold: a row for the note and for each deny. Nothing for files under the threshold, for the lead, or for a brief the tripwire does not judge. Toggles: `scope_tripwire`, `scope_tripwire_lookup_deny`, `scope_tripwire_writer_note`, `scope_tripwire_writer_deny`.
+Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the brief does not name reaches a threshold: a row for the note and for each deny. Nothing for files under the threshold, for the lead, or for a brief the tripwire does not judge. Toggles: `scope_tripwire`, `scope_tripwire_lookup_deny`, `scope_tripwire_writer_note`, `scope_tripwire_writer_deny`, `scope_tripwire_mode`.
 
 | field | type | meaning |
 |---|---|---|
@@ -873,6 +889,7 @@ Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the br
 | `at` | ISO 8601 string | when it was written |
 | `session_id` | string \| null | the lead's session |
 | `action` | string | `note` or `deny` |
+| `mode` | string | `warn`, only on a note that `scope_tripwire_mode` `warn` sent in place of a deny |
 | `kind` | string | `lookup` or `writer` (from the brief's `TYPE:`, else `ROLE:`) |
 | `count` | number | unrequested new files this helper has now tried to create |
 | `file` | string | the path, normalised and lowercased |
@@ -1279,7 +1296,7 @@ notice.
 
 ## Feature holdout (`telemetry/holdout.jsonl`)
 
-A small share of sessions run with one feature stepped down one level from its effective value, so the feature ledger can compare a feature's saving or benefit against sessions where it ran lower (ADR 0010). The step is part of the registry (`holdout` in `scripts/lib/feature-registry.mjs`): the delegation guard goes block to warn, or warn to off; a feature whose holdout mode is a single value (off) goes on to off. Per feature and independently, a session is held out when a sha256 of `session_id`, the feature id and the fixed salt `ac-holdout-v1` falls below `holdout_rate` (default 0.10 from 0.35.0, was 0.05; shipped value; clamped to 0 to 0.5; 0 disables holdouts). Subagents share the parent session id, so a whole session, workers included, sits in one arm. `holdout_features` (default from 0.35.0: every registry feature that declares a `holdout`; see ADR 0010) lists the features the rate applies to. Only token-class features that carry a `holdout` mode can be listed; safety guards never are.
+A small share of sessions run with one feature stepped down one level from its effective value, so the feature ledger can compare a feature's saving or benefit against sessions where it ran lower (ADR 0010). The step is part of the registry (`holdout` in `scripts/lib/feature-registry.mjs`): the delegation guard goes block to warn, or warn to off; a feature whose holdout mode is a single value (off) goes on to off. Per feature and independently, a session is held out when a sha256 of `session_id`, the feature id and the fixed salt `ac-holdout-v1` falls below `holdout_rate` (default 0.10 from 0.35.0, was 0.05; shipped value; clamped to 0 to 0.5; 0 disables holdouts). Subagents share the parent session id, so a whole session, workers included, sits in one arm. `holdout_features` (default from 0.35.0: every registry feature that declares a `holdout` except `self_review_parity`, which stays out while the per-spawn self-review hold-out, `self_review_holdout_rate`, runs; see ADR 0010) lists the features the rate applies to. Only token-class features that carry a `holdout` mode can be listed; safety guards never are.
 
 A session is ELIGIBLE for a listed feature when the step-down value differs from the base (the effective value without a holdout; a base already off has nothing lower) and the base comes from the default or the feature is listed in `holdout_override_explicit` (default empty; listing it is your consent). An explicitly empty setting counts as unset, so as default. Ineligible sessions get no row and no override. The model is never told it is held out.
 

@@ -151,10 +151,11 @@ export const TEXT_FEATURE = [
   [/\[code-graph\]/, 'code_graph'], // retired 0.36.21 (RETIRED_FEATURES): only old transcripts carry it
   [/\[oss-watch\]/, 'oss_watch'],
   [/Notices held earlier, no action was needed at the time/, 'notice_hold'],
+  [/This session has auto-compacted \d+ times/, 'compact_loop_note'],
   [/^\s*Keep-warm/m, 'keep_warm'], [/\[agent-companion\] outline of /, 'read_dedupe'], [/Artifact watches may have dropped/, 'artifact_watch'],
   [/^\s*Shared resources:|Heavy command \(|machine-wide resource queue/, 'resource_gate'],
 ];
-export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_index', 'code_graph', 'oss_watch', 'notice_hold', 'resource_gate', 'keep_warm', 'writer_split']);
+export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_index', 'code_graph', 'oss_watch', 'notice_hold', 'compact_loop_note', 'resource_gate', 'keep_warm', 'writer_split']);
 // Spawn-prompt clauses the spawn guard appends, each costed to the feature that owns it (writer: the handoff and staging
 // sentences; worktree: the main-checkout guard's marker; commands: the queue-wrapped project commands).
 export const SUFFIX_MARKS = [

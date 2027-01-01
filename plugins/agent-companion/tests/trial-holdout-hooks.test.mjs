@@ -19,6 +19,11 @@ import { openCodeDb, internName, closeDb } from '../scripts/lib/code-index/db.mj
 import { normPath } from '../scripts/lib/code-index/repos.mjs';
 import { indexDir } from '../hooks/lib/code-index-hook.mjs';
 
+// These cases exercise the knowledge check, which ships off; the shipped default is covered in shipped-defaults.test.mjs.
+process.env.CLAUDE_PLUGIN_OPTION_KNOWLEDGE_CHECK = '1';
+// A hold-out leaves an explicit setting alone unless told otherwise.
+process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_OVERRIDE_EXPLICIT = 'knowledge_check';
+
 const RATE = 0.1;
 const ENV = { CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE: String(RATE) };
 
@@ -61,12 +66,13 @@ function makeRepo(root) {
 }
 
 for (const [event, extra] of [['session-start', {}], ['subagent-start', { agent_id: 'ag-1', agent_type: 'general-purpose' }]]) {
+  const env = event === 'subagent-start' ? { ...ENV, CLAUDE_PLUGIN_OPTION_GIT_BRIEF_SCOPE: 'all' } : ENV; // workers get the line only by scope
   test(`git_brief ${event}: a control session gets the git line and a telemetry row`, () => {
     const fx = makeFixture();
     try {
       const repo = makeRepo(fx.dir);
       const sid = sidFor('git_brief', false);
-      const r = runHook('hooks/git-brief.mjs', { session_id: sid, cwd: repo, ...extra }, { env: ENV, args: ['--event', event] });
+      const r = runHook('hooks/git-brief.mjs', { session_id: sid, cwd: repo, ...extra }, { env, args: ['--event', event] });
       assert.equal(r.status, 0);
       assert.match(r.json?.hookSpecificOutput?.additionalContext || '', /^Git: main \|/);
       assert.equal(readJsonl(join(fx.stateDir, 'telemetry', 'git-brief.jsonl')).length, 1);
@@ -78,7 +84,7 @@ for (const [event, extra] of [['session-start', {}], ['subagent-start', { agent_
     try {
       const repo = makeRepo(fx.dir);
       const sid = sidFor('git_brief', true);
-      const r = runHook('hooks/git-brief.mjs', { session_id: sid, cwd: repo, ...extra }, { env: ENV, args: ['--event', event] });
+      const r = runHook('hooks/git-brief.mjs', { session_id: sid, cwd: repo, ...extra }, { env, args: ['--event', event] });
       assert.equal(r.status, 0);
       assert.equal(r.stdout.trim(), '', 'a held-out session must not get the git line');
       assert.deepEqual(readJsonl(join(fx.stateDir, 'telemetry', 'git-brief.jsonl')), []);
@@ -214,11 +220,12 @@ const tele = (fx, name) => { const f = join(fx.stateDir, 'telemetry', name); ret
 test('self_review_parity (hooks/spawn-guard.mjs): a control writer gets the protocol, a held-out one does not and its lead reviews', () => {
   const fx = makeFixture();
   try {
-    const ctl = runSpawn(fx, spawnSid('self_review_parity', false), BUILD_BRIEF);
+    const listed = { env: { CLAUDE_PLUGIN_OPTION_HOLDOUT_FEATURES: 'self_review_parity' } }; // not in the default list
+    const ctl = runSpawn(fx, spawnSid('self_review_parity', false), BUILD_BRIEF, listed);
     assert.match(ctl.prompt, /Self-review before you return/);
     assert.equal(ctl.row.self_review_injected, true);
     assert.equal(ctl.row.self_review_expected, true);
-    const held = runSpawn(fx, spawnSid('self_review_parity', true), BUILD_BRIEF);
+    const held = runSpawn(fx, spawnSid('self_review_parity', true), BUILD_BRIEF, listed);
     assert.doesNotMatch(held.prompt, /Self-review before you return/);
     assert.doesNotMatch(held.prompt, /spawn exactly one/);
     assert.equal(held.row.self_review_injected, false);

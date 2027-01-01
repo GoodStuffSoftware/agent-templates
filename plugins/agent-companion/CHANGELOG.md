@@ -2,6 +2,22 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.29 — 2027-01-01
+
+**Changed: agent-companion ships quieter defaults, warns about the weekly plan limit, and refuses fewer safe commands.**
+
+- **Added: a self-review trial you can turn on.** A share of writer spawns can be held out from self-review to measure what it is worth, and this is off by default.
+- **Fixed: a stopped worker can finish its deliverable.** A worker stopped at its context limit can now finish the one output file its brief names, and everything else stays stopped.
+- **Added: weekly plan warnings.** You are warned when weekly plan use reaches 75% and again at 90%.
+- **Added: a warn mode for the new-file tripwire.** The scope tripwire can now warn about new files without stopping the work.
+- **Changed: fewer spawn refusals.** A helper spawned without a task type now gets a note instead of a refusal, except on an Opus rung or when a reviewer spawns it.
+- **Changed: outlines only for whole-file reads.** Reading a chosen part of a file no longer adds an outline of the whole file.
+- **Changed: some scout checks are reported weekly.** One-off notices are held for the weekly report, ongoing conditions show there only if they still hold, and setting `scout_weekly_kinds` to `none` brings back daily reports.
+- **Fixed: safe commands run again.** Four guards now let certain safe commands through, and deleting merged remote branches passes only when this clone fetched or updated them in the last 15 minutes.
+- **Changed: quieter defaults.** Keep-warm pings, the coordinator message gate and the knowledge check are now off and the read cap for workers is 700 lines, while a setting you already made is kept.
+- **Changed: workers no longer get the git line.** By default only the main session receives it.
+- **Added: a note when a session keeps compacting.** You get one note when a session has compacted repeatedly.
+
 ## 0.36.28 — 2027-01-01
 
 **Changed: API runs are ready for Opus 5.6 and Sonnet 5.6, leftover processes wait in the resource queue, and the routine, weight and leak checks report more accurately.**
