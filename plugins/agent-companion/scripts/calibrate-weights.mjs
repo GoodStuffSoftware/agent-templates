@@ -22,12 +22,13 @@
 //   Model weights: written by --apply itself, only when the range comes from whole weekly windows (at least MIN_RANGE_WINDOWS), it leaves
 //   out the weight in force, the model has at least MIN_USE_SHARE of a window's units in at least MIN_USE_WINDOWS windows, no transcript
 //   was left unread, and the weight is above zero.
-//   Never from mixed model generations: when the fitted windows hold two generations of a model (say opus 5.5 and 5.6), or two of
-//   Sonnet (the baseline every weight is measured against), a weight that would have been written is stored as a proposal instead;
-//   --accept weight:<model> puts it in force. The generation is the version in the model id.
+//   Never from mixed model generations: when the fitted windows hold two generations of any model in the fit (say opus 5.5 and
+//   5.6; Sonnet, the baseline, too), every weight that would have been written is stored as a proposal instead, since one fit
+//   gives them all; --accept weight:<model> puts one in force. The generation is the version in the model id.
 //   Units per 1% (the default and each account's): --apply only stores a proposal (<state root>/state/plan-weights-proposal.json);
 //   --accept <figures> puts exactly the stored values in force. It refuses, writing nothing, with no proposal, for a figure not in it,
-//   when the value in force or a model weight changed since, or after 14 days. A run that changes a weight stores no limit proposal.
+//   when the value in force changed since (for a limit, also when a model weight did), or after 14 days. A run that changes a weight
+//   stores no limit proposal.
 // Lasting change (0.36.21): for when the limit itself changed. Each weekly window gets a figure of its own. It counts with MIN_WINDOW_READINGS
 // readings and the meter at MIN_WINDOW_PCT, and not if it opened before a known limit change (option claude_accounts, limitChanges) or its
 // samples name another plan than the newest window's. When the latest 3 or more counting windows, opened after the date of the figure in
@@ -847,10 +848,11 @@ export function applyPlan(result, current = planWeights(), today = new Date().to
     const cur = current.models?.[alias];
     const v = weightVerdict(m, typeof cur?.weight === 'number' ? cur.weight : null, result.rangeWindows);
     const entry = v.apply ? { weight: r2(m.weight), interval: m.interval.map(r2), status: 'measured', date: today, n: m.readings, source } : null;
-    // A weight fitted from two generations, of the model or of the Sonnet baseline, is never written: it is proposed.
-    const mixed = v.apply && [alias, 'sonnet'].find((a) => result.models[a]?.generations?.length > 1);
+    // One fit gives every weight, so two generations of any model in it (the Sonnet baseline too) hold them all back: proposed.
+    const mixed = v.apply && [alias, 'sonnet', ...Object.keys(result.models)].find((a) => result.models[a]?.generations?.length > 1);
     if (mixed) {
-      const why = `${alias} weight not applied: the window mixes ${mixed === alias ? '' : 'Sonnet (the baseline) '}${andList(result.models[mixed].generations)}`;
+      const whose = mixed === alias ? '' : mixed === 'sonnet' ? 'Sonnet (the baseline) ' : `${mixed} (fitted together) `;
+      const why = `${alias} weight not applied: the window mixes ${whose}${andList(result.models[mixed].generations)}`;
       decisions.push({ what: `models.${alias}`, kind: 'proposed', apply: false, reason: `${why} (${v.reason})` });
       proposals.push({ figure: `weight:${alias}`, old: cur?.weight ?? null, new: entry.weight, range: entry.interval, windows: result.rangeWindows, why, entry });
       continue;
@@ -1124,9 +1126,9 @@ const HELP = `usage: node calibrate-weights.mjs [--apply] [--json] [--projects <
        node calibrate-weights.mjs --accept weight:<model>[,...] [--json]
 \nWithout a flag: prints the fit and what --apply would do; writes nothing.
 --apply  writes a model weight only when a range from at least 5 whole weekly windows leaves out the value in force, the model has enough use and no transcript was left unread.
-         A weight fitted while the windows mix two generations of that model, or of Sonnet, is only stored as a proposal.
+         While the windows mix two generations of any model in the fit (Sonnet included), every weight is only stored as a proposal.
          Units per 1% (default and per account) is only stored as a proposal; a run that changes a weight stores none.
---accept puts exactly the stored limits or weights in force (not both in one command). It refuses, writing nothing, when there is no proposal, the figure is not in it, a later run no longer proposes it (it says why), the value in force or a model weight changed since, or the proposal is older than 14 days. When a typed weekly limit applies to the account it says so: the typed limit still wins.
+--accept puts exactly the stored limits or weights in force (not both in one command). It refuses, writing nothing, when there is no proposal, the figure is not in it, a later run no longer proposes it (it says why), the value in force changed since (for a limit, also when a model weight did), or the proposal is older than 14 days. When a typed weekly limit applies to the account it says so: the typed limit still wins.
 A limit is fitted only on windows since the account's last change of limit, a lasting one or one declared in claude_accounts (limitChanges). A change seen, or declared, with fewer than 3 counting windows since proposes nothing: the output says from when, how many windows there are since and how many are needed. A proposal stays stored after --accept while withdrawn figures remain on record.
 --days   skip transcripts not modified in n days (default 60; 0 = all).`;
 

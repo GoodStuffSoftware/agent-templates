@@ -237,12 +237,15 @@ test('calibrator: a weight fitted while the windows mix two generations is propo
     const d = out.apply.decisions.find((x) => x.what === 'models.opus');
     assert.equal(d.kind, 'proposed');
     assert.match(d.reason, /^opus weight not applied: the window mixes 5\.5 and 5\.6 /);
-    assert.ok(out.apply.patch.models.fable, 'a single-generation weight is still written');
+    assert.equal(out.apply.patch.models, undefined, 'Fable is fitted with the mixed Opus, so it is not written either');
+    assert.equal(out.written, undefined);
+    const held = out.proposal.items.find((i) => i.figure === 'weight:fable');
+    assert.match(held.why, /the window mixes opus \(fitted together\) 5\.5 and 5\.6$/);
+    const weightsFile = join(fx.stateDir, 'plan-weights.json');
     const item = out.proposal.items.find((i) => i.figure === 'weight:opus');
     assert.ok(Math.abs(item.new - TRUE_W.opus) / TRUE_W.opus < 0.1, `proposed ${item.new}`);
-    assert.match(out.proposal.acceptWeightCommand, /--accept weight:opus$/);
-    assert.equal(out.proposal.acceptCommand, undefined);
-    assert.equal(JSON.parse(readFileSync(out.written, 'utf8')).models.opus.weight, 0.8);
+    assert.match(out.proposal.acceptWeightCommand, /--accept .*weight:opus/);
+    assert.equal(JSON.parse(readFileSync(weightsFile, 'utf8')).models.opus.weight, 0.8);
 
     const text = runScript('scripts/calibrate-weights.mjs', ['--projects', s.projects, '--samples', s.samples, '--boot', '200'], { timeout: 60000 });
     assert.match(text.stdout, /opus: would be proposed\. opus weight not applied: the window mixes 5\.5 and 5\.6/);
@@ -253,8 +256,21 @@ test('calibrator: a weight fitted while the windows mix two generations is propo
     const ok = runScript('scripts/calibrate-weights.mjs', ['--accept', 'weight:opus'], { timeout: 60000 });
     assert.equal(ok.status, 0, ok.stderr || ok.stdout);
     assert.match(ok.stdout, /Accepted the opus weight/);
-    assert.equal(JSON.parse(readFileSync(out.written, 'utf8')).models.opus.weight, item.new);
+    assert.equal(JSON.parse(readFileSync(weightsFile, 'utf8')).models.opus.weight, item.new);
   } finally { fx.cleanup(); }
+});
+
+test('calibrator: with Opus mixed and Fable pure, no weight is written and all are proposed', () => {
+  const model = (weight, generations) => ({ weight, interval: [weight - 0.05, weight + 0.05], readings: 40, calls: 500, use: { share: 0.3, windows: 6 }, generations });
+  const result = { n: 40, windows: [{ used: 40 }], rangeWindows: 6, upp: null, models: {
+    sonnet: { weight: 1, interval: null, readings: 40, calls: 500, generations: ['5.6'] },
+    opus: model(1.3, ['5.5', '5.6']),
+    fable: model(2, ['5']),
+  } };
+  const plan = applyPlan(result, { models: { opus: { weight: 0.8 }, fable: { weight: 1 } } }, '2026-11-03');
+  assert.equal(plan.patch.models, undefined);
+  assert.deepEqual(plan.proposals.map((p) => p.figure).sort(), ['weight:fable', 'weight:opus']);
+  assert.ok(plan.decisions.every((d) => d.kind === 'proposed'));
 });
 
 test('calibrator: two generations of Sonnet, the baseline, hold every weight back', () => {
