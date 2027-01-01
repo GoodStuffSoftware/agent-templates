@@ -60,6 +60,16 @@ test('type_line_required: by default an untyped rung gets a note and runs, lead 
   }
 }));
 
+test('type_line_required: an untyped Opus rung is still refused by default', () => withHarness({}, (h) => {
+  denied(h.spawn({ subagent_type: XHIGH, prompt: 'do the thing' }), /no TYPE: line[\s\S]*Opus rung without a task type/);
+}));
+
+test('type_line_required: an untyped spawn by a reviewer is still refused by default', () => withHarness({ CLAUDE_PLUGIN_OPTION_REVIEW_ROUND_GUARD: 'off' }, (h) => {
+  h.spawn({ subagent_type: XHIGH, prompt: 'TYPE: code-review\nWRITER: opus/xhigh\nreview the diff on wip/x' }, { tool_use_id: 'toolu_R' });
+  writeFileSync(join(h.subDir, 'agent-rev.meta.json'), JSON.stringify({ agentType: XHIGH, toolUseId: 'toolu_R' }));
+  denied(h.spawn({ subagent_type: RUNG, prompt: 'look at it again' }, { agent_id: 'rev', agent_type: XHIGH }), /spawned to review/);
+}));
+
 test('foreground guard still refuses', () => withHarness({ CLAUDE_PLUGIN_OPTION_FOREGROUND_GUARD: 'block' }, (h) => {
   denied(h.spawn({ subagent_type: RUNG, prompt: 'do it', run_in_background: false }, { agent_type: 'main' }), /Foreground guard/);
 }));

@@ -16,14 +16,15 @@
 //
 // Second exception, merged branches: `git [-C <dir>] push <remote> --delete <name>...` (or -d) is allowed when every name's
 // remote-tracking ref is an ancestor of the remote's default-branch tracking ref (refs/remotes/<remote>/HEAD), so the delete
-// loses no commit this clone knows of. Local refs only: the hook never reaches the network, so a commit pushed to the
-// branch since the last fetch is not seen. Nothing else qualifies: the `:ref` form (what an empty variable produces),
+// loses no commit this clone knows of. Local refs only: the hook never reaches the network, so what it knows must be
+// fresh: FETCH_HEAD, or each tracking ref's newest reflog entry, written in the last 15 minutes. A commit pushed to the
+// branch from elsewhere after that fetch or update is still not seen. Nothing else qualifies: the `:ref` form (what an empty variable produces),
 // --prune, --mirror, tags, main, master, the default and guard.mergeTarget, and any command that runs something before the
 // delete (a `cd <dir> &&` is fine) or pushes again after it. A missing ref, a git error or timeout, or any doubt keeps the
 // refusal.
 // poll-guard.mjs wires it. Fails open.
 
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -40,7 +41,8 @@ export const PUSH_DELETE_MSG = 'Remote delete refused: this `git push` deletes r
   + 'If a source was meant to be there, a shell variable was empty: check it before pushing. '
   + 'If the delete is intended: first push a backup ref of what it deletes (`git push <remote> <sha>:refs/heads/backup/<branch>-pre-<reason>-YYYY-MM-DD`) and verify it, '
   + 'then re-run the command with `# guard-ack: destructive-git` appended. '
-  + 'No ack is needed when every branch is already merged into the default branch: run `git -C <dir> push <remote> --delete <name>...` on its own.';
+  + 'No ack is needed when every branch is already merged into the default branch and this clone fetched or updated it in the last 15 minutes: '
+  + 'run `git fetch <remote>` first as its own command, then `git -C <dir> push <remote> --delete <name>...` on its own.';
 
 const base = (w) => String(w).replace(/\\/g, '/').split('/').pop().replace(/\.exe$/i, '').toLowerCase();
 
@@ -119,6 +121,22 @@ const MERGED_DELETE = new RegExp(`^\\s*(?:cd +${DIR} *&& *)?git +(?:-C +${DIR} +
   + `(?:${REMOTE} +(?:--delete|-d)|(?:--delete|-d) +${REMOTE}) +(${NAME}(?: +${NAME})*)(?: +2>&1)?(?= *(?:$|[;|\\n]|&&))`);
 const GIT_MS = 1500;
 const DEADLINE_MS = 5000; // no call starts after this, so the last one ends inside the 10 s row timeout
+const FRESH_MS = 15 * 60 * 1000;
+
+// When this working tree last fetched (FETCH_HEAD), or 0.
+function fetchedAt(git, dir) {
+  try {
+    const r = git(dir, ['rev-parse', '--git-path', 'FETCH_HEAD']);
+    return r.status === 0 ? statSync(resolve(dir, r.stdout.trim())).mtimeMs : 0;
+  } catch { return 0; }
+}
+
+// When the tracking ref last changed (its newest reflog entry), or 0.
+function refUpdatedAt(git, dir, ref) {
+  const r = git(dir, ['log', '-g', '-1', '--format=%gd', '--date=unix', ref, '--']);
+  const m = r.status === 0 && /@\{(\d+)\}/.exec(r.stdout);
+  return m ? Number(m[1]) * 1000 : 0;
+}
 
 // Local git only: the hook must never reach the network.
 function gitRunner() {
@@ -135,7 +153,7 @@ const unquote = (p) => p.replace(/^(["'])(.*)\1$/, '$2');
 const nativePath = (p) => (process.platform === 'win32' ? p.replace(/^\/([a-z])(?=\/|$)/i, '$1:') : p);
 
 /** True only when the command is a delete of branches that are all merged into the remote's default branch. Never throws. */
-export function deletesOnlyMerged(command, cwd) {
+export function deletesOnlyMerged(command, cwd, { now = Date.now() } = {}) {
   try {
     const m = MERGED_DELETE.exec(command);
     if (!m || !cwd || /\bpush\b/.test(command.slice(m[0].length))) return false;
@@ -167,12 +185,14 @@ export function deletesOnlyMerged(command, cwd) {
     }
     const baseTip = head?.startsWith(prefix) && refs.get(head);
     if (!baseTip) return false;
+    const fetchFresh = now - fetchedAt(git, dir) <= FRESH_MS;
     for (const name of list.split(/ +/)) {
       const short = name.startsWith('refs/heads/') ? name.slice('refs/heads/'.length) : name;
       if (prefix + short === head || kept.has(short) || kept.has(short.split('/').pop())) return false;
       if (short === name && refs.has(`refs/tags/${name}`)) return false; // could name the tag
       const tip = refs.get(prefix + short);
       if (!tip || git(dir, ['merge-base', '--is-ancestor', tip, baseTip]).status !== 0) return false;
+      if (!fetchFresh && now - refUpdatedAt(git, dir, prefix + short) > FRESH_MS) return false;
     }
     return true;
   } catch { return false; }
@@ -191,12 +211,12 @@ function emptyVariableSource(command) {
 }
 
 /** Hook entry: { kind: 'push-delete', message, mode: 'deny', detail } or null. */
-export function pushDeleteGuard(payload, { env = process.env, guardInstalled = commandGuardInstalled } = {}) {
+export function pushDeleteGuard(payload, { env = process.env, guardInstalled = commandGuardInstalled, now } = {}) {
   const command = payload?.tool_input?.command;
   if (typeof command !== 'string' || PUSH_DELETE_ACK.test(command)) return null;
   const hit = pushDeleteHits(command) ?? emptyVariableSource(command);
   if (!hit) return null;
   if (CLEANUP_GRAMMAR.test(command.trim()) && guardInstalled(env)) return null;
-  if ((hit === '--delete' || hit === '-d') && deletesOnlyMerged(command, payload?.cwd)) return null;
+  if ((hit === '--delete' || hit === '-d') && deletesOnlyMerged(command, payload?.cwd, { now })) return null;
   return { kind: 'push-delete', message: PUSH_DELETE_MSG, mode: 'deny', detail: `${hit}: ${command}` };
 }

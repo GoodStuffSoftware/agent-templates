@@ -30,6 +30,12 @@ for (const [name, brief, want] of SHAPES) {
   });
 }
 
+test('an output noun right before at or as still names the file', () => {
+  for (const brief of ['Produce the review at C:/Box/meta/x-review.md.', 'Produce a patch file as C:/Box/meta/x-plan.md.', 'Produce a summary at C:/Box/meta/x-notes-detail.md.']) {
+    assert.ok(BD(brief), brief);
+  }
+});
+
 test('brief shapes that stay without a file', () => {
   for (const brief of [
     'Fix the login page, run its tests and report in 20 lines.',
@@ -41,6 +47,13 @@ test('brief shapes that stay without a file', () => {
     'W = C:/Box/w. W = C:/Box/meta. Write the findings to W/drafts/a-review.md.', // an alias that means two folders
     'OUTPUT: none.\n\nRead these:\n- C:/Box/meta/old-plan.md',
     'The output file is not C:/Box/meta/x-notes.md.',
+    'Produce a patch for the gaps listed at C:/Box/meta/DESIGN.md.',
+    'DELIVERABLES \n- C:/Box/meta/old-plan.md (the plan you work from)',
+    'Write the plan to C:/Box/meta/old-plan.md, the plan you work from.',
+    'Your one output file is C:/Box/w/.claude/commands/run-plan.md.',
+    'Write the review to C:/Box/w/.claude/agents/x-review.md.',
+    'Write the notes to C:/Box/w/.claude/hooks/notes-plan.md.',
+    'Your one output file is C:/Box/w/.claude/settings.local.md.',
   ]) assert.equal(BD(brief), null, brief);
 });
 

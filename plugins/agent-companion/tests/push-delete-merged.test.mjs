@@ -36,6 +36,7 @@ git(work, 'push', '-q', 'origin', 'v1');
 git(work, 'remote', 'set-head', 'origin', 'main');
 const refused = (command, cwd = work) => Boolean(pushDeleteGuard({ tool_name: 'Bash', tool_input: { command }, cwd }, { guardInstalled: () => false }));
 const fwd = (p) => p.replace(/\\/g, '/');
+const heldAt = (command, minutes) => pushDeleteGuard({ tool_name: 'Bash', tool_input: { command }, cwd: work }, { guardInstalled: () => false, now: Date.now() + minutes * 60_000 });
 
 test('safe to allow: a delete of merged branches', () => {
   for (const c of [
@@ -69,6 +70,24 @@ test('must refuse: delete of a ref whose tip is not in the default branch and ha
     `git push ${fwd(bare)} --delete merged`,
   ]) assert.equal(refused(c), true, c);
   assert.equal(refused('git push origin --delete merged', null), true, 'no cwd');
+});
+
+test('freshness: recently fetched and merged is allowed', () => {
+  assert.equal(refused('git push origin --delete merged'), false, 'reflog of the tracking ref is new');
+  git(work, 'fetch', '-q', 'origin');
+  assert.equal(heldAt('git push origin --delete merged', 14), null);
+});
+
+test('must refuse: stale tracking state, and say to fetch first', () => {
+  assert.match(heldAt('git push origin --delete merged', 16).message, /git fetch <remote>/);
+});
+
+test('must refuse: no FETCH_HEAD and no reflog', () => {
+  rmSync(join(work, '.git', 'FETCH_HEAD'), { force: true });
+  rmSync(join(work, '.git', 'logs', 'refs', 'remotes'), { recursive: true, force: true });
+  assert.equal(refused('git push origin --delete merged'), true);
+  git(work, 'fetch', '-q', 'origin');
+  assert.equal(refused('git push origin --delete merged'), false, 'a fetch makes it fresh again');
 });
 
 test('must refuse: missing tracking ref', () => {

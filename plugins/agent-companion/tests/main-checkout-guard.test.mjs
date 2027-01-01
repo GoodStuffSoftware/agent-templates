@@ -243,5 +243,6 @@ test('must refuse: a git apply that can write, whatever read-only flag it carrie
     'git apply --check "--apply" p.diff', 'git apply -3 --check p.diff', 'git apply --exclude --check p.diff',
     'git apply -- --check', 'git apply p.diff; echo --check', 'git apply --check `\n--apply p.diff',
     'git apply --check "a;b" --apply',
+    'git apply p.diff # --check', 'git apply p.diff #--stat', 'git apply --check p.diff\\\n--apply p.diff', 'git apply --check p.diff\\\r\n --apply',
   ]) assert.equal(gitMutation(c, '/srv/u')?.verb, 'apply', c);
 });

@@ -51,9 +51,12 @@ const APPLY_BESIDE = /^(?:--(?:cached|index|verbose|reverse|recount|unidiff-zero
 
 function readOnlyApply(rest) {
   const line = rest.replace(/(\s)\\\r?\n/g, '$1 ').split(/&&|\|\||[;|\n()]|(?<![<>])&(?![<>&])/)[0];
+  // A backslash left at the end joins the next line onto this one, so what this line says is not the whole command.
+  if (/\\\r?$/.test(line)) return false;
   if (/[$`{}]/.test(line) || (line.split('"').length - 1) % 2 || (line.split("'").length - 1) % 2) return false;
   let read = false;
   for (const raw of line.split(/\s+/)) {
+    if (raw.startsWith('#')) break; // the rest is a comment: a flag written there is not one
     const w = raw.replace(/["'\\]/g, '');
     if (w === '--') break;
     if (!w.startsWith('-')) continue;

@@ -306,6 +306,10 @@ function underOutputHeading(text, at) {
 }
 const PATH_G = /(?<![A-Za-z0-9_.~\\/-])(?:[A-Za-z]:[\\/]|\/)[^\s"'`<>|*?()[\]{},;]+/g;
 const INPUT_CUE = /\b(?:read|reads|reading|input|inputs|evidence|under review|to review|review of|build from|built from|based on|earlier|previous|prior|existing|reference|references|context|source|sources|see|per|from|given|attached|baseline|spec|follow|follows|following|according|implement|implements|implementing|using|use|uses|consult|check|compare|against|old|older|original|first)\b/i;
+// Words right after the path that make it an input: "<path> (the plan you work from)".
+const INPUT_AFTER = /^[^\n.!?]{0,60}?\b(?:(?:you|to)\s+(?:work|build|start|read|copy)\s+from|work(?:ing)?\s+from|is\s+(?:the|your)\s+input|your\s+input|for\s+reference|read\s+(?:it|this|that)\s+first)\b/i;
+// Never a deliverable, whatever the brief says: commands, agents and hooks under .claude, and settings files.
+const FORBIDDEN = /[\\/]\.claude[\\/](?:commands|agents|hooks)[\\/]|[\\/]settings(?:\.local)?\.[A-Za-z0-9]+$/i;
 const NOT = /n't\b|\b(?:not|never)\b/i; // a negation in the sentence before the path: it is no instruction to write
 const NOT_AFTER = /^[\s()"'*]*(?:(?:is|are|was|were)\s+not\b|(?:isn|aren|wasn|weren)'t\b|not\s+(?:wanted|needed|required)\b|no need\b)/i; // "Write it to <path> is NOT wanted": a negation right after the path
 const NOUN = '(?:it|detail|details|detailed notes|plan|review|findings?|notes?|results?|report|output|analysis|answer|deliverable|write-?up|list)';
@@ -315,7 +319,8 @@ const WRITE_CUES = [
   new RegExp(`\\b${NOUN}\\s+(?:go|goes|belong|belongs)\\s+(?:to|in|into)\\s*:?\\s*$`, 'i'),
   /^\s*(?:[-*>]\s*)*\**\s*(?:the\s+)?(?:detail\s+(?:file|path)|(?:output|report|deliverable)(?:\s+(?:file|path))?|(?:full|longer)\s+(?:notes|findings))\s*\**\s*[:=]\s*$/i, // a label that names the output; Plan file, Review file, Detail and Findings label inputs as often
   /\b(?:write|save|create)\s*$/i, // "Write <path>": the verb straight before the path
-  /\bproduce\b[^.!?\n]*\b(?:at|as)\s*:?\s*$/i, // "Produce the review at <path>"
+  // "Produce the review at <path>": the word right before at/as is what gets produced, so "the gaps listed at <path>" is not one.
+  new RegExp(`\\bproduce\\b[^.!?\\n]*\\b(?:${NOUN}|summary|patch)(?:\\s+(?:file|document|doc))?\\s+(?:at|as)\\s*:?\\s*$`, 'i'),
   /\b(?:output|deliverable|report)\s+(?:is|will be|=)\s+(?:the\s+)?(?:(?:plan|detail|review)\s+)?(?:file)?$/i,
   new RegExp(`\\b(?:write|save|put)\\b.*\\band\\s+(?:(?:the|your|a)\\s+)?${NOUN}\\s+(?:to|in|into|at)\\s*$`, 'i'), // "Write A to x and the plan to <path>"
 ];
@@ -402,8 +407,8 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
       const ids = rel ? [`name:${p.slice(p.lastIndexOf('/') + 1).split('\\').pop().toLowerCase()}`, key] : [key];
       const line = text.slice(text.lastIndexOf('\n', m.index - 1) + 1, m.index);
       const before = line.split(/[.!?;]\s+/).pop().replace(/[\s"'`(<[]+$/, '');
-      if (INPUT_CUE.test(before) || NOT.test(before) || NOT_AFTER.test(text.slice(end, end + 60))) ids.forEach((i) => i && inputs.add(i));
-      else if (key && !writes.has(key) && (ONLY_OUTPUT.some((re) => re.test(before))
+      if (INPUT_CUE.test(before) || NOT.test(before) || NOT_AFTER.test(text.slice(end, end + 60)) || INPUT_AFTER.test(text.slice(end, end + 90))) ids.forEach((i) => i && inputs.add(i));
+      else if (key && !writes.has(key) && !FORBIDDEN.test(full) && (ONLY_OUTPUT.some((re) => re.test(before))
         || (named && (WRITE_CUES.some((re) => re.test(before)) || label?.test(before) || underOutputHeading(text, m.index))))) writes.set(key, { full, ids });
     }
     const ok = [...writes.values()].filter((w) => !w.ids.some((i) => i && inputs.has(i)));
