@@ -9,6 +9,9 @@ import { validateRecord, loadKnowledge, TEXT_MAX } from '../hooks/lib/knowledge-
 import { matchKnowledge, checkExamples, openKnowledge } from '../hooks/lib/knowledge-match.mjs';
 import { gateSatisfied } from '../hooks/lib/rules.mjs';
 
+// The coordinator rule is delivered only with the gate on, which ships off.
+process.env.CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE = 'warn';
+
 const withFx = (fn) => async () => { const fx = makeFixture(); try { await fn(fx); } finally { fx.cleanup(); } };
 
 test('every built-in validates, is short, and carries examples that pass checkExamples', () => {

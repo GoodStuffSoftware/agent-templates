@@ -13,6 +13,9 @@ import { makeFixture, childEnv, readJsonl, realTmpdir, PLUGIN_ROOT } from './hel
 import { WORKTREE_MARKER } from '../hooks/lib/writer-brief.mjs';
 import { readStdinRaw, inDispatchWorker, dispatchInfo, writeAndExit } from '../hooks/lib/context.mjs';
 
+// These cases are written against a 300 line cap; the shipped default is covered in shipped-defaults.test.mjs.
+process.env.CLAUDE_PLUGIN_OPTION_READ_CAP_LINES = '300';
+
 // ---- the two ways to run a hook script on the same input -------------------------------------------------------------------------
 
 // Standalone: its own process, stdin piped, exactly as Claude Code starts a hook.

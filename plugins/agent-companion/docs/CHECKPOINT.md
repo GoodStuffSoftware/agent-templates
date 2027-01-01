@@ -61,6 +61,10 @@ It must open the message: a whole line within the first 8 lines (the cross-sessi
 | `checkpoint_phase_min_minutes` | 20 | A phase nudge is skipped while the marker is younger than this. |
 | `checkpoint_reinject_chars` | 3000 | Cap on the state text re-injected after compaction (only when `SESSION-STATE.md` is the marker's first file). Ceiling 9000; the whole injection (pointers included, at most 10 files) stays under 9,800 characters because Claude Code caps hook context at 10,000. |
 
+## Repeated compaction note
+
+After 3 automatic compactions within an hour, the session start that follows adds one note: move computer use and large reads to a short-lived worker that returns text. Manual compactions do not count, each session is counted on its own, and `compact_loop_note_hours` (default 4, `0` is off) is the gap before another note. It works with `checkpoint` off. A compaction that is cancelled after its PreCompact event still counts.
+
 ## Limits
 
 - Re-injection only uses a marker no older than 24 hours, and only when its first file is named `SESSION-STATE.md` (any folder, slash direction or letter case). When the first file is the automatic record, the summary already covers it, so nothing is added.

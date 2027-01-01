@@ -10,6 +10,9 @@ import { pathKey } from '../hooks/lib/context.mjs';
 import { pathHash, pathKeyOf } from '../hooks/lib/read-dedupe.mjs';
 import { writeMarkerAtomic, buildMarker } from '../scripts/lib/checkpoint.mjs';
 
+// These cases are written against a 300 line cap; the shipped default is covered in shipped-defaults.test.mjs.
+process.env.CLAUDE_PLUGIN_OPTION_READ_CAP_LINES = '300';
+
 const tel = (fx, name) => {
   const f = join(fx.stateDir, 'telemetry', name);
   return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];

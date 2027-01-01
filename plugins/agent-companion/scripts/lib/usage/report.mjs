@@ -172,7 +172,7 @@ export function efficiencyLines(eff) {
   const cp = eff.compactions;
   if (!cp || cp.gap) L.push(gapLine(cp || { gap: 'not computed' }));
   else {
-    L.push(`${fmt(cp.leadSessions, 0)} lead sessions, ${fmt(cp.sessionsWithCompaction, 0)} compacted, ${fmt(cp.total, 0)} compactions; median context before compacting ${num(cp.medianPreTokens) ? `${fmt(cp.medianPreTokens, 0)} tokens` : 'n/a'}${cp.unreadable ? `; ${cp.unreadable} transcripts unreadable (not counted as zero)` : ''}${cp.withoutTokenFigure ? `; ${cp.withoutTokenFigure} compactions carry no token figure` : ''}.`);
+    L.push(`${fmt(cp.leadSessions, 0)} lead sessions, ${fmt(cp.sessionsWithCompaction, 0)} compacted, ${fmt(cp.total, 0)} compactions; ${num(cp.autoPerSessionHour) ? `${cp.autoPerSessionHour} auto-compactions per session-hour (${fmt(cp.sessionHours, 0)} session-hours); ` : ''}median context before compacting ${num(cp.medianPreTokens) ? `${fmt(cp.medianPreTokens, 0)} tokens` : 'n/a'}${cp.unreadable ? `; ${cp.unreadable} transcripts unreadable (not counted as zero)` : ''}${cp.withoutTokenFigure ? `; ${cp.withoutTokenFigure} compactions carry no token figure` : ''}.`);
     if (cp.rows.length) {
       L.push('');
       L.push('| lead session | compactions | auto | manual | median tokens before |');

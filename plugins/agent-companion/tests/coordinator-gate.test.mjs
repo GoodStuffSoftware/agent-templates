@@ -23,7 +23,7 @@ const PIPE = 'uds:\\\\.\\pipe\\LOCAL\\cc-msg-orchard-coord';
 const PEER_PIPE = 'uds:\\\\.\\pipe\\LOCAL\\cc-msg-orchard-peer';
 const HOOK = 'hooks/coordinator-gate.mjs';
 
-// The shipped default is warn; most tests here cover the refusing mode, so the world sets block unless `{ block: false }`.
+// The shipped default is off; most tests here cover the refusing mode, so the world sets block. `{ block: false }` sets warn.
 function world(extraEnv = {}, { block = true } = {}) {
   const fx = makeFixture();
   const sessions = join(fx.dir, 'code-sessions', 'acct', 'org');
@@ -31,7 +31,7 @@ function world(extraEnv = {}, { block = true } = {}) {
   const env = {
     CLAUDE_PLUGIN_DATA: join(fx.dir, '.claude', 'plugins', 'data', 'agent-companion-x'),
     AGENT_COMPANION_CODE_SESSIONS_DIR: join(fx.dir, 'code-sessions'),
-    ...(block ? { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'block' } : {}),
+    CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: block ? 'block' : 'warn',
     ...extraEnv,
   };
   const record = (local, cli, spawnedFrom, more = {}) => writeFileSync(join(sessions, `${local}.json`), JSON.stringify({
@@ -76,7 +76,7 @@ test('tagOf: a capitalised tag as a whole word passes with or without the colon,
   for (const m of ['Answered your question', 'DONENESS', 'I am done', 'done all merged', 'DONE-ISH', 'The ANSWER is yes', 'CLOUD-TEST feat/x ' + 'a'.repeat(40), '']) assert.equal(tagOf(m), null, m);
 });
 
-test('hook: by default an untagged message is sent with a note naming the tags, and a loosely tagged one passes silently', () => {
+test('hook: with warn set, an untagged message is sent with a note naming the tags, and a loosely tagged one passes silently', () => {
   const w = world({}, { block: false });
   try {
     const r = w.send({ tool_input: { to: COORD, message: 'Slice 2 is built, starting slice 3.' } });
@@ -112,12 +112,13 @@ test('tagOf: status, a tag mid-message, a tag in lower case without a colon and 
   assert.equal(tagOf(undefined), null);
 });
 
-test('modeFrom: block, warn and off; anything else is the shipped default', () => {
+test('modeFrom: block, warn and off; unset is the shipped default off, an unknown value reads as warn', () => {
   assert.equal(modeFrom('block'), 'block');
   assert.equal(modeFrom(' WARN '), 'warn');
   assert.equal(modeFrom('off'), 'off');
   for (const v of ['false', '0', 'No', false, 0]) assert.equal(modeFrom(v), 'off');
-  for (const v of ['', 'maybe', undefined, null, 1, true]) assert.equal(modeFrom(v), 'warn');
+  for (const v of ['', undefined, null]) assert.equal(modeFrom(v), 'off');
+  for (const v of ['maybe', 1, true]) assert.equal(modeFrom(v), 'warn');
 });
 
 // ---- the hook: the gate ---------------------------------------------------------------------------------
@@ -169,7 +170,7 @@ test('hook: the mcp send_message form is gated the same way (session_id is the t
   } finally { w.fx.cleanup(); }
 });
 
-test('hook: hooks.json registers it on both send tools, and the option is declared with default warn', () => {
+test('hook: hooks.json registers it on both send tools, and the option is declared with default off', () => {
   const hooks = hooksConfig().hooks.PreToolUse;
   const entry = hooks.find((h) => h.hooks.some((x) => x.args.some((a) => a.endsWith('hooks/coordinator-gate.mjs'))));
   assert.ok(entry, 'registered');
@@ -177,8 +178,8 @@ test('hook: hooks.json registers it on both send tools, and the option is declar
   assert.ok(re.test('SendMessage') && re.test('mcp__ccd_session_mgmt__send_message'));
   assert.ok(!re.test('Agent') && !re.test('mcp__ccd_session_mgmt__start_session'));
   const decl = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig.coordinator_message_gate;
-  assert.equal(decl.default, 'warn');
-  assert.match(decl.description, /our environment's default/);
+  assert.equal(decl.default, 'off');
+  assert.match(decl.description, /Shipped default: off, measured on the operator machine/);
 });
 
 // ---- target addresses -----------------------------------------------------------------------------------
@@ -312,7 +313,7 @@ function rmCache(w) {
 
 // ---- the option -----------------------------------------------------------------------------------------
 
-test('option: warn sends the message and tells the model to tag; off gates nothing; warn is the default; block refuses', () => {
+test('option: warn sends the message and tells the model to tag; off gates nothing; off is the default; block refuses', () => {
   const w = world({}, { block: false });
   try {
     const msg = { to: COORD, message: 'ack, continuing with the atlas packer' };
@@ -324,14 +325,13 @@ test('option: warn sends the message and tells the model to tag; off gates nothi
     const off = w.send({ tool_input: msg }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'off' });
     assert.equal(off.stdout.trim(), '');
     const junk = w.send({ tool_input: msg }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'sometimes' });
-    assert.equal(decisionOf(junk.json), 'proceed', 'an unknown value is the default, warn');
-    const dflt = w.send({ tool_input: msg });
-    assert.equal(decisionOf(dflt.json), 'proceed');
-    assert.match(dflt.json.hookSpecificOutput.additionalContext, /QUESTION, BLOCKED, DONE, CHANGE, FINDING or ANSWER/);
+    assert.equal(decisionOf(junk.json), 'proceed', 'an unknown value reads as warn');
+    const dflt = w.send({ tool_input: msg }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: '' });
+    assert.equal(dflt.stdout.trim(), '', 'unset gates nothing');
     const blocked = w.send({ tool_input: msg }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'block' });
     assert.equal(decisionOf(blocked.json), 'deny');
     assert.deepEqual(w.rows().map((x) => [x.mode, x.decision, x.tag]), [
-      ['warn', 'warn', null], ['warn', 'allow', 'ANSWER'], ['warn', 'warn', null], ['warn', 'warn', null], ['block', 'deny', null],
+      ['warn', 'warn', null], ['warn', 'allow', 'ANSWER'], ['warn', 'warn', null], ['block', 'deny', null],
     ]);
   } finally { w.fx.cleanup(); }
 });
@@ -509,6 +509,8 @@ test('budget: the millisecond limit ends the search too (fake clock), and the fi
 
 test('start: a gate that throws, or one that spends the shared budget, silences only the rules behind it', async () => {
   const w = world();
+  const prior = process.env.CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE;
+  process.env.CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE = 'warn';
   try {
     const { matchRules, gateSatisfied } = await import('../hooks/lib/rules.mjs');
     const ids = (extra = {}) => matchRules({ scope: 'session-start', sessionId: CHILD_CLI, assumeChild: true, ...extra }).map((r) => r.id);
@@ -531,7 +533,7 @@ test('start: a gate that throws, or one that spends the shared budget, silences 
     assert.deepEqual(slow.map((s) => [s.gate, s.files]), [['cloud-test-runners', 0]]);
     assert.ok(slow[0].ms >= 10_000);
     assert.deepEqual(got, base.filter((id) => !id.startsWith('cloud-test')), 'only the rules behind the skipped gate are gone');
-  } finally { w.fx.cleanup(); }
+  } finally { if (prior === undefined) delete process.env.CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE; else process.env.CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE = prior; w.fx.cleanup(); }
 });
 
 test('start: a records lookup cut short by its budget is reported once with its files, and its rule stays silent', async () => {

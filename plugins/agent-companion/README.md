@@ -76,6 +76,7 @@ For one list of every feature that saves tokens, with its option names, default,
 | `weekly_limit_units` | What 100% of the weekly plan limit is, in plan units. One answer for every reader (budget line, daily checkup, usage report, `BUDGET: N%` allowances), the first that exists: the limit you typed for the account in `claude_accounts` (`limitChanges` in force, else `weeklyLimitUnits`), this option when above 0, the account's fitted figure in `config/plan-weights.json`, its plan's figure, then the shipped default (100 x 28.6 = 2860). A typed limit wins. When it is more than 10% from the account's fitted figure, each output says so, with both numbers. Default 0. | no |
 | `daily_pace_target_pct` | The daily share of the weekly limit the checkup line compares with. Default 14. | no |
 | `scout_suppress` | Scout signal kinds to drop, comma-separated (for example `model_benchmark_suggested`). A suppressed kind is neither emitted nor counted, and the SessionStart line leaves it out. Empty by default. | no |
+| `scout_weekly_kinds` | Scout signal kinds reported once a week instead of daily (default: `budget_notices`, `cli_release_available`, `model_tier_data_changed`, `oss_watch`, `project_agent_drift`, `session_churn`, `teammates_probe_suggested`). Detected every run, and what was held is in the weekly one. `none` reports everything daily. | no |
 | `scout_suppress_reason` | Free text recording why; informational. | no |
 | `scout_triage_cwds` | Working-directory patterns (comma- or semicolon-separated path prefixes; `*` allowed; a repo path also covers its `.claude/worktrees/*`) naming the triage sessions. Their SessionStart scout line lists the top 3 unacknowledged signals with days repeating and points to `scout-delta.md` and the ack command. Empty by default: every session keeps the passive line. See [Scout hand-off](#scout-hand-off). | no |
 | `scout_repeat_days` | Days in a row an unacknowledged scout signal must fire to count as repeating in `scout-delta.md` (default 3). | no |
@@ -208,6 +209,7 @@ Options that have no row in the Features table above. Descriptions are shortened
 | `checkpoint_compact_min_tokens` | `140000` | The checkpoint tells the operator whether /compact is worthwhile: yes at or above this many context tokens, no below it. |
 | `checkpoint_phase_min_minutes` | `20` | A chapter mark nudges a checkpoint only when the last checkpoint is older than this many minutes (or there is none). |
 | `checkpoint_reinject_chars` | `3000` | After a compaction, when the checkpoint's first file is a `SESSION-STATE.md`, the last this-many characters of it are injected (plus the file pointers). Otherwise nothing is injected. |
+| `compact_loop_note_hours` | `4` | After 3 automatic compactions within an hour, the main session gets one note about what fills the context; no further note for this many hours. `0` turns it off. |
 | `worker_wait_rewrite` | `true` | With worker_wait_guard deny-repeat: a subagent's repeat sleep, poll or watch loop in Bash is not refused but run as the sanctioned one-wait form (run_in_background, with the loop cap) and the agent is told in one line. Since 0.36.6 a loop that waits and re-checks is refused by the wait-loop guard first (`poll_guard_busy_loop`); this rewrite then reaches only a plain `sleep` and loops under `warn` or `off`. |
 | `poll_guard_noop_streak` | `2` | Consecutive prior ScheduleWakeup calls with noop:true that trip the hint on the next short-delay call. |
 | `poll_guard_short_delay_seconds` | `600` | A ScheduleWakeup delaySeconds at or below this reads as a poll cadence rather than a long fallback heartbeat. |
@@ -1320,10 +1322,6 @@ other ladder rung (a routing profile or a local table override can put it
 there) gets the same text, sized to that rung, appended to its brief by the
 spawn guard. That append is the `self_review_parity` option (default on) and it acts only on rungs without the protocol built in, that is below `ac-sonnet-high` (`ac-haiku`, `ac-sonnet-low`, `ac-sonnet-medium`, and any other rung whose agent file has no protocol block). Off: nothing is appended, the spawn row records `self_review_expected: false`, and the lead's review clause applies to that writer. On `ac-sonnet-high` and up it changes nothing: the protocol is already in the agent file, and the reviewer-rung note (effort floor and cap) stays. The block is short (about 1,500 characters) and points at the long form in [docs/SELF-REVIEW.md](docs/SELF-REVIEW.md) for the batch rule, the risk cells, the API review route and the reviewer brief. It tells the writer to:
 
-To measure what self-review is worth, set `self_review_holdout_rate` (default 0, off; 0.5 for a run). That share of eligible
-writer spawns is told to spawn no reviewer at low or mid risk and to return `REVIEW: held-out`; high risk still gets one.
-Spawn rows record the arm and the exclusions ([docs/TELEMETRY.md](docs/TELEMETRY.md)).
-
 0. run unit tests as it goes and e2e once per batch and tree, keeping the raw
    test output;
 1. remove or flag anything the brief did not ask for, and commit;
@@ -1349,6 +1347,10 @@ lead reviews it as before. A built-in type (its effort is not pinned) or a
 project agent (`.claude/agents/`) does not get the text; give a project agent
 the same wording by hand, and the `Agent` tool in its `tools:`, if it should
 self-review.
+
+To measure what self-review is worth, set `self_review_holdout_rate` (default 0, off; 0.5 for a run). That share of eligible
+writer spawns is told to spawn no reviewer at low or mid risk and to return `REVIEW: held-out`; high risk still gets one.
+Spawn rows record the arm and the exclusions ([docs/TELEMETRY.md](docs/TELEMETRY.md)).
 
 **What the guard adds.** A review spawned by a subagent with no `WRITER:` line
 is sized to the caller (see `fit_guard`); a self-reviewing writer that names a

@@ -486,8 +486,8 @@ function analyze(cmd, shell, depth, st, hits) {
   if (claudeLike) {
     const pi = args.findIndex((a) => /^plugins?$/i.test(a));
     if (pi >= 0) {
-      const next = args.slice(pi + 1).find((a) => a[0] !== '-');
-      if (next && /^(uninstall|remove|rm|delete)$/i.test(next)) hits.uninstall = true;
+      const vi = args.findIndex((a, j) => j > pi && a[0] !== '-');
+      if (vi >= 0 && /^(uninstall|remove|rm|delete)$/i.test(args[vi]) && !onlyHelp(args.slice(vi))) hits.uninstall = true;
     }
   }
 
@@ -508,6 +508,14 @@ function analyze(cmd, shell, depth, st, hits) {
   // a kill command fed by a name lookup inside its own arguments: kill $(pgrep x), Stop-Process -Id (Get-Process x).Id
   if (killsSomething(prog, args, w, shell) && cmd.subs.some((sc) => subIsSource(sc, shell))) hits.kill = hits.kill || 'kill fed by a name lookup';
 
+}
+
+// `plugin uninstall --help` prints usage and removes nothing. The word before the flag must not be able to take it as its
+// value (an option, or text the shell still expands), and a flag after `--` is an operand.
+function onlyHelp(words) {
+  const end = words.indexOf('--');
+  const head = end < 0 ? words : words.slice(0, end);
+  return head.some((w, j) => j > 0 && (w === '--help' || w === '-h') && !/^-|[$`]/.test(head[j - 1]));
 }
 
 function subIsSource(sc, shell) {
