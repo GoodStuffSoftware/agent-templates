@@ -331,7 +331,7 @@ Not a summary, not a confirmation. Silence is the success case. (A STEP 2.7 find
 | `new_model_in_lineup` | a model alias or tier is new in `config/model-tiers.json` since the last run. Report the names (dispatch routing-review) |
 | `model_tier_data_changed` | the model an alias resolves to moved in `config/model-tiers.json` since the last run (a new release became the alias's target), or, on the first run after the scout learned this signal, the ids the tier data names now (dispatch none, informational). Report the alias and the old and new ids. It also feeds the decision register's `signal` triggers, so a standing decision that rests on that model can be flagged even when no CLI changelog item mentions it |
 | `pinned_model_id` | a full model id is pinned where the alias (`sonnet`, `opus`, `haiku`) would do, in the plugin's tier data, a scheduled task, a settings file's model field, or an agent definition's `model:` line (dispatch manual-check). A pin never follows the next release; the alias does. Report each place and the alias to use; never edit another project's files or the operator's settings from the routine. Claude.ai cloud routines are checked by STEP 2.7, not by this signal |
-| `routine_model_drift` | three forms (dispatch manual-check). (0) severity high, from the usage analysis: the `routine.modelDrift` scenario regressed, meaning scheduled routine fires ran on a model other than their pin; report the day, the count against the prior day and the report path. (1) severity high: a scheduled run in the last 48 h recorded a model or effort that differs from its task's SKILL.md `model:` line or from the run folder's effort pin (a pin is keyed to one model id and does nothing on another). Report task, run, recorded and expected values. (2) scheduled tasks that ran lately with no `model:` line: the desktop app starts such a run on the composer's last-selected model, so a model change in an interactive session moves the routine. Report the names; remedy: add a `model:` alias line (`opus` for this scout) to the frontmatter of each task's `SKILL.md`. Suggest it; never edit the operator's scheduled tasks from the routine |
+| `routine_model_drift` | three forms (dispatch manual-check). (0) severity high, from the usage analysis: the `routine.modelDrift` scenario regressed, meaning scheduled routine fires ran on a model other than their pin; report the day, the count against the prior day and the report path. (1) severity high: a scheduled run in the last 48 h recorded a model or effort that differs from its task's SKILL.md `model:` line or from the run folder's effort pin (a pin is keyed to one model id; on another model the folder's top-level `effortLevel` applies, if it has one). Report task, run, recorded and expected values. (2) scheduled tasks that ran lately with no `model:` line: the desktop app starts such a run on the composer's last-selected model, so a model change in an interactive session moves the routine. Report the names; remedy: add a `model:` alias line (`opus` for this scout) to the frontmatter of each task's `SKILL.md`. Suggest it; never edit the operator's scheduled tasks from the routine |
 | `haiku_fit_leak` | spawns in the last 7 days that the table routed to haiku ran on another model (dispatch routing-review). Report the count and the top agent types named in the signal. Remedy: a pinned agent definition (add `effort: medium`, drop the sonnet pin) or the lead's model choice; suggest it, never edit another project's files from the routine |
 | `standing_rules_overflow` | the current standing-rules config drops a rule from the session-start block for a lead, a lead started by another session or a worker, because the block is cut at `standing_rules_max_chars` in file order (dispatch manual-check). Report the audience, the dropped rule ids, the block length and the cap from the detail. Remedy, left to the operator: `node scripts/rules.mjs budget` shows every rule's length; shorten a rule (keep its long form in a spec or doc file) or raise `standing_rules_max_chars` (at most 9500). Never edit the operator's rules file from the routine |
 | `prompt_audit_due` | a set of prompt texts (the standing rules and the orchestration skill; the CLAUDE.md files and plugin skills) is due for an audit (dispatch manual-check): a new plugin release or 30 days since the last one, a new model family in the lineup, or never audited (said at most once a week). Report the set and the reason from the detail. Remedy, left to the operator: run Claude Code's own `/doctor prompt-audit <path>` (not a command of this plugin; needs Claude Code 2.1.283 or later) on the named files, then record it with `scout-ack.mjs prompt-audited <set>`. The routine runs no audit and edits no text |
@@ -365,22 +365,25 @@ canaries (`evals/`, a real-model `claude plugin eval` suite, about $2-3):
 Details are in docs/BENCHMARK.md "Routing eval suite". Do not execute it:
 it spends real model budget, and this routine is deterministic by design.
 
-**Sweep canary**: run this as part of STEP 2.5 whenever `publication_leak_repos`
-is non-empty, even on a day the sweep itself found nothing: a sweep that stays
+**Sweep canary**: run this as part of STEP 2.5 whenever `publication_leak_sweep`
+is on, even with `publication_leak_repos` empty (the usual case, since
+discovery finds the repos) and even on a day the sweep itself found nothing: a sweep that stays
 silent because it is broken looks identical to one that is silent because
 everything is clean, and only the canary tells them apart.
 
 ```bash
 if [ -f "$AC/scripts/leak-sweep-canary.mjs" ]; then
   if [ -n "$CLAUDE_CODE_REMOTE_SESSION_ID" ]; then
-    node "$AC/scripts/leak-sweep-canary.mjs" --reduced
+    node "$AC/scripts/leak-sweep-canary.mjs" --if-enabled --reduced
   else
-    node "$AC/scripts/leak-sweep-canary.mjs"
+    node "$AC/scripts/leak-sweep-canary.mjs" --if-enabled
   fi
 fi
 ```
 
-Exit 0 with `OK` on stdout = the sweep pipeline works. Any other exit is
+The script reads the switch itself, so always run the block; a
+`skipped (publication_leak_sweep is off)` line needs no report. Exit 0 with
+`OK` on stdout = the sweep pipeline works. Any other exit is
 itself a finding: report it verbatim as "leak sweep broken: <reason>", even
 on an otherwise quiet day; never let a broken canary pass as silence. **This
 includes the environment refusing to run the canary command at all**: a

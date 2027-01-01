@@ -121,7 +121,7 @@ const SHAPE = {
 };
 const PER_DAY = { sonnet: 3, opus: 2, haiku: 2, fable: 1 };
 const MIX = [{ sonnet: 1, opus: 0.3, haiku: 0.5, fable: 1 }, { sonnet: 0.8, opus: 1.4, haiku: 1.5, fable: 0.3 }, { sonnet: 0.6, opus: 0.8, haiku: 1, fable: 1.5 }, { sonnet: 0.9, opus: 1.8, haiku: 0.4, fable: 0.6 }, { sonnet: 0.7, opus: 1.1, haiku: 1.2, fable: 1.2 }, { sonnet: 1.1, opus: 0.6, haiku: 0.8, fable: 0.8 }];
-function history({ dense = false, scale = {}, windows = 6 } = {}) { // scale: a family's use made rarer; windows: how many of the 6 weeks
+function history({ dense = false, scale = {}, windows = 6, newer = {} } = {}) { // scale: a family's use made rarer; windows: how many of the 6 weeks; newer: { family: model id } used from the fourth week on
   const rand = lcg(7);
   const resets = ['2026-09-25T16:00:00.000Z', '2026-10-02T16:00:00.000Z', '2026-10-09T16:00:00.000Z', '2026-10-16T16:00:00.000Z', '2026-10-23T16:00:00.000Z', '2026-10-30T16:00:00.000Z'].slice(0, windows);
   const reqs = [];
@@ -137,7 +137,7 @@ function history({ dense = false, scale = {}, windows = 6 } = {}) { // scale: a 
           const sc = MIX[k][fam] * (0.3 + 1.4 * rand()) * (scale[fam] ?? 1);
           const sh = SHAPE[fam];
           const r = { fam, t: start + d * DAY + (1 + (slot += 1)) * 3600e3, in: 1000, out: Math.round(sh.out * sc), cw5: Math.round(sh.cw5 * sc), cw1: Math.round(sh.cw1 * sc), cr: Math.round(sh.cr * sc) };
-          reqs.push({ ...r, id: `r${n += 1}` });
+          reqs.push({ ...r, id: `r${n += 1}`, model: k >= 3 ? newer[fam] : undefined });
           cum += unitsOf(r) * (fam === 'sonnet' ? 1 : TRUE_W[fam]);
         }
       }
@@ -155,7 +155,7 @@ function writeTranscript(dir, h) {
   for (const r of h.reqs) {
     L.push(JSON.stringify({
       type: 'assistant', requestId: r.id, timestamp: new Date(r.t).toISOString(),
-      message: { id: `m_${r.id}`, model: MODELS[r.fam], usage: { input_tokens: r.in, output_tokens: r.out, cache_read_input_tokens: r.cr, cache_creation_input_tokens: r.cw5 + r.cw1, cache_creation: { ephemeral_5m_input_tokens: r.cw5, ephemeral_1h_input_tokens: r.cw1 } } },
+      message: { id: `m_${r.id}`, model: r.model || MODELS[r.fam], usage: { input_tokens: r.in, output_tokens: r.out, cache_read_input_tokens: r.cr, cache_creation_input_tokens: r.cw5 + r.cw1, cache_creation: { ephemeral_5m_input_tokens: r.cw5, ephemeral_1h_input_tokens: r.cw1 } } },
     }));
   }
   return { proj, push: (l) => L.push(JSON.stringify(l)), flush: () => writeFileSync(join(proj, 'sess-c.jsonl'), `${L.join('\n')}\n`) };
@@ -221,6 +221,71 @@ test('calibrator: recovers the known weights and units per 1% from a synthetic h
     assert.equal(m.sonnet.weight, 1);
     assert.ok(Math.abs(out.result.upp.value - TRUE_UPP) / TRUE_UPP < 0.08, `units per 1%: ${out.result.upp.value}`);
     assert.ok(out.result.rms < 1, `residual ${out.result.rms}`);
+  } finally { fx.cleanup(); }
+});
+
+test('calibrator: a weight fitted while the windows mix two generations is proposed, never written; accepting it is separate', () => {
+  const fx = makeFixture();
+  try {
+    const off = { ...trueWeights(), opus: { weight: 0.8, status: 'measured', date: '2026-10-01' }, fable: { weight: 1, status: 'measured', date: '2026-10-01' } };
+    mkdirSync(fx.stateDir, { recursive: true });
+    writeFileSync(join(fx.stateDir, 'plan-weights.json'), JSON.stringify({ models: off }));
+    const s = setup(fx, { hist: { newer: { opus: 'claude-opus-5-6' } } });
+    const out = runCal(fx, s, ['--apply']);
+    assert.deepEqual(out.result.models.opus.generations, ['5.5', '5.6']);
+    assert.equal(out.apply.patch.models?.opus, undefined);
+    const d = out.apply.decisions.find((x) => x.what === 'models.opus');
+    assert.equal(d.kind, 'proposed');
+    assert.match(d.reason, /^opus weight not applied: the window mixes 5\.5 and 5\.6 /);
+    assert.equal(out.apply.patch.models, undefined, 'Fable is fitted with the mixed Opus, so it is not written either');
+    assert.equal(out.written, undefined);
+    const held = out.proposal.items.find((i) => i.figure === 'weight:fable');
+    assert.match(held.why, /the window mixes opus \(fitted together\) 5\.5 and 5\.6$/);
+    const weightsFile = join(fx.stateDir, 'plan-weights.json');
+    const item = out.proposal.items.find((i) => i.figure === 'weight:opus');
+    assert.ok(Math.abs(item.new - TRUE_W.opus) / TRUE_W.opus < 0.1, `proposed ${item.new}`);
+    assert.match(out.proposal.acceptWeightCommand, /--accept .*weight:opus/);
+    assert.equal(JSON.parse(readFileSync(weightsFile, 'utf8')).models.opus.weight, 0.8);
+
+    const text = runScript('scripts/calibrate-weights.mjs', ['--projects', s.projects, '--samples', s.samples, '--boot', '200'], { timeout: 60000 });
+    assert.match(text.stdout, /opus: would be proposed\. opus weight not applied: the window mixes 5\.5 and 5\.6/);
+
+    const both = runScript('scripts/calibrate-weights.mjs', ['--accept', 'weight:opus,default'], { timeout: 60000 });
+    assert.equal(both.status, 2, both.stdout);
+    assert.match(both.stdout, /separate commands/);
+    const ok = runScript('scripts/calibrate-weights.mjs', ['--accept', 'weight:opus'], { timeout: 60000 });
+    assert.equal(ok.status, 0, ok.stderr || ok.stdout);
+    assert.match(ok.stdout, /Accepted the opus weight/);
+    assert.equal(JSON.parse(readFileSync(weightsFile, 'utf8')).models.opus.weight, item.new);
+  } finally { fx.cleanup(); }
+});
+
+test('calibrator: with Opus mixed and Fable pure, no weight is written and all are proposed', () => {
+  const model = (weight, generations) => ({ weight, interval: [weight - 0.05, weight + 0.05], readings: 40, calls: 500, use: { share: 0.3, windows: 6 }, generations });
+  const result = { n: 40, windows: [{ used: 40 }], rangeWindows: 6, upp: null, models: {
+    sonnet: { weight: 1, interval: null, readings: 40, calls: 500, generations: ['5.6'] },
+    opus: model(1.3, ['5.5', '5.6']),
+    fable: model(2, ['5']),
+  } };
+  const plan = applyPlan(result, { models: { opus: { weight: 0.8 }, fable: { weight: 1 } } }, '2026-11-03');
+  assert.equal(plan.patch.models, undefined);
+  assert.deepEqual(plan.proposals.map((p) => p.figure).sort(), ['weight:fable', 'weight:opus']);
+  assert.ok(plan.decisions.every((d) => d.kind === 'proposed'));
+});
+
+test('calibrator: two generations of Sonnet, the baseline, hold every weight back', () => {
+  const fx = makeFixture();
+  try {
+    const off = { ...trueWeights(), opus: { weight: 0.8, status: 'measured', date: '2026-10-01' }, fable: { weight: 1, status: 'measured', date: '2026-10-01' } };
+    mkdirSync(fx.stateDir, { recursive: true });
+    writeFileSync(join(fx.stateDir, 'plan-weights.json'), JSON.stringify({ models: off }));
+    const s = setup(fx, { hist: { newer: { sonnet: 'claude-sonnet-5-6' } } });
+    const out = runCal(fx, s, ['--apply']);
+    assert.equal(out.apply.patch.models, undefined);
+    assert.equal(out.written, undefined);
+    const weights = out.proposal.items.filter((i) => i.figure.startsWith('weight:'));
+    assert.ok(weights.length, 'stored as proposals');
+    for (const i of weights) assert.match(i.why, /the window mixes Sonnet \(the baseline\) 5 and 5\.6$/);
   } finally { fx.cleanup(); }
 });
 

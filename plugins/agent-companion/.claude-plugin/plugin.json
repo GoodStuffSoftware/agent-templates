@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.27",
+  "version": "0.36.28",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -395,7 +395,7 @@
       "type": "string",
       "title": "API reviews and workers: pinned Agent SDK version",
       "description": "The @anthropic-ai/claude-agent-sdk version the sdk review engine and the API workers install on demand into <state dir>/sdk/<version>/ (a plain x.y.z version).",
-      "default": "0.3.336"
+      "default": "0.3.358"
     },
     "api_auto_compact_window": {
       "type": "number",

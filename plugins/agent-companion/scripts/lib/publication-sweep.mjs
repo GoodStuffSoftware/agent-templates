@@ -350,7 +350,7 @@ function dedupeByFingerprint(hits) {
 // genuinely spotless are different outcomes, and collapsing them into an
 // empty hit list would hide the failure from the operator entirely.
 function runPluginChecker(cloneDir, repoEntry, {
-  noDerived = false, tokenFile = null, devRoots, publicNames = [], strict = false, fingerprintKey,
+  noDerived = false, tokenFile = null, devRoots, publicNames = [], marketplaceNames = [], strict = false, fingerprintKey,
   claudeProjectsDir, users,
 } = {}) {
   try {
@@ -373,6 +373,7 @@ function runPluginChecker(cloneDir, repoEntry, {
       // publicNameTokens()).
       ownNames: coreOwnRepoNames(cloneDir),
       publicNames,
+      marketplaceNames,
       noDerived,
       strict,
     });
@@ -412,7 +413,7 @@ function runPluginChecker(cloneDir, repoEntry, {
 // the plugin checker's exact-name subtraction (see leak-scan-core.mjs).
 // `fingerprintKey`: the per-machine HMAC key (see fingerprintHit()).
 export async function sweepRepo(repoEntry, {
-  reduced = false, timeout = 120000, tokenFile = null, devRoots, publicNames = [],
+  reduced = false, timeout = 120000, tokenFile = null, devRoots, publicNames = [], marketplaceNames = [],
   strictRepoUrls = [], allowedOwners, env = {}, fingerprintKey, claudeProjectsDir, users,
 } = {}) {
   const tmpRoot = mkdtempSync(join(tmpdir(), 'ac-pubsweep-'));
@@ -448,6 +449,8 @@ export async function sweepRepo(repoEntry, {
         ...Object.fromEntries(Object.entries(env).filter(([k]) => k.startsWith('LEAK_CHECK_'))),
       };
       if (publicNames.length) leakCheckEnv.LEAK_CHECK_OWN_NAMES = publicNames.join(',');
+      // A script without this variable ignores it and flags more, never less.
+      if (marketplaceNames.length) leakCheckEnv.LEAK_CHECK_MARKETPLACE_NAMES = marketplaceNames.join(',');
       const childEnv = { ...scrubbedEnv(leakCheckEnv), HOME: childHome, USERPROFILE: childHome };
       const scan = run(process.execPath, args, { timeout, env: childEnv });
       // A failed/crashed target run is recorded as an error but does NOT
@@ -458,7 +461,7 @@ export async function sweepRepo(repoEntry, {
       ownHits = fingerprintHits(repoEntry, own.hits, { key: fingerprintKey });
     }
     const plugin = runPluginChecker(cloneDir, repoEntry, {
-      noDerived: reduced, tokenFile, devRoots, publicNames, strict, fingerprintKey, claudeProjectsDir, users,
+      noDerived: reduced, tokenFile, devRoots, publicNames, marketplaceNames, strict, fingerprintKey, claudeProjectsDir, users,
     });
     if (plugin.error) {
       // The plugin checker is the one that ALWAYS runs — its failure must
@@ -593,7 +596,7 @@ export function isSessionCheckout(repoEntry, cwd) {
 // fetch — that would mean scanning something not actually published (a
 // mid-run rebase, a detached commit, a shallow oddity), which is worse than
 // reporting nothing this run.
-export async function sweepRepoInPlace(repoEntry, cwd, { timeout = 60000, tokenFile = null, publicNames = [], fingerprintKey } = {}) {
+export async function sweepRepoInPlace(repoEntry, cwd, { timeout = 60000, tokenFile = null, publicNames = [], marketplaceNames = [], fingerprintKey } = {}) {
   try {
     const fetch = run('git', ['-C', cwd, 'fetch', '--quiet', 'origin'], { timeout });
     if (fetch.status !== 0) {
@@ -638,7 +641,7 @@ export async function sweepRepoInPlace(repoEntry, cwd, { timeout = 60000, tokenF
     // Always ALSO run the plugin's own generic checker, --no-derived (no dev
     // root in the cloud), same as sweepRepo()'s local path. Its failure must
     // never read as clean (item 6) — report it rather than swallow it.
-    const plugin = runPluginChecker(cwd, repoEntry, { noDerived: true, tokenFile, publicNames, fingerprintKey });
+    const plugin = runPluginChecker(cwd, repoEntry, { noDerived: true, tokenFile, publicNames, marketplaceNames, fingerprintKey });
     if (plugin.error) {
       const combinedError = [ownError, `plugin checker crashed: ${plugin.error}`].filter(Boolean).join('; ');
       return { repo: repoEntry, hits: dedupeByFingerprint(ownHits), error: combinedError };
@@ -653,13 +656,13 @@ export async function sweepRepoInPlace(repoEntry, cwd, { timeout = 60000, tokenF
 // Cloud entry point. Never clones: a configured repo that IS the session
 // checkout (cwd) is scanned in place; any other configured repo is reported
 // `skipped` with a one-line note — never fetched, never cloned.
-export async function sweepAllCloud(repos, { cwd = process.cwd(), timeout, tokenFile = null, publicNames = [], fingerprintKey } = {}) {
+export async function sweepAllCloud(repos, { cwd = process.cwd(), timeout, tokenFile = null, publicNames = [], marketplaceNames = [], fingerprintKey } = {}) {
   const results = [];
   for (const repo of repos) {
     // eslint-disable-next-line no-await-in-loop
     if (isSessionCheckout(repo, cwd)) {
       // eslint-disable-next-line no-await-in-loop
-      results.push(await sweepRepoInPlace(repo, cwd, { timeout, tokenFile, publicNames, fingerprintKey }));
+      results.push(await sweepRepoInPlace(repo, cwd, { timeout, tokenFile, publicNames, marketplaceNames, fingerprintKey }));
     } else {
       results.push({
         repo, hits: [], error: null, skipped: true,

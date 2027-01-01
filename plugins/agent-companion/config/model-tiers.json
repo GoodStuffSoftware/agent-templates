@@ -7,7 +7,7 @@
     "method": "Per entry, in its reason and evidence fields: transcript reports and observed spawn verdicts. No single script produces the table.",
     "remeasure": "By hand today: /ac routing set|unset|show|why|rollback writes config/routing-profile.json in your state folder; or override config/model-tiers.json there; scripts/transcript-report.mjs and the model-benchmark skill give you your own numbers. See docs/DEFAULTS-ENVIRONMENT.md."
   },
-  "updated": "2026-12-22",
+  "updated": "2027-01-01",
   "note": "The routing table as DATA, not code. A table compiled into the guards goes stale the moment a lineup changes, and it goes stale silently: the guards keep running and simply stop classifying correctly. Override without waiting for a release by writing a file of this shape to ~/.claude/agent-companion/state/model-tiers.json (a legacy copy at $CLAUDE_PLUGIN_DATA/model-tiers.json is still honoured as a fallback); it merges by key, so you can change one model, one effort, or one weight row without restating the rest.",
   "aliasResolution": {
     "asOf": "2026-12-22",
@@ -67,8 +67,11 @@
         "maxOutputTokens": 128000,
         "effortSupport": true,
         "defaultEffort": "medium",
-        "thinking": "adaptive, always on, cannot disable (checked live 2026-12-22)"
-      }
+        "thinking": "adaptive, always on, cannot disable (checked live 2026-12-22)",
+        "retirementNotBefore": "2027-12-21"
+      },
+      "retirementNote": "Sonnet 5.6 is Active; Anthropic says it retires not sooner than 2027-12-21 (model deprecations page, read 2026-12-23 and 2027-01-01).",
+      "sourceNote": "https://platform.claude.com/docs/en/about-claude/model-deprecations, read 2026-12-23 and 2027-01-01."
     },
     "opus": {
       "rank": 3,
@@ -90,8 +93,11 @@
         "maxOutputTokens": 128000,
         "effortSupport": true,
         "defaultEffort": "medium",
-        "thinking": "adaptive, always on, cannot disable"
+        "thinking": "adaptive, always on, cannot disable",
+        "retirementNotBefore": "2027-12-21"
       },
+      "retirementNote": "Opus 5.6 is Active; Anthropic says it retires not sooner than 2027-12-21 (model deprecations page, read 2026-12-23 and 2027-01-01).",
+      "sourceNote": "https://platform.claude.com/docs/en/about-claude/model-deprecations, read 2026-12-23 and 2027-01-01.",
       "effortWarning": "Opus 5.6's OWN API default is MEDIUM effort (as was Opus 5.5's), one level below Opus 5's old HIGH default (checked live 2026-09-23, https://platform.claude.com/docs/en/build-with-claude/effort), but that default is reached only for a bare API call outside any Claude Code session. CORRECTED 2026-09-23 (effort-versions.md research): a Claude Code subagent DEFINITION with no `effort` frontmatter does NOT fall back to this model default; per code.claude.com/docs/en/sub-agents it INHERITS the orchestrating session's current effort. Every effort-taking model has this hazard, not just opus, state effort explicitly rather than relying on inheritance; spawn-guard.mjs warns and the agent-defs audit check flags any definition with a model but no effort, opus included."
     },
     "fable": {
@@ -115,8 +121,11 @@
         "maxOutputTokens": 128000,
         "effortSupport": true,
         "defaultEffort": "high",
-        "thinking": "adaptive, always on, cannot disable"
+        "thinking": "adaptive, always on, cannot disable",
+        "retirementNotBefore": "2027-11-09"
       },
+      "retirementNote": "Fable 5.2 is Active; Anthropic says it retires not sooner than 2027-11-09 (model deprecations page, read 2026-12-23 and 2027-01-01).",
+      "sourceNote": "https://platform.claude.com/docs/en/about-claude/model-deprecations, read 2026-12-23 and 2027-01-01.",
       "warrantCriterion": "Anthropic's own escalation criterion (choosing-a-model, checked live 2026-12-22): '... or when your evals on Claude Opus 5.6 at higher effort still fall short.' Fable 5.2 is 2x Opus 5.6 on input/output price ($8/$40 vs $4/$20; prices re-read live 2026-11-27 from https://platform.claude.com/docs/en/about-claude/pricing; Fable 5.1 was 2.5x at $10/$50), which strengthens the exception: the warrant is not 'this task is hard', it is 'Opus 5.6 at higher effort was demonstrably tried and fell short'.",
       "behaviorNotes": [
         "OFFICIAL (whats-new-fable-5-1): prefers whole-file rewrites, fewer progress updates, less parallel tool batching. Whole-file rewrites make it a poor fit for scoped or mechanical edits even when a warrant exists.",

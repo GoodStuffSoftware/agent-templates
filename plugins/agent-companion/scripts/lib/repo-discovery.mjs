@@ -320,6 +320,48 @@ export function publicNameTokens(discovered) {
   return [...out];
 }
 
+// A public repo's marketplace manifest publishes its marketplace name and
+// owner name, which are often shorter than any repo or org name. Reads them for
+// repos discovery confirmed public, from a local checkout or an installed
+// marketplace clone. Only the PUBLISHED copy (the origin default branch) is
+// read: a name typed into a working tree but never pushed is not public yet.
+// Only repos under one of `ownOwners` (the operator's own confirmed owners,
+// lower case) count, so another owner's manifest exempts nothing.
+// Returns exact-match names; the caller passes them as `marketplaceNames`,
+// which never remove a name listed in the token file.
+export function marketplacePublicNames({
+  publicUrls = [], ownOwners = new Set(), localRepos = [], knownMarketplacesPath, exec = defaultExec,
+} = {}) {
+  const own = publicUrls.filter((u) => ownOwners.has(githubOwnerRepo(u)?.owner.toLowerCase()));
+  const wanted = new Set(own.map((u) => normalizeGitUrl(u)));
+  const dirs = [];
+  for (const r of localRepos) {
+    if (r.checkoutPath && wanted.has(normalizeGitUrl(r.htmlUrl))) dirs.push(r.checkoutPath);
+  }
+  try {
+    const known = JSON.parse(readFileSync(knownMarketplacesPath, 'utf8'));
+    for (const m of Object.values(known || {})) {
+      const src = m?.source || {};
+      const url = src.repo ? `https://github.com/${src.repo}` : src.url;
+      if (url && m.installLocation && wanted.has(normalizeGitUrl(url))) dirs.push(m.installLocation);
+    }
+  } catch { /* no installed marketplaces readable */ }
+  const out = new Set();
+  for (const dir of dirs) {
+    for (const ref of ['origin/HEAD', 'origin/main', 'origin/master']) {
+      try {
+        const m = JSON.parse(exec('git', ['-C', dir, 'show', `${ref}:.claude-plugin/marketplace.json`], { windowsHide: true }));
+        for (const n of [m?.name, m?.owner?.name]) {
+          // The target script takes these as a comma/semicolon list.
+          if (typeof n === 'string' && n.trim() && !/[,;]/.test(n)) out.add(n.trim());
+        }
+        break;
+      } catch { /* this ref or file is absent */ }
+    }
+  }
+  return [...out];
+}
+
 // --- union / dedupe / extra+exclude ----------------------------------------
 
 // `extraSpec`: the publication_leak_repos option value — a comma/semicolon

@@ -64,9 +64,9 @@ import {
 } from './api-run.mjs';
 
 export const SDK_PACKAGE = '@anthropic-ai/claude-agent-sdk';
-export const DEFAULT_SDK_VERSION = '0.3.336';
+export const DEFAULT_SDK_VERSION = '0.3.358';
 // Auto-compact window in tokens, set explicitly so a bump never changes it silently (0.3.334 made the binary default near 400K on 1M models, rolling out).
-// `autoCompactWindow` is a settings key in the 0.3.336 types (minimum 100000), passed through the flag settings. 0 = leave the binary default.
+// `autoCompactWindow` is a top-level settings key in the 0.3.358 types (minimum 100000; `modelSettings.<model>.autoCompactWindow` is its per-model form), passed through the flag settings. 0 = leave the binary default.
 export const DEFAULT_COMPACT_WINDOW = 250000;
 export const MIN_COMPACT_WINDOW = 100000;
 // The api_auto_compact_window option as a safe number: 0 (binary default), or a window of at least MIN_COMPACT_WINDOW; anything else falls back to the default.
@@ -194,7 +194,7 @@ export function initProof(msg) {
 // The binary's own built-in plugins are loaded in every session, plugin-less and settings-less ones too (measured), and cannot be switched off from the options: they are not counted.
 // Any plugin the init marks built-in is accepted, so a bump that adds some does not abort every review (0.3.316 had two, 0.3.319 three, 0.3.336 ships about twenty).
 // The mark is the init entry's source `<name>@builtin` with no version. Anything else (a version, a source that is not `<its name>@builtin`, or no source on an unknown name) is not built in and still aborts the run.
-// An entry with no source (the 0.3.336 list was never measured) is accepted only when its name is on this known list.
+// An entry with no source (the lists from 0.3.336 on were never measured) is accepted only when its name is on this known list.
 export const BUILTIN_PLUGINS = Object.freeze(['cc-plugin-agents-md', 'cc-plugin-plugin-authoring', 'cc-plugin-privacy']);
 export const isBuiltinPlugin = (p) => !!p && !p.version && (p.source != null ? String(p.source) === `${String(p.name)}@builtin` : BUILTIN_PLUGINS.includes(String(p.name)));
 // This plugin as the run loads it: by name, and (when the init reports a source) as an inline plugin from the path given to the options.

@@ -205,9 +205,13 @@ export function keepScenarios(scenarios, priorRes, { kinds, same, histPresent, n
     const oldN = old ? scenarioSourcesOf(kind, old, { histWas }) : null;
     // missed runs: only comparable while the same tasks are watched (a changed watch list is a different figure)
     const comparable = e.metric !== 'routine.missedRuns' || tasksOf(e) === tasksOf(old);
-    const fewer = oldN !== null && now !== null && same(e.id) && comparable && now.read < oldN.read;
+    // Before runner 5 a scheduled run was counted once per copy of its record, so a smaller count is not a smaller reading:
+    // such a stored entry stays only when the new reading has no records at all, and stays marked so a later runner does not take it for genuine.
+    const inflated = kind === 'routines' && !!old && (old.countedCopies === true || (Number.isInteger(priorRes.runnerVersion) && priorRes.runnerVersion < 5));
+    const countedCopies = inflated && now !== null && now.read > 0;
+    const fewer = oldN !== null && now !== null && same(e.id) && comparable && !countedCopies && now.read < oldN.read;
     if (fewer) {
-      scenarios[i] = old;
+      scenarios[i] = inflated ? { ...old, countedCopies: true } : old;
       out.push({
         part: `scenarios[${e.id}]`, figure: `scenario ${e.id}`, gone: oldN.read - now.read, of: oldN.read, storedAt: storedDate(priorRes, old), ...(Number.isInteger(priorRes.runnerVersion) && priorRes.runnerVersion !== runner ? { storedRunner: priorRes.runnerVersion } : {}),
       });

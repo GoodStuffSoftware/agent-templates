@@ -2,6 +2,20 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.28 — 2027-01-01
+
+**Changed: API runs are ready for Opus 5.6 and Sonnet 5.6, leftover processes wait in the resource queue, and the routine, weight and leak checks report more accurately.**
+
+- **Changed: API runs support Opus 5.6 and Sonnet 5.6.** The API runner uses a newer Agent SDK whose bundled command line tool supports both models.
+- **Fixed: routine reports read effort settings correctly.** The drift check applies a folder's top-level effort level when no model entry matches, so such folders no longer report "pin did not apply" for 5.6 runs.
+- **Changed: more folders count as pinned.** A folder that sets only a top-level effort level is now checked against it, so new drift reports can appear.
+- **Fixed: each scheduled run counts once.** A run no longer counts once per mirrored copy of its record, so fire counts and cost per run are right.
+- **Added: retirement dates for Sonnet, Opus and Fable.** The model settings now carry the earliest retirement date for each, taken from Anthropic's deprecations page.
+- **Fixed: the weekly weight refit keeps model generations apart.** When any model in the fit has two generations, every weight is only proposed, never applied on its own.
+- **Fixed: the leak sweep checks itself and raises fewer false alarms.** Its canary runs whenever the sweep is on, and marketplace and owner names published by your own repos are no longer reported as private, unless your token file lists them.
+- **Fixed: leftover processes no longer skip the queue.** Heavy commands started from something a finished job left behind, such as a server's terminal, now wait their turn, while a job that fits inside what its still-running outer job reserved starts at once, as before.
+- **Added: the docs check reads changelog entries.** It flags an entry with no bold lead and any file name, commit hash or pull request number, from the version a repo chooses.
+
 ## 0.36.27 — 2026-12-22
 
 **Changed: agent-companion says less at session start and in delegation reminders, stops counting temporary files as new scope, and drops the worker step limit and lesson recall.**

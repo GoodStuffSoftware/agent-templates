@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { runAnalysis, readResult, resultPath, MAX_INCOMPLETE_RETRIES } from '../scripts/lib/usage/runner.mjs';
+import { runAnalysis, readResult, resultPath, MAX_INCOMPLETE_RETRIES, RUNNER_VERSION } from '../scripts/lib/usage/runner.mjs';
 import { incompleteOf, retryReason, headlineOf, changedHeadlines } from '../scripts/lib/usage/incomplete.mjs';
 
 const SPEC = { inUsd: 1, outRatio: 5, r: 0.1, w5: 1.25, w1: 2, mult: 1 };
@@ -128,7 +128,7 @@ test('an incomplete day is recomputed once when its transcript appears or change
     assert.equal(h.now['compactions.total'], 2);
     assert.equal(h.was['compactions.unreadable'], 1);
     assert.equal(h.now['compactions.unreadable'], 0);
-    assert.equal(h.version, 4);
+    assert.equal(h.version, RUNNER_VERSION);
     assert.match(h.reason, /sess-/i);
     assert.match(h.at, /^\d{4}-\d\d-\d\dT/);
     assert.deepEqual(s.run().computed, [], 'not again');

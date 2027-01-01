@@ -30,7 +30,7 @@ import {
 } from './lib/publication-sweep.mjs';
 import {
   discoverViaGh, discoverOwners, discoverFromClaudeProjects, discoverLocalCheckouts,
-  defaultDevRoots, parseExtraSpec, publicNameTokens, defaultCheckVisibility, cachedVisibility,
+  defaultDevRoots, parseExtraSpec, publicNameTokens, marketplacePublicNames, defaultCheckVisibility, cachedVisibility,
   readClaudeJsonProjectPaths,
 } from './lib/repo-discovery.mjs';
 import { projectAgentDrift, driftCounts } from './lib/agent-drift.mjs';
@@ -1519,6 +1519,7 @@ try {
 const publicationSweepOn = !!opt('publication_leak_sweep', false);
 const cloud = !!process.env.CLAUDE_CODE_REMOTE_SESSION_ID;
 let publicationRepos = [];
+let publicationMarketplaceNames = []; // names from those repos' manifests; never remove a token-file name
 let publicationPublicNames = []; // every discovered-public name — exempt from the derived-name class (see repo-discovery.mjs's publicNameTokens)
 let publicationAllowedOwners = new Set(); // item 2: the authenticated user + their orgs — gates target-script execution
 // Visibility results are cached in the baseline, but ONLY a public answer
@@ -1668,7 +1669,15 @@ if (publicationSweepOn && cloud) {
     // via LEAK_CHECK_OWN_NAMES) — see publicNameTokens()'s own header.
     // 'extra' entries are excluded on purpose: they were never confirmed
     // public by discovery, so they get no free pass.
-    publicationPublicNames = publicNameTokens(merged.filter((r) => r.source !== 'extra'));
+    const confirmedPublic = merged.filter((r) => r.source !== 'extra');
+    publicationPublicNames = publicNameTokens(confirmedPublic);
+    // Marketplace and owner names the operator's own repos publish (see marketplacePublicNames()).
+    publicationMarketplaceNames = marketplacePublicNames({
+      publicUrls: confirmedPublic.map((r) => r.htmlUrl),
+      ownOwners: allowedOwners,
+      localRepos,
+      knownMarketplacesPath: join(claudeDir(), 'plugins', 'known_marketplaces.json'),
+    });
     // Known residue F5 (accepted): repos from `extra` entries here, and from
     // an explicit publication_leak_repos list in the cloud branch above, are
     // never marked known-public, so their alerts read
@@ -1719,10 +1728,11 @@ if (publicationRepos.length) {
     const fingerprintKey = loadFingerprintKey(stateRoot());
     const { results } = cloud
       ? await sweepAllCloud(publicationRepos, {
-        cwd: process.cwd(), tokenFile: publicationTokenFile(), publicNames: publicationPublicNames, fingerprintKey,
+        cwd: process.cwd(), tokenFile: publicationTokenFile(), publicNames: publicationPublicNames, marketplaceNames: publicationMarketplaceNames, fingerprintKey,
       })
       : await sweepAll(publicationRepos, {
         publicNames: publicationPublicNames,
+        marketplaceNames: publicationMarketplaceNames,
         strictRepoUrls: splitListLocal(opt('publication_leak_strict_repos', '')),
         allowedOwners: publicationAllowedOwners,
         tokenFile: publicationTokenFile(),

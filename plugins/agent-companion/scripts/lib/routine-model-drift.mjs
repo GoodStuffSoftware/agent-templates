@@ -53,7 +53,8 @@ function listRecordFiles(root) {
   return out;
 }
 
-// Scheduled runs created within `windowMs` before `nowMs`, oldest first.
+// Scheduled runs created within `windowMs` before `nowMs`, oldest first. One run per full sessionId: the app keeps a copy of a
+// session record under several account folders, and the copy that recorded an effort is the one kept.
 // `mtimeSlackMs` is how far past the window a file may have gone untouched and still be read (default a day). A record is written when
 // the run is created and only touched after, so a record created within the window has an mtime inside it; a short slack skips reading
 // the thousands of old records (0.36.6: the per-prompt unattended check read about 1 s of them).
@@ -61,7 +62,7 @@ function listRecordFiles(root) {
 // only moves forward, so a file that was untouched for longer than the window stays out of it. This function still writes nothing: it
 // fills `report.files` (every record path listed) and `report.newlyOld` (paths found old on this call) for the caller to persist.
 export function scheduledRuns(root, nowMs, windowMs, { mtimeSlackMs = DAY, knownOld = null, report = null } = {}) {
-  const runs = [];
+  const runs = new Map(); // full sessionId (the file path when a record has none) -> run
   const files = listRecordFiles(root);
   if (report) { report.files = files; report.newlyOld = []; }
   for (const f of files) {
@@ -76,7 +77,10 @@ export function scheduledRuns(root, nowMs, windowMs, { mtimeSlackMs = DAY, known
     if (!j || typeof j !== 'object' || typeof j.scheduledTaskId !== 'string' || !j.scheduledTaskId) continue;
     const created = Number(j.createdAt);
     if (!Number.isFinite(created) || nowMs - created > windowMs || created > nowMs + DAY) continue;
-    runs.push({
+    const key = typeof j.sessionId === 'string' && j.sessionId ? j.sessionId : f;
+    const seen = runs.get(key);
+    if (seen && (seen.effort || !j.effort)) continue;
+    runs.set(key, {
       task: j.scheduledTaskId,
       session: String(j.sessionId || '').replace(/^local_/, '').slice(0, 8),
       cwd: typeof j.cwd === 'string' ? j.cwd : '',
@@ -85,7 +89,7 @@ export function scheduledRuns(root, nowMs, windowMs, { mtimeSlackMs = DAY, known
       createdAt: created,
     });
   }
-  return runs.sort((a, b) => a.createdAt - b.createdAt);
+  return [...runs.values()].sort((a, b) => a.createdAt - b.createdAt);
 }
 
 // The `model:` value in a SKILL.md frontmatter block; null when absent, `default` or `inherit`
@@ -121,16 +125,18 @@ export function modelMatches(expected, recorded) {
   return aliasIn(e, r);
 }
 
-// The folder's effort pin for one recorded model: { level, keys } (level null when no key matches),
-// or null when the folder has no effort pin.
+// The folder's effort pin for one recorded model: { level, keys, folderWide? }, or null when the folder has no effort pin. A
+// modelSettings key that matches the model wins; else the folder's top-level effortLevel applies (folderWide); else level is null.
 export function folderEffortFor(cwd, recordedModel) {
   const j = cwd ? readJson(join(cwd, '.claude', 'settings.local.json')) : null;
   const ms = j && j.modelSettings;
-  if (!ms || typeof ms !== 'object' || Array.isArray(ms)) return null;
-  const entries = Object.entries(ms).filter(([, v]) => v && typeof v === 'object' && typeof v.effortLevel === 'string' && v.effortLevel);
-  if (!entries.length) return null;
+  const entries = ms && typeof ms === 'object' && !Array.isArray(ms)
+    ? Object.entries(ms).filter(([, v]) => v && typeof v === 'object' && typeof v.effortLevel === 'string' && v.effortLevel) : [];
+  const keys = entries.map(([k]) => k);
   const hit = entries.find(([k]) => modelMatches(k, recordedModel));
-  return { level: hit ? hit[1].effortLevel : null, keys: entries.map(([k]) => k) };
+  if (hit) return { level: hit[1].effortLevel, keys };
+  if (j && typeof j.effortLevel === 'string' && j.effortLevel) return { level: j.effortLevel, keys, folderWide: true };
+  return entries.length ? { level: null, keys } : null;
 }
 
 // task name -> frontmatter model (null when none).
@@ -194,7 +200,7 @@ export function routineModelDrift({ sessionsRoot, claudeDirPath, nowMs, windowMs
     if (expectModel && !modelMatches(expectModel, r.model)) bits.push(`model ${r.model || 'unrecorded'} but the task's model: line says ${expectModel}`);
     const pin = settingsAt && r.createdAt < settingsAt ? null : folderEffortFor(r.cwd, r.model);
     if (pin) {
-      if (pin.level && r.effort && pin.level !== r.effort) bits.push(`effort ${r.effort} but the folder pin for this model says ${pin.level}`);
+      if (pin.level && r.effort && pin.level !== r.effort) bits.push(`effort ${r.effort} but ${pin.folderWide ? "the folder's effort level" : 'the folder pin for this model'} says ${pin.level}`);
       if (!pin.level) bits.push(`the folder effort pin is keyed to ${pin.keys.join(', ')}, not ${r.model || 'this model'}, so it did not apply (effort ${r.effort || 'unrecorded'})`);
     }
     if (bits.length) drift.push(`${r.task} run ${r.session} (${new Date(r.createdAt).toISOString().slice(0, 16)}Z, ${r.model || '?'} / ${r.effort || '?'}): ${bits.join('; ')}`);

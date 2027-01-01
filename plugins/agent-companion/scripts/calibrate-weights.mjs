@@ -22,9 +22,13 @@
 //   Model weights: written by --apply itself, only when the range comes from whole weekly windows (at least MIN_RANGE_WINDOWS), it leaves
 //   out the weight in force, the model has at least MIN_USE_SHARE of a window's units in at least MIN_USE_WINDOWS windows, no transcript
 //   was left unread, and the weight is above zero.
+//   Never from mixed model generations: when the fitted windows hold two generations of any model in the fit (say opus 5.5 and
+//   5.6; Sonnet, the baseline, too), every weight that would have been written is stored as a proposal instead, since one fit
+//   gives them all; --accept weight:<model> puts one in force. The generation is the version in the model id.
 //   Units per 1% (the default and each account's): --apply only stores a proposal (<state root>/state/plan-weights-proposal.json);
 //   --accept <figures> puts exactly the stored values in force. It refuses, writing nothing, with no proposal, for a figure not in it,
-//   when the value in force or a model weight changed since, or after 14 days. A run that changes a weight stores no limit proposal.
+//   when the value in force changed since (for a limit, also when a model weight did), or after 14 days. A run that changes a weight
+//   stores no limit proposal.
 // Lasting change (0.36.21): for when the limit itself changed. Each weekly window gets a figure of its own. It counts with MIN_WINDOW_READINGS
 // readings and the meter at MIN_WINDOW_PCT, and not if it opened before a known limit change (option claude_accounts, limitChanges) or its
 // samples name another plan than the newest window's. When the latest 3 or more counting windows, opened after the date of the figure in
@@ -82,6 +86,13 @@ function familyOf(model) {
     aliasCache.set(model, a);
   }
   return a;
+}
+
+// The generation of a request: the version that follows the alias in its model id ('claude-opus-5-6[1m]' is 5.6), else the whole id.
+// No generation is named here, so the next one is told apart without a change.
+export function generationOf(model, alias) {
+  const m = String(model).toLowerCase().match(new RegExp(`${alias}-(\\d{1,2})(?:-(\\d{1,2})(?!\\d))?(?!\\d)`));
+  return m ? [m[1], m[2]].filter((x) => x !== undefined).join('.') : String(model);
 }
 
 const FIELDS = ['in', 'out', 'cw5', 'cw1', 'cr'];
@@ -170,7 +181,7 @@ export function scanTranscripts(projectsDir, { days = 0, chunkBytes, lineReader 
   const reqs = [];
   for (const r of recs.values()) {
     const fam = familyOf(r.m);
-    if (fam) reqs.push({ t: r.t, fam, in: r.in, out: r.out, cw5: r.cw5, cw1: r.cw1, cr: r.cr });
+    if (fam) reqs.push({ t: r.t, fam, gen: generationOf(r.m, fam), in: r.in, out: r.out, cw5: r.cw5, cw1: r.cw1, cr: r.cr });
   }
   reqs.sort((a, b) => a.t - b.t);
   return { reqs, readings, files: files.length, gaps, invalidLines };
@@ -279,6 +290,15 @@ export function buildRows(readings, reqs, { since = NaN } = {}) {
     const u = units(r);
     for (const f of FAMILIES) { cum[f][i + 1] = cum[f][i] + (r.fam === f ? u : 0); cnt[f][i + 1] = cnt[f][i] + (r.fam === f ? 1 : 0); }
   }
+  const gens = new Map(); // 'family gen' -> { fam, gen, n: requests before index i }
+  reqs.forEach((r, i) => {
+    if (!r.gen) return;
+    const key = `${r.fam} ${r.gen}`;
+    let g = gens.get(key);
+    if (!g) gens.set(key, (g = { fam: r.fam, gen: r.gen, n: new Float64Array(n + 1) }));
+    g.n[i + 1] = 1;
+  });
+  for (const g of gens.values()) for (let i = 0; i < n; i++) g.n[i + 1] += g.n[i];
   const lb = (x) => { let lo = 0; let hi = n; while (lo < hi) { const m = (lo + hi) >> 1; if (t[m] < x) lo = m + 1; else hi = m; } return lo; };
   const byWin = new Map();
   for (const r of readings) {
@@ -310,7 +330,9 @@ export function buildRows(readings, reqs, { since = NaN } = {}) {
       const U = {};
       const C = {};
       for (const f of FAMILIES) { U[f] = cum[f][i1] - cum[f][i0]; C[f] = cnt[f][i1] - cnt[f][i0]; }
-      rows.push({ t: r.t, y: r.weekly, win: reset, grp: reset, U, C, plan: r.plan || null });
+      const G = {}; // the generations of each family behind this reading
+      for (const g of gens.values()) if (g.n[i1] > g.n[i0]) (G[g.fam] ||= []).push(g.gen);
+      rows.push({ t: r.t, y: r.weekly, win: reset, grp: reset, U, C, G, plan: r.plan || null });
       w.used += 1;
     }
   }
@@ -532,6 +554,10 @@ export function fit(readings, reqs, { boot = 400, since = NaN, uppFrom = NaN, ch
     if (f === 'sonnet') models[f] = { weight: 1, interval: null, ...common };
     else if (fw.held[f]) models[f] = { weight: fw.heldW[f], interval: null, held: fw.held[f], ...common };
     else models[f] = { weight: fw.weights[f], interval: fw.intervals[f], ...common };
+  }
+  for (const f of fams) {
+    const gens = [...new Set(rows.flatMap((r) => r.G?.[f] || []))].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    if (gens.length) models[f].generations = gens;
   }
   let upp = null;
   if (!prebuilt) {
@@ -793,11 +819,17 @@ export function rateVerdict(upp, curValue) {
   return { apply: false, reason: `the value in force (${curValue}) fits the data: it lies inside the range [${r1(upp.interval[0])}, ${r1(upp.interval[1])}]` };
 }
 
+// A proposal item is a limit ('default', 'account:<id>') or a model weight ('weight:<alias>').
+const isWeight = (figure) => String(figure).startsWith('weight:');
+const aliasOf = (figure) => figure.slice('weight:'.length);
+const andList = (list) => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`);
+
 // The proposal items to patch shape (what typedLimitNotes and the file writer take).
 export function patchOf(items) {
   const patch = {};
   for (const it of items) {
-    if (it.figure === 'default') patch.unitsPerPercent = it.entry;
+    if (isWeight(it.figure)) (patch.models ||= {})[aliasOf(it.figure)] = it.entry;
+    else if (it.figure === 'default') patch.unitsPerPercent = it.entry;
     else (patch.unitsPerPercentByAccount ||= {})[it.figure.slice('account:'.length)] = it.entry;
   }
   return patch;
@@ -815,8 +847,18 @@ export function applyPlan(result, current = planWeights(), today = new Date().to
     if (alias === 'sonnet') continue;
     const cur = current.models?.[alias];
     const v = weightVerdict(m, typeof cur?.weight === 'number' ? cur.weight : null, result.rangeWindows);
+    const entry = v.apply ? { weight: r2(m.weight), interval: m.interval.map(r2), status: 'measured', date: today, n: m.readings, source } : null;
+    // One fit gives every weight, so two generations of any model in it (the Sonnet baseline too) hold them all back: proposed.
+    const mixed = v.apply && [alias, 'sonnet', ...Object.keys(result.models)].find((a) => result.models[a]?.generations?.length > 1);
+    if (mixed) {
+      const whose = mixed === alias ? '' : mixed === 'sonnet' ? 'Sonnet (the baseline) ' : `${mixed} (fitted together) `;
+      const why = `${alias} weight not applied: the window mixes ${whose}${andList(result.models[mixed].generations)}`;
+      decisions.push({ what: `models.${alias}`, kind: 'proposed', apply: false, reason: `${why} (${v.reason})` });
+      proposals.push({ figure: `weight:${alias}`, old: cur?.weight ?? null, new: entry.weight, range: entry.interval, windows: result.rangeWindows, why, entry });
+      continue;
+    }
     decisions.push({ what: `models.${alias}`, kind: v.apply ? 'changed' : 'kept', ...v });
-    if (v.apply) patch.models[alias] = { weight: r2(m.weight), interval: m.interval.map(r2), status: 'measured', date: today, n: m.readings, source };
+    if (v.apply) patch.models[alias] = entry;
   }
   if (!Object.keys(patch.models).length) delete patch.models;
   if (!result.upp) return { patch, proposals, decisions, lasting }; // several accounts: the default figure is not fitted
@@ -910,8 +952,8 @@ export function supersededBy(items, { file = proposalFile(), decisions = [], now
   for (const old of Array.isArray(prev.items) ? prev.items : []) {
     const now1 = items.find((i) => i.figure === old.figure);
     if (now1 && now1.new === old.new && now1.old === old.old) continue;
-    const d = decisions.find((x) => x.what === (old.figure === 'default' ? 'unitsPerPercent' : `unitsPerPercentByAccount.${old.figure.slice('account:'.length)}`));
-    const why = now1 ? `it now proposes ${now1.new} instead of ${old.new}` : `it proposes no limit for it${d?.reason ? `: ${d.reason}` : ''}`;
+    const d = decisions.find((x) => x.what === (isWeight(old.figure) ? `models.${aliasOf(old.figure)}` : old.figure === 'default' ? 'unitsPerPercent' : `unitsPerPercentByAccount.${old.figure.slice('account:'.length)}`));
+    const why = now1 ? `it now proposes ${now1.new} instead of ${old.new}` : `it proposes no ${isWeight(old.figure) ? 'weight' : 'limit'} for it${d?.reason ? `: ${d.reason}` : ''}`;
     keep.push({ figure: old.figure, was: old.new, date: day, reason: `the run of ${day} supersedes this proposal: ${why}` });
   }
   return keep;
@@ -925,7 +967,9 @@ export function storeProposal(items, { now = new Date(), file = proposalFile(), 
   return items.length ? file : null;
 }
 
-export const acceptCommand = (items) => `node scripts/calibrate-weights.mjs --accept ${items.map((i) => (i.figure === 'default' ? 'default' : `account:${i.figure.slice('account:'.length, 'account:'.length + 8)}`)).join(',')}`;
+const commandFor = (names) => (names.length ? `node scripts/calibrate-weights.mjs --accept ${names.join(',')}` : null);
+export const acceptCommand = (items) => commandFor(items.filter((i) => !isWeight(i.figure)).map((i) => (i.figure === 'default' ? 'default' : `account:${i.figure.slice('account:'.length, 'account:'.length + 8)}`)));
+export const acceptWeightCommand = (items) => commandFor(items.filter((i) => isWeight(i.figure)).map((i) => i.figure));
 
 // The typed weekly limit that still wins for a figure's account (weeklyLimitAt resolves it: the account's limitChanges at today's date, its
 // base limit, or the option), as { typedLimit } or {}. The default figure belongs to the account in use. Never parses settings itself.
@@ -948,16 +992,18 @@ export function acceptProposal(names, { current = planWeights(), now = Date.now(
   if (!names.length) return { ok: false, reason: `name the figures to accept: ${prop.items.map((i) => i.figure.replace(/^account:(.{8}).*/, 'account:$1')).join(', ')}` };
   const ageDays = (now - Date.parse(prop.date)) / 86_400_000;
   if (!(ageDays <= PROPOSAL_MAX_DAYS)) return { ok: false, reason: `the proposal is from ${String(prop.date).slice(0, 10)}, older than ${PROPOSAL_MAX_DAYS} days: run --apply again` };
+  const weights = names.filter(isWeight).length;
+  if (weights && weights < names.length) return { ok: false, reason: 'accept model weights and limits in separate commands: a limit belongs to the weights it was fitted with' };
   const was = prop.weights && typeof prop.weights === 'object' ? prop.weights : null;
   const nowW = weightsOf(current);
   const moved = was ? [...new Set([...Object.keys(was), ...Object.keys(nowW)])].filter((k) => was[k] !== nowW[k]) : null;
-  if (!was || moved.length) return { ok: false, reason: was ? `the model weights in force changed since the proposal was made (${moved.join(', ')}), and the limits were worked out with the old ones: run --apply again` : 'the proposal does not record the model weights it was fitted with: run --apply again' };
+  if (!weights && (!was || moved.length)) return { ok: false, reason: was ? `the model weights in force changed since the proposal was made (${moved.join(', ')}), and the limits were worked out with the old ones: run --apply again` : 'the proposal does not record the model weights it was fitted with: run --apply again' };
   const picked = [];
   for (const n of names) {
     const hits = prop.items.filter((i) => i.figure === n || (n.startsWith('account:') && n.length >= 'account:'.length + 4 && i.figure.toLowerCase().startsWith(n.toLowerCase())));
     if (hits.length !== 1) return { ok: false, reason: hits.length ? `${n} matches more than one stored figure: use more characters` : `${n} is not in the stored proposal (it holds: ${prop.items.map((i) => i.figure.replace(/^account:(.{8}).*/, 'account:$1')).join(', ')})` };
     const it = hits[0];
-    const nowValue = it.figure === 'default' ? current.unitsPerPercent?.value : figureInForce(current, it.figure.slice('account:'.length)).value;
+    const nowValue = isWeight(it.figure) ? current.models?.[aliasOf(it.figure)]?.weight ?? null : it.figure === 'default' ? current.unitsPerPercent?.value : figureInForce(current, it.figure.slice('account:'.length)).value;
     if (nowValue !== it.old) return { ok: false, reason: `the value in force for ${n} is ${nowValue} now, not ${it.old} as when it was proposed: run --apply again` };
     if (!picked.includes(it)) picked.push(it);
   }
@@ -966,7 +1012,7 @@ export function acceptProposal(names, { current = planWeights(), now = Date.now(
   // The withdrawn figures stay on record (for --accept to say why) while they are recent; the file goes only when nothing is left in it.
   const recent = (Array.isArray(prop.superseded) ? prop.superseded : []).filter((x) => x && (now - Date.parse(x.date)) / 86_400_000 <= PROPOSAL_MAX_DAYS);
   if (left.length || recent.length) { prop.items = left; if (recent.length) prop.superseded = recent; else delete prop.superseded; writeFileSync(file, `${JSON.stringify(prop, null, 2)}\n`); } else { try { unlinkSync(file); } catch { /* gone */ } }
-  return { ok: true, accepted: picked.map((i) => ({ figure: i.figure, old: i.old, new: i.new, ...typedFor(i.figure, i.entry?.value) })), file: wrote };
+  return { ok: true, accepted: picked.map((i) => ({ figure: i.figure, old: i.old, new: i.new, ...(isWeight(i.figure) ? {} : typedFor(i.figure, i.entry?.value)) })), file: wrote };
 }
 
 export function writeUserFile(patch, file = configFilePath('plan-weights.json', stateRoot()), { replace = false } = {}) { // where the file already is (config/ first, then the old top-level place); config/ when new
@@ -1058,11 +1104,11 @@ function pooledRows(accts, readings, reqs, history, since) {
   return { rows, windows };
 }
 
-const proposalOut = (items, file) => ({ inForce: false, stored: file, items: items.map(({ entry, ...rest }) => rest), ...(items.length ? { acceptCommand: acceptCommand(items) } : {}) });
+const proposalOut = (items, file) => ({ inForce: false, stored: file, items: items.map(({ entry, ...rest }) => rest), ...(acceptCommand(items) ? { acceptCommand: acceptCommand(items) } : {}), ...(acceptWeightCommand(items) ? { acceptWeightCommand: acceptWeightCommand(items) } : {}) });
 function printProposal(items, file, applying, typed = []) {
   const note = typed.length ? ` Note: ${typed.map((n) => `${n.account ? `account ${n.account}: ` : ''}${typedStays(n.typedLimit)}`).join('; ')}.` : '';
   if (!items.length) { console.log(applying ? 'No units per 1% is proposed (an earlier stored proposal, if any, can no longer be accepted).' : 'No units per 1% would be proposed.'); return; }
-  if (applying) console.log(`Proposed, not in force. Stored in ${file}. To put it in force: ${acceptCommand(items)}${note}`);
+  if (applying) console.log(`Proposed, not in force. Stored in ${file}. To put it in force: ${[acceptCommand(items), acceptWeightCommand(items)].filter(Boolean).join(' ; and, separately, for the weights: ')}${note}`);
   else console.log(`Run again with --apply to store this as a proposal (it stays out of force until you accept it).${note}`);
 }
 
@@ -1070,17 +1116,19 @@ function acceptMain(argv) {
   const names = (argOf(argv, '--accept') || '').split(',').map((s) => s.trim()).filter(Boolean);
   const r = acceptProposal(names);
   if (argv.includes('--json')) console.log(JSON.stringify(r, null, 2));
-  else if (r.ok) for (const a of r.accepted) console.log(`Accepted ${a.figure === 'default' ? 'the default figure' : `account ${a.figure.slice(8, 16)}`}: ${a.old} -> ${a.new}, written to ${r.file}.${a.typedLimit ? ` Stored, but ${typedStays(a.typedLimit)}.` : ''}`);
+  else if (r.ok) for (const a of r.accepted) console.log(`Accepted ${isWeight(a.figure) ? `the ${aliasOf(a.figure)} weight` : a.figure === 'default' ? 'the default figure' : `account ${a.figure.slice(8, 16)}`}: ${a.old} -> ${a.new}, written to ${r.file}.${a.typedLimit ? ` Stored, but ${typedStays(a.typedLimit)}.` : ''}`);
   else console.log(`Nothing was written: ${r.reason}.`);
   return r.ok ? 0 : 2;
 }
 
 const HELP = `usage: node calibrate-weights.mjs [--apply] [--json] [--projects <dir>] [--samples <file>] [--since <ISO date>] [--days <n>] [--boot <n>]
        node calibrate-weights.mjs --accept <default|account:xxxxxxxx>[,...] [--json]
+       node calibrate-weights.mjs --accept weight:<model>[,...] [--json]
 \nWithout a flag: prints the fit and what --apply would do; writes nothing.
 --apply  writes a model weight only when a range from at least 5 whole weekly windows leaves out the value in force, the model has enough use and no transcript was left unread.
+         While the windows mix two generations of any model in the fit (Sonnet included), every weight is only stored as a proposal.
          Units per 1% (default and per account) is only stored as a proposal; a run that changes a weight stores none.
---accept puts exactly the stored limits in force. It refuses, writing nothing, when there is no proposal, the figure is not in it, a later run no longer proposes it (it says why), the value in force or a model weight changed since, or the proposal is older than 14 days. When a typed weekly limit applies to the account it says so: the typed limit still wins.
+--accept puts exactly the stored limits or weights in force (not both in one command). It refuses, writing nothing, when there is no proposal, the figure is not in it, a later run no longer proposes it (it says why), the value in force changed since (for a limit, also when a model weight did), or the proposal is older than 14 days. When a typed weekly limit applies to the account it says so: the typed limit still wins.
 A limit is fitted only on windows since the account's last change of limit, a lasting one or one declared in claude_accounts (limitChanges). A change seen, or declared, with fewer than 3 counting windows since proposes nothing: the output says from when, how many windows there are since and how many are needed. A proposal stays stored after --accept while withdrawn figures remain on record.
 --days   skip transcripts not modified in n days (default 60; 0 = all).`;
 
@@ -1131,15 +1179,16 @@ export function main(argv = process.argv.slice(2), opts = {}) {
   if (result.enough) out.apply = plan;
   // A limit is fitted at the model weights in force. A run that changes a weight proposes no limit: it is worked out on the next run.
   const weightChanged = Boolean(plan.patch.models);
-  const proposals = weightChanged ? [] : [...plan.proposals, ...accPlan.proposals];
+  const weightProposals = plan.proposals.filter((p) => isWeight(p.figure));
+  const proposals = weightChanged ? weightProposals : [...plan.proposals, ...accPlan.proposals];
   if (weightChanged) {
     const because = 'a model weight changed in this run, so limits are worked out on the next run';
-    for (const d of [...plan.decisions, ...accPlan.decisions]) if (d.kind === 'proposed') { d.kind = 'kept'; d.apply = false; d.reason = `${because} (${d.reason})`; }
-    plan.proposals = []; accPlan.proposals = []; plan.lasting = []; accPlan.lasting = [];
+    for (const d of [...plan.decisions, ...accPlan.decisions]) if (d.kind === 'proposed' && !d.what.startsWith('models.')) { d.kind = 'kept'; d.apply = false; d.reason = `${because} (${d.reason})`; }
+    plan.proposals = weightProposals; accPlan.proposals = []; plan.lasting = []; accPlan.lasting = [];
   }
   // The weights apply themselves (only the ones applyPlan found safe); units per 1% is stored as a proposal and stays out of force.
   if (apply && plan.patch.models) out.written = writeUserFile({ models: plan.patch.models });
-  const proposalFileWritten = apply ? storeProposal(proposals.map((p) => ({ ...p })), { weights: weightsOf(current), superseded: supersededBy(proposals, { decisions: [...plan.decisions, ...accPlan.decisions] }) }) : null;
+  const proposalFileWritten = apply ? storeProposal(proposals.map((p) => ({ ...p })), { weights: weightsOf({ models: { ...current.models, ...plan.patch.models } }), superseded: supersededBy(proposals, { decisions: [...plan.decisions, ...accPlan.decisions] }) }) : null;
   if (apply) out.proposal = proposalOut(proposals, proposalFileWritten);
   out.lasting = lastingReport([...plan.lasting, ...accPlan.lasting]);
   out.typedLimits = typedLimitNotes(patchOf(proposals), own);

@@ -43,6 +43,21 @@ test('item 1: a name IN publicNames (exact) is removed; a segment-only match sur
   assert.deepEqual(after, ['acme', 'acme-secret-internal'], 'only the EXACT public name is removed');
 });
 
+test('marketplace names remove a derived name, never one the token file lists', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ac-leak-mkt-'));
+  try {
+    const dev = join(dir, 'dev');
+    mkdirSync(join(dev, 'zzzmarket'), { recursive: true });
+    mkdirSync(join(dev, 'zzzlisted'), { recursive: true });
+    const tokenFile = join(dir, 'tokens.txt');
+    writeFileSync(tokenFile, 'zzz-listed\nzzzlisted\n');
+    const t = deriveTokens({ devRoots: [dev], tokenFile, marketplaceNames: ['zzzmarket', 'Zzz Listed'] });
+    assert.ok(!t.names.includes('zzzmarket'), 'a derived name is exempt');
+    assert.ok(t.names.includes('zzzlisted'), 'a listed name stays');
+    assert.ok(t.names.includes('zzz-listed'), 'a listed name stays in every spelling');
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
 test('item 1: prefixes are NEVER filtered by publicNames, even when a public name shares the segment', () => {
   // Reproduces the reviewer's real finding: a real 3-letter private agent
   // prefix ("zb") must survive even though a public repo "zb-tools" exists

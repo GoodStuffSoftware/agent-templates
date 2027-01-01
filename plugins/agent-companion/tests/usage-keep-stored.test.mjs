@@ -305,6 +305,26 @@ test('scenario: nothing that day (no records) keeps a stored entry that had a va
   assert.equal(none.scenarios[0].sources, undefined);
 });
 
+test('scenario: a routine entry stored before runner 5 counted record copies, so a smaller count replaces it; no records keeps it', () => {
+  const stored = drift(30, 36, { sources: { read: 36, total: 40, at: '2026-12-01' } });
+  const keep = (fresh) => {
+    const scenarios = [fresh];
+    const kept = keepScenarios(scenarios, { runnerVersion: 4, scenarios: [stored] }, { kinds: KINDS, same: () => true, histPresent: false, nowT: NOW, runner: RUNNER_VERSION });
+    return { scenarios, kept };
+  };
+  const smaller = keep(drift(8, 9));
+  assert.equal(smaller.kept.length, 0);
+  assert.equal(smaller.scenarios[0].comparisons[0].current.value, 8);
+  const empty = { id: 'drift', metric: 'routine.modelDrift', severity: 'alert', comparisons: [{ compare: 'trailing', status: 'no-data', current: { value: null, sample: 0 } }] };
+  const held = keep(empty).scenarios[0];
+  assert.deepEqual(held, { ...stored, countedCopies: true });
+  // a later runner still knows the held reading counted copies: a smaller real count replaces it, no records keeps it
+  const later = run(drift(8, 9), held);
+  assert.equal(later.kept.length, 0);
+  assert.equal(later.scenarios[0].comparisons[0].current.value, 8);
+  assert.deepEqual(run(empty, held).scenarios[0], held);
+});
+
 test('scenario: a changed scenario definition replaces the stored entry (another figure)', () => {
   const stored = drift(30, 36, { sources: { read: 36, total: 40, at: '2026-12-01' } });
   const { scenarios, kept } = run(drift(8, 32), stored, { same: () => false });
