@@ -13,7 +13,7 @@ const names = (r) => r.signals.map((x) => x.kind).sort();
 test('spend, security, backup and data loss kinds stay daily', () => {
   const guards = ['publication_leak', 'standing_rules_overflow', 'routine_model_drift', 'haiku_fit_leak', 'inherited_model_spawns',
     'inherited_effort_spawns', 'usage_regression', 'zero_denials', 'stale_copy_loaded', 'decision_review_due', 'long_runs',
-    'prompt_audit_due', 'harness_version_changed', 'main_ci_red', 'ledger_incomplete', 'repeat_list_failed', 'telemetry_unread'];
+    'prompt_audit_due', 'budget_notices', 'harness_version_changed', 'main_ci_red', 'ledger_incomplete', 'repeat_list_failed', 'telemetry_unread'];
   for (const k of guards) assert.equal(kinds.has(k), false, k);
   assert.deepEqual(names(run(guards.map((k) => s(k)), { weeklyAt: new Date(T0).toISOString() }, 1)), [...guards].sort());
 });
@@ -37,8 +37,18 @@ test('a one-off signal is held for the weekly run; a condition that cleared is n
   const b = run([s('model_tier_data_changed', 'moved'), s('oss_watch')], a.next, 1);
   assert.deepEqual(b.signals, []);
   const c = run([], b.next, 7);
-  assert.deepEqual(c.signals.map((x) => x.detail), ['moved']);
+  assert.deepEqual(c.signals.map((x) => x.detail), ['moved', 'oss_watch']);
   assert.deepEqual(c.next.weeklyHeld, {});
+});
+
+test('held one-off signals merge, each once, and turning the cadence off releases them', () => {
+  const a = run([], null, 0);
+  const b = run([s('oss_watch', 'one')], a.next, 1);
+  const c = run([s('oss_watch', 'two'), s('oss_watch', 'one')], b.next, 2);
+  assert.deepEqual(c.next.weeklyHeld.oss_watch.map((x) => x.detail), ['one', 'two']);
+  const off = applyCadence({ signals: [s('publication_leak')], kinds: weeklyKinds('none'), held: c.next.weeklyHeld, weeklyAt: c.next.weeklyAt, nowMs: T0 + 3 * DAY });
+  assert.deepEqual(off.signals.map((x) => x.detail), ['publication_leak', 'one', 'two']);
+  assert.deepEqual(off.next.weeklyHeld, {});
 });
 
 test('none reports every kind daily', () => {

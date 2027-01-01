@@ -213,11 +213,12 @@ test('detect.mjs: first run records the teammates state and raises nothing; the 
 test('detect.mjs: a changed desktop build suggests the probe; a teammate created afterwards raises teammates_available', () => {
   const { dir, cleanup } = makeFixture();
   try {
+    const daily = { CLAUDE_PLUGIN_OPTION_SCOUT_WEEKLY_KINDS: 'none' };
     writeBuild(join(dir, 'cc'), '2.1.286', 'TeamCreate');
-    runScript('scripts/detect.mjs', [], { cwd: dir, env: detectEnv(dir) });
+    runScript('scripts/detect.mjs', [], { cwd: dir, env: detectEnv(dir, daily) });
     const bin = writeBuild(join(dir, 'cc'), '2.1.290', 'TeamCreate TeamCreate TeamCreate');
     utimesSync(bin, new Date(NOW - 3600000), new Date(NOW - 3600000)); // the build mtime is the floor for "new"
-    const changed = runScript('scripts/detect.mjs', [], { cwd: dir, env: detectEnv(dir) });
+    const changed = runScript('scripts/detect.mjs', [], { cwd: dir, env: detectEnv(dir, daily) });
     assert.equal(changed.status, 0, changed.stderr);
     const sigs = tmSignals(changed);
     assert.deepEqual(sigs.map((s) => s.kind), ['teammates_probe_suggested'], JSON.stringify(sigs));
@@ -225,15 +226,30 @@ test('detect.mjs: a changed desktop build suggests the probe; a teammate created
 
     writeTeam(dir, 'session-team-test', { createdAt: NOW + 60 * 1000, members: ['team-lead', 'probe-a'] });
     const later = runScript('scripts/detect.mjs', [], {
-      cwd: dir, env: detectEnv(dir, { AGENT_COMPANION_FAKE_NOW: new Date(NOW + DAY).toISOString() }),
+      cwd: dir, env: detectEnv(dir, { ...daily, AGENT_COMPANION_FAKE_NOW: new Date(NOW + DAY).toISOString() }),
     });
     const lsigs = tmSignals(later);
     assert.deepEqual(lsigs.map((s) => s.kind), ['teammates_available'], JSON.stringify(lsigs));
     assert.equal(lsigs[0].dispatch, 'teammates-confirm');
     const again = runScript('scripts/detect.mjs', [], {
-      cwd: dir, env: detectEnv(dir, { AGENT_COMPANION_FAKE_NOW: new Date(NOW + 2 * DAY).toISOString() }),
+      cwd: dir, env: detectEnv(dir, { ...daily, AGENT_COMPANION_FAKE_NOW: new Date(NOW + 2 * DAY).toISOString() }),
     });
     assert.deepEqual(tmSignals(again), [], 'raised once');
+  } finally { cleanup(); }
+});
+
+test('detect.mjs: with the default weekly cadence a one-off signal is held, then reported at the weekly run', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const at = (days) => detectEnv(dir, { AGENT_COMPANION_FAKE_NOW: new Date(NOW + days * DAY).toISOString() });
+    writeBuild(join(dir, 'cc'), '2.1.286', 'TeamCreate');
+    runScript('scripts/detect.mjs', [], { cwd: dir, env: at(0) });
+    const bin = writeBuild(join(dir, 'cc'), '2.1.290', 'TeamCreate TeamCreate TeamCreate');
+    utimesSync(bin, new Date(NOW - 3600000), new Date(NOW - 3600000));
+    assert.deepEqual(tmSignals(runScript('scripts/detect.mjs', [], { cwd: dir, env: at(1) })), []);
+    const weekly = runScript('scripts/detect.mjs', [], { cwd: dir, env: at(8) });
+    assert.equal(weekly.status, 0, weekly.stderr);
+    assert.deepEqual(tmSignals(weekly).map((x) => x.kind), ['teammates_probe_suggested']);
   } finally { cleanup(); }
 });
 
