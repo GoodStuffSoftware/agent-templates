@@ -34,6 +34,7 @@
 // Usage:
 //   node leak-sweep-canary.mjs             # full mode: clone + scan (local production path)
 //   node leak-sweep-canary.mjs --reduced   # cloud-shaped mode: in-place scan, no clone, --no-derived
+//   node leak-sweep-canary.mjs --if-enabled  # do nothing unless publication_leak_sweep is on
 //
 // Exit 0 = the sweep pipeline works. Non-zero + one-line reason on stderr =
 // broken; treat that the same as a failed guard-canary (report it, do not
@@ -50,9 +51,18 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sweepRepo, sweepRepoInPlace, filterNew, ownerOf } from './lib/publication-sweep.mjs';
 import { cleanGitEnv } from './lib/git-env.mjs';
+import { opt } from '../hooks/lib/context.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const reduced = process.argv.includes('--reduced');
+
+// --if-enabled: the scout's way in. The sweep's master switch is the only gate
+// (discovery finds the repos, so publication_leak_repos is normally empty). A
+// run by hand, without the flag, works before the switch is on.
+if (process.argv.includes('--if-enabled') && !opt('publication_leak_sweep', false)) {
+  console.log('leak-sweep-canary: skipped (publication_leak_sweep is off)');
+  process.exit(0);
+}
 
 // Every child here gets an env with the repo-locating GIT_* variables removed
 // (lib/git-env.mjs). This canary runs git init / remote add / commit / push;

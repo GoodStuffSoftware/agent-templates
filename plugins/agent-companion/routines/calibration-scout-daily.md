@@ -365,22 +365,25 @@ canaries (`evals/`, a real-model `claude plugin eval` suite, about $2-3):
 Details are in docs/BENCHMARK.md "Routing eval suite". Do not execute it:
 it spends real model budget, and this routine is deterministic by design.
 
-**Sweep canary**: run this as part of STEP 2.5 whenever `publication_leak_repos`
-is non-empty, even on a day the sweep itself found nothing: a sweep that stays
+**Sweep canary**: run this as part of STEP 2.5 whenever `publication_leak_sweep`
+is on, even with `publication_leak_repos` empty (the usual case, since
+discovery finds the repos) and even on a day the sweep itself found nothing: a sweep that stays
 silent because it is broken looks identical to one that is silent because
 everything is clean, and only the canary tells them apart.
 
 ```bash
 if [ -f "$AC/scripts/leak-sweep-canary.mjs" ]; then
   if [ -n "$CLAUDE_CODE_REMOTE_SESSION_ID" ]; then
-    node "$AC/scripts/leak-sweep-canary.mjs" --reduced
+    node "$AC/scripts/leak-sweep-canary.mjs" --if-enabled --reduced
   else
-    node "$AC/scripts/leak-sweep-canary.mjs"
+    node "$AC/scripts/leak-sweep-canary.mjs" --if-enabled
   fi
 fi
 ```
 
-Exit 0 with `OK` on stdout = the sweep pipeline works. Any other exit is
+The script reads the switch itself, so always run the block; a
+`skipped (publication_leak_sweep is off)` line needs no report. Exit 0 with
+`OK` on stdout = the sweep pipeline works. Any other exit is
 itself a finding: report it verbatim as "leak sweep broken: <reason>", even
 on an otherwise quiet day; never let a broken canary pass as silence. **This
 includes the environment refusing to run the canary command at all**: a

@@ -21,6 +21,11 @@ URL, or a local path) adds one discovery missed; a `!`-prefixed entry
 (`!owner/repo`) excludes one discovery found. Leave it empty to sweep
 exactly what discovery finds.
 
+Names that are already public are not reported as derived project names: each
+discovered repo's name and owner, plus the marketplace and owner names in the
+manifest a discovered repo publishes (read from a local checkout or an
+installed marketplace). Only the whole name is exempt, never a part of it.
+
 **A swept repo's own code is NEVER executed by default.** Locally, the scout
 clones each covered repo's default branch AS PUBLISHED into a throwaway dir
 and scans it with the PLUGIN's own generic checker only: that is the only
@@ -88,5 +93,6 @@ node "$AC/scripts/leak-sweep-canary.mjs" --reduced   # cloud-shaped mode
 Both must print `OK` and exit 0: that proves the whole pipeline (clone,
 run the target's own script, parse hits, dedupe against a baseline) actually
 catches a synthetic leak, not just that the option exists. Both routine
-templates run this canary automatically whenever the option is set; a
+templates run this canary automatically whenever `publication_leak_sweep` is
+on, including when `publication_leak_repos` is empty; a
 canary failure is reported as "leak sweep broken", never silently dropped.

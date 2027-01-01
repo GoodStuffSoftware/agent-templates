@@ -23,6 +23,7 @@ import {
   sweepRepo, sweepRepoInPlace, sweepAllCloud, isSessionCheckout, normalizeGitUrl,
   filterNew, fingerprintHit, STRICT_MARKER_FILE, redactRepoIdentifiers,
 } from '../scripts/lib/publication-sweep.mjs';
+import { marketplacePublicNames } from '../scripts/lib/repo-discovery.mjs';
 
 const REAL_LEAK_CHECK = join(PLUGIN_ROOT, '..', '..', 'scripts', 'leak-check.mjs');
 
@@ -1162,4 +1163,82 @@ test('note (b): the routine fallback, run for real, never prints a private repo 
     assert.doesNotMatch(res.stdout, /zbprivrepo/, res.stdout);
     assert.match(res.stdout, /<repo-url>/);
   } finally { rmSync(home, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test('canary --if-enabled: the sweep switch alone runs it (publication_leak_repos empty); switch off skips it', () => {
+  const run = (sweep) => spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'leak-sweep-canary.mjs'), '--if-enabled'], {
+    encoding: 'utf8', timeout: 60000, windowsHide: true,
+    env: { ...process.env, CLAUDE_PLUGIN_OPTION_PUBLICATION_LEAK_SWEEP: sweep, CLAUDE_PLUGIN_OPTION_PUBLICATION_LEAK_REPOS: '' },
+  });
+  const on = run('true');
+  assert.equal(on.status, 0, on.stderr);
+  assert.match(on.stdout, /leak-sweep-canary: OK/);
+  const off = run('false');
+  assert.equal(off.status, 0, off.stderr);
+  assert.match(off.stdout, /skipped/);
+  assert.doesNotMatch(off.stdout, /OK/);
+
+  const routine = readFileSync(join(PLUGIN_ROOT, 'routines', 'calibration-scout-daily.md'), 'utf8');
+  assert.equal(routine.match(/leak-sweep-canary\.mjs" --if-enabled/g)?.length, 2, 'both routine paths gate on the switch');
+  assert.match(routine, /Sweep canary\*\*: run this as part of STEP 2\.5 whenever `publication_leak_sweep`/);
+});
+
+test('detect.mjs: a public marketplace name is no derived-project-name hit; a private name still is', () => {
+  const { dir, cleanup } = makeFixture();
+  const repo = buildRepoWith({ 'README.md': 'install from zzzmarket by Zzz Maker\nalso zzzsecretproj and zzzdraftname\n' });
+  try {
+    const proj = join(dir, 'zzz-checkout');
+    mkdirSync(join(proj, '.claude-plugin'), { recursive: true });
+    const manifest = join(proj, '.claude-plugin', 'marketplace.json');
+    writeFileSync(manifest, JSON.stringify({ name: 'zzzmarket', owner: { name: 'Zzz Maker' } }));
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@x.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@x.invalid' };
+    git(['init', '--quiet', '-b', 'main'], proj);
+    git(['add', '-A'], proj, gitEnv);
+    git(['commit', '--quiet', '-m', 'init'], proj, gitEnv);
+    git(['update-ref', 'refs/remotes/origin/main', 'HEAD'], proj);
+    git(['remote', 'add', 'origin', 'git@github.com:example-org/zzz-checkout.git'], proj);
+    // Never pushed: must not become public.
+    writeFileSync(manifest, JSON.stringify({ name: 'zzzdraftname' }));
+    const claudeJson = join(dir, 'fixture-claude.json');
+    writeFileSync(claudeJson, JSON.stringify({ projects: { [proj]: {} } }));
+    const tokens = join(dir, 'tokens.txt');
+    writeFileSync(tokens, 'zzzmarket\nzzz maker\nzzzsecretproj\nzzzdraftname\n');
+
+    const env = {
+      ...process.env,
+      AGENT_COMPANION_HOME_OVERRIDE: dir,
+      CLAUDE_PLUGIN_OPTION_PUBLICATION_LEAK_SWEEP: 'true',
+      CLAUDE_PLUGIN_OPTION_PUBLICATION_LEAK_OWNERS: 'example-org',
+      CLAUDE_PLUGIN_OPTION_PUBLICATION_LEAK_TOKEN_FILE: tokens,
+      AGENT_COMPANION_DISCOVERY_NO_GH: '1',
+      AGENT_COMPANION_DISCOVERY_CLAUDE_JSON: claudeJson,
+      AGENT_COMPANION_DISCOVERY_MOCK_VISIBILITY: '1',
+      // The sweep clones the public URL; git reads the local bare repo instead.
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: `url.${pathToFileURL(repo.bareDir).href}.insteadOf`,
+      GIT_CONFIG_VALUE_0: 'https://github.com/example-org/zzz-checkout',
+    };
+    const res = runScript('scripts/detect.mjs', [], { env, timeout: 60000 });
+    assert.equal(res.status, 0, res.stderr);
+    const leaks = res.json.signals.filter((x) => x.kind === 'publication_leak');
+    const detail = JSON.stringify(leaks);
+    assert.match(detail, /derived-project-name/, JSON.stringify(res.json.signals));
+    // One signal per hit: README line 1 holds only public names, line 2 only private ones.
+    assert.doesNotMatch(detail, /README[.]md:1(?![0-9])/);
+    assert.match(detail, /README[.]md:2(?![0-9])/);
+  } finally { cleanup(); repo.cleanup(); }
+});
+
+test('marketplacePublicNames: reads an installed clone of a public repo, never one not confirmed public', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ac-pubsweep-mkt-'));
+  try {
+    const clone = join(dir, 'clone');
+    mkdirSync(clone);
+    const known = join(dir, 'known_marketplaces.json');
+    writeFileSync(known, JSON.stringify({ m: { source: { source: 'github', repo: 'example-org/mkt' }, installLocation: clone } }));
+    const exec = () => JSON.stringify({ name: 'zzzmarket', owner: { name: 'Zzz Maker' } });
+    const names = (publicUrls) => marketplacePublicNames({ publicUrls, knownMarketplacesPath: known, exec });
+    assert.deepEqual(names(['https://github.com/example-org/mkt']), ['zzzmarket', 'Zzz Maker']);
+    assert.deepEqual(names(['https://github.com/example-org/other']), []);
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });

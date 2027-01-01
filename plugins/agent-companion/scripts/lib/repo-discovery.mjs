@@ -320,6 +320,44 @@ export function publicNameTokens(discovered) {
   return [...out];
 }
 
+// A public repo's marketplace manifest publishes its marketplace name and
+// owner name, which are often shorter than any repo or org name. Reads them for
+// repos discovery confirmed public, from a local checkout or an installed
+// marketplace clone. Only the PUBLISHED copy (the origin default branch) is
+// read: a name typed into a working tree but never pushed is not public yet.
+// Returns exact-match names, same rule as publicNameTokens().
+export function marketplacePublicNames({
+  publicUrls = [], localRepos = [], knownMarketplacesPath, exec = defaultExec,
+} = {}) {
+  const wanted = new Set(publicUrls.map((u) => normalizeGitUrl(u)));
+  const dirs = [];
+  for (const r of localRepos) {
+    if (r.checkoutPath && wanted.has(normalizeGitUrl(r.htmlUrl))) dirs.push(r.checkoutPath);
+  }
+  try {
+    const known = JSON.parse(readFileSync(knownMarketplacesPath, 'utf8'));
+    for (const m of Object.values(known || {})) {
+      const src = m?.source || {};
+      const url = src.repo ? `https://github.com/${src.repo}` : src.url;
+      if (url && m.installLocation && wanted.has(normalizeGitUrl(url))) dirs.push(m.installLocation);
+    }
+  } catch { /* no installed marketplaces readable */ }
+  const out = new Set();
+  for (const dir of dirs) {
+    for (const ref of ['origin/HEAD', 'origin/main', 'origin/master']) {
+      try {
+        const m = JSON.parse(exec('git', ['-C', dir, 'show', `${ref}:.claude-plugin/marketplace.json`], { windowsHide: true }));
+        for (const n of [m?.name, m?.owner?.name]) {
+          // The target script takes these as a comma/semicolon list.
+          if (typeof n === 'string' && n.trim() && !/[,;]/.test(n)) out.add(n.trim());
+        }
+        break;
+      } catch { /* this ref or file is absent */ }
+    }
+  }
+  return [...out];
+}
+
 // --- union / dedupe / extra+exclude ----------------------------------------
 
 // `extraSpec`: the publication_leak_repos option value — a comma/semicolon

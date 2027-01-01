@@ -30,7 +30,7 @@ import {
 } from './lib/publication-sweep.mjs';
 import {
   discoverViaGh, discoverOwners, discoverFromClaudeProjects, discoverLocalCheckouts,
-  defaultDevRoots, parseExtraSpec, publicNameTokens, defaultCheckVisibility, cachedVisibility,
+  defaultDevRoots, parseExtraSpec, publicNameTokens, marketplacePublicNames, defaultCheckVisibility, cachedVisibility,
   readClaudeJsonProjectPaths,
 } from './lib/repo-discovery.mjs';
 import { projectAgentDrift, driftCounts } from './lib/agent-drift.mjs';
@@ -1668,7 +1668,16 @@ if (publicationSweepOn && cloud) {
     // via LEAK_CHECK_OWN_NAMES) — see publicNameTokens()'s own header.
     // 'extra' entries are excluded on purpose: they were never confirmed
     // public by discovery, so they get no free pass.
-    publicationPublicNames = publicNameTokens(merged.filter((r) => r.source !== 'extra'));
+    const confirmedPublic = merged.filter((r) => r.source !== 'extra');
+    publicationPublicNames = [
+      ...publicNameTokens(confirmedPublic),
+      // Marketplace and owner names those repos publish (see marketplacePublicNames()).
+      ...marketplacePublicNames({
+        publicUrls: confirmedPublic.map((r) => r.htmlUrl),
+        localRepos,
+        knownMarketplacesPath: join(claudeDir(), 'plugins', 'known_marketplaces.json'),
+      }),
+    ];
     // Known residue F5 (accepted): repos from `extra` entries here, and from
     // an explicit publication_leak_repos list in the cloud branch above, are
     // never marked known-public, so their alerts read
