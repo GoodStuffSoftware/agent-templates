@@ -16,6 +16,9 @@ import { codeIndexSpawnLine } from '../hooks/lib/sg-brief.mjs';
 import { onSessionStart, onPostEdit, onSessionEnd, sessionLine, listedRepoBelow } from '../hooks/code-store.mjs';
 import { debounce, noteNamedSymbol, namedSymbols, indexDir, findRoot, projectListed, fillUnfinished, isThrowawayCopy } from '../hooks/lib/code-index-hook.mjs';
 
+// These cases are written against a 300 line cap; the shipped default is covered in shipped-defaults.test.mjs.
+process.env.CLAUDE_PLUGIN_OPTION_READ_CAP_LINES = '300';
+
 const OLD_HEAD = 'a'.repeat(40);
 const NEW_HEAD = 'b'.repeat(40);
 const ON = { CLAUDE_PLUGIN_OPTION_CODE_STORE: 'true', CLAUDE_PLUGIN_OPTION_CODE_INDEX: 'true', CLAUDE_PLUGIN_OPTION_CODE_INDEX_PROJECTS: 'demo',

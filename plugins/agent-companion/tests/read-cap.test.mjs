@@ -7,6 +7,9 @@ import { join } from 'node:path';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
+// These cases are written against a 300 line cap; the shipped default is covered in shipped-defaults.test.mjs.
+process.env.CLAUDE_PLUGIN_OPTION_READ_CAP_LINES = '300';
+
 const lines = (n) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
 
 function read(fx, input, { agent = true, env = {}, extra = {} } = {}) {

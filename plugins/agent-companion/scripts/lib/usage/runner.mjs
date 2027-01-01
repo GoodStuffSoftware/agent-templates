@@ -353,7 +353,18 @@ export function makeHooks({
         };
       }
     }
-    return [{ day, hist, meter, hours, spawns: (f.facts.spawns || []).length }];
+    return [{ day, hist, meter, hours, spawns: (f.facts.spawns || []).length, autoCompactions: autoCompactionsOf(day, range) }];
+  };
+  // Automatic compactions the hook recorded in the day; null when the record starts after the day (a gap, not a zero).
+  let compactionRows = null;
+  const autoCompactionsOf = (day, range) => {
+    if (!root) return null;
+    if (!compactionRows) compactionRows = readRows(join(telemetryDirOf(root), 'compactions.jsonl'), unread) || [];
+    const from = range ? range.fromMs : dayStartMs(day, boundary);
+    const to = range ? range.toMs : from + DAY_MS;
+    const times = compactionRows.map((r) => ({ t: Date.parse(r.at), auto: r.trigger === 'auto' })).filter((r) => Number.isFinite(r.t));
+    if (!times.length || Math.min(...times.map((r) => r.t)) >= to) return null;
+    return times.filter((r) => r.auto && r.t >= from && r.t < to).length;
   };
   // Telemetry rows (spawn guard, denials, struggle) and scheduled-run records, read once per run; both read only.
   let tel = null; let first = null;

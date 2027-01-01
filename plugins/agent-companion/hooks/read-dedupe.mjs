@@ -1,6 +1,8 @@
 // Read dedupe: deny a repeat Read of lines this agent already has in context
-// and the file has not changed since. Rules, state and the reasoning behind
-// every threshold: hooks/lib/read-dedupe.mjs. Registered for several events,
+// and the file has not changed since. The denial of a repeat whole-file Read of
+// a big file carries its outline; a Read with an offset or a limit never does.
+// Rules, state and the reasoning behind every threshold:
+// hooks/lib/read-dedupe.mjs. Registered for several events,
 // told apart by --event:
 //   pre         PreToolUse Read: decide (the only event that can deny)
 //   post        PostToolUse Read: record the lines the read returned
@@ -66,7 +68,7 @@ function row(p, ctx, outcome, x = {}) {
     est_chars_avoided: outcome === 'deny' ? x.est : 0,
     ...(x.est !== undefined ? { est_chars: x.est } : {}),
     outcome,
-    ...(outcome === 'deny' ? { deny_chars: denyText(x.a, x.b).length } : {}),
+    ...(outcome === 'deny' ? { deny_chars: x.deny_chars ?? denyText(x.a, x.b).length } : {}),
     ...(x.age_ms !== undefined ? { age_ms: x.age_ms } : {}),
     ...(x.deny_at !== undefined ? { deny_at: new Date(x.deny_at).toISOString() } : {}),
     ...(x.why ? { allow_reason: x.why } : {}),
@@ -125,7 +127,7 @@ try {
   }
 
   if (ev === 'pre') {
-    // Subagents only: an outline of a big file on its first read.
+    // Subagents only: an outline of a big file, on its first whole-file read and with the denial of a repeat one.
     const sub = callerIsSubagent(p);
     let bigLines = 0;
     let outlineText = '';
@@ -149,17 +151,22 @@ try {
     if (!value) passthrough();
     if (value.action === 'retry') {
       row(p, ctx, 'retry-ran', value);
-      passthrough();
+      if (!value.outline) passthrough();
     }
+    const whole = p.tool_input.offset == null && p.tool_input.limit == null;
+    const outline = whole && outlineText
+      ? `[agent-companion] outline of ${f} (${bigLines} lines, name:line): ${outlineText}. Read offset/limit from these line numbers.`
+      : '';
     if (value.action === 'deny') {
-      row(p, ctx, 'deny', value);
-      deny(denyText(value.a, value.b));
+      const reason = outline ? `${denyText(value.a, value.b)}\n${outline}` : denyText(value.a, value.b);
+      row(p, ctx, 'deny', { ...value, deny_chars: reason.length });
+      deny(reason);
     }
     if (value.action === 'allow' && value.why) row(p, ctx, 'allow', value);
     const notes = [];
-    if (value.outline && outlineText) {
+    if (value.outline && outline) {
       row(p, ctx, 'outline', { ...value, est: 0 });
-      notes.push(`[agent-companion] outline of ${f} (${bigLines} lines, name:line): ${outlineText}. Read offset/limit from these line numbers.`);
+      notes.push(outline);
     }
     if (notes.length) writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: notes.join('\n') } }));
   }

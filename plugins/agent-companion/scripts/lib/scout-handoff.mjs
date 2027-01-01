@@ -150,8 +150,12 @@ export function applyRun(state, result) {
       run.changed.push({ kind, change: material ? 'detail' : 'numbers', from: before.count, to: entries.length, detail: firstDetail(entries) });
     }
   }
+  // A kind the run withheld (reported weekly) is neither cleared nor counted again: its entry and its acks stand.
+  const held = new Set((result && result.held) || []);
   for (const [kind, before] of Object.entries(prev.kinds)) {
-    if (!current[kind]) run.cleared.push({ kind, days: before.days, count: before.count });
+    if (current[kind]) continue;
+    if (held.has(kind)) kinds[kind] = before;
+    else run.cleared.push({ kind, days: before.days, count: before.count });
   }
   return { state: { version: STATE_VERSION, checkedAt, day, kinds, lastRun: run }, delta: run };
 }
