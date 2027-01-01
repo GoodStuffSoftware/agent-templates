@@ -1317,10 +1317,6 @@ other ladder rung (a routing profile or a local table override can put it
 there) gets the same text, sized to that rung, appended to its brief by the
 spawn guard. That append is the `self_review_parity` option (default on) and it acts only on rungs without the protocol built in, that is below `ac-sonnet-high` (`ac-haiku`, `ac-sonnet-low`, `ac-sonnet-medium`, and any other rung whose agent file has no protocol block). Off: nothing is appended, the spawn row records `self_review_expected: false`, and the lead's review clause applies to that writer. On `ac-sonnet-high` and up it changes nothing: the protocol is already in the agent file, and the reviewer-rung note (effort floor and cap) stays. The block is short (about 1,500 characters) and points at the long form in [docs/SELF-REVIEW.md](docs/SELF-REVIEW.md) for the batch rule, the risk cells, the API review route and the reviewer brief. It tells the writer to:
 
-To measure what self-review is worth, set `self_review_holdout_rate` (default 0, off; 0.5 for a run). That share of eligible
-writer spawns is told to spawn no reviewer at low or mid risk and to return `REVIEW: held-out`; high risk still gets one.
-Spawn rows record the arm and the exclusions ([docs/TELEMETRY.md](docs/TELEMETRY.md)).
-
 0. run unit tests as it goes and e2e once per batch and tree, keeping the raw
    test output;
 1. remove or flag anything the brief did not ask for, and commit;
@@ -1346,6 +1342,10 @@ lead reviews it as before. A built-in type (its effort is not pinned) or a
 project agent (`.claude/agents/`) does not get the text; give a project agent
 the same wording by hand, and the `Agent` tool in its `tools:`, if it should
 self-review.
+
+To measure what self-review is worth, set `self_review_holdout_rate` (default 0, off; 0.5 for a run). That share of eligible
+writer spawns is told to spawn no reviewer at low or mid risk and to return `REVIEW: held-out`; high risk still gets one.
+Spawn rows record the arm and the exclusions ([docs/TELEMETRY.md](docs/TELEMETRY.md)).
 
 **What the guard adds.** A review spawned by a subagent with no `WRITER:` line
 is sized to the caller (see `fit_guard`); a self-reviewing writer that names a
