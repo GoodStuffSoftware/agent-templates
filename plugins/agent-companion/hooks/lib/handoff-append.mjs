@@ -360,7 +360,7 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
     // that folder. Not when the brief also writes those folder names inside a different absolute path: then it may mean the other one.
     const ownFolder = (dir) => {
       const [own, ...more] = cwdRoots();
-      if (!own || more.length || !dir.includes('/') || exists(own + '/.git')) return null;
+      if (!own || more.length || !dir.includes('/') || !exists(own) || exists(own + '/.git')) return null;
       const fold = (s) => (win ? s.toLowerCase() : s);
       const tail = fold(`/${dir}/`);
       if (!fold(`${own}/`).endsWith(tail)) return null;
