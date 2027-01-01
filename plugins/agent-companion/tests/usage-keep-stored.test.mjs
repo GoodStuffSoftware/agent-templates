@@ -316,7 +316,13 @@ test('scenario: a routine entry stored before runner 5 counted record copies, so
   assert.equal(smaller.kept.length, 0);
   assert.equal(smaller.scenarios[0].comparisons[0].current.value, 8);
   const empty = { id: 'drift', metric: 'routine.modelDrift', severity: 'alert', comparisons: [{ compare: 'trailing', status: 'no-data', current: { value: null, sample: 0 } }] };
-  assert.equal(keep(empty).scenarios[0], stored);
+  const held = keep(empty).scenarios[0];
+  assert.deepEqual(held, { ...stored, countedCopies: true });
+  // a later runner still knows the held reading counted copies: a smaller real count replaces it, no records keeps it
+  const later = run(drift(8, 9), held);
+  assert.equal(later.kept.length, 0);
+  assert.equal(later.scenarios[0].comparisons[0].current.value, 8);
+  assert.deepEqual(run(empty, held).scenarios[0], held);
 });
 
 test('scenario: a changed scenario definition replaces the stored entry (another figure)', () => {
