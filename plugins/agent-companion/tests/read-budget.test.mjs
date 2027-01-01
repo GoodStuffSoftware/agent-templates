@@ -3,7 +3,7 @@
 // Names in fixtures are invented.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, decisionOf } from './helpers.mjs';
 import { parseShellRead, resolveRange, isOutputFile, outlineOf, outlineKind, countLinesIn, mayBeShellRead } from '../hooks/lib/read-shell.mjs';
@@ -11,6 +11,8 @@ import { decide, decideShell, invalidate, record } from '../hooks/lib/read-dedup
 
 // These cases are written against a 300 line cap; the shipped default is covered in shipped-defaults.test.mjs.
 process.env.CLAUDE_PLUGIN_OPTION_READ_CAP_LINES = '300';
+// A whole-file `cat` of a file big enough for an outline needs a cap above its length.
+const NO_CAP = { CLAUDE_PLUGIN_OPTION_READ_CAP_LINES: '700' };
 
 // --- unit: parseShellRead -----------------------------------------------------
 
@@ -224,23 +226,48 @@ test('hook: untouched cases - main thread, grep pipelines, logs, outside the rep
   }
 }));
 
-test('hook: the first read of a file over 400 lines carries an outline, once; a small file does not', () => withFx((fx) => {
+test('hook: the first whole-file read of a file over 400 lines carries an outline, once; a small file does not', () => withFx((fx) => {
   makeFile(fx, 'src/big.mjs', 500, 60, (i) => (i % 50 === 0 ? `export function task${i}() {}` : `// line ${i}`));
   makeFile(fx, 'src/small.mjs', 60, 60, (i) => `export function tiny${i}() {}`);
-  const o = context(sh(fx, "sed -n '1,40p' src/big.mjs"));
+  const o = context(sh(fx, 'cat src/big.mjs', { env: NO_CAP }));
   assert.match(o, /outline of src\/big\.mjs \(500 lines/);
   assert.match(o, /task0\(\):1/);
   assert.match(o, /task50\(\):51/);
   assert.ok(o.length < 1800);
-  assert.equal(context(sh(fx, "sed -n '41,80p' src/big.mjs")), '', 'once');
-  assert.equal(context(sh(fx, "sed -n '1,40p' src/small.mjs")), '');
+  assert.equal(context(sh(fx, 'cat src/small.mjs', { env: NO_CAP })), '');
 }));
 
-test('hook: the Read hook gives the outline on a first Read of a big file, subagent only', () => withFx((fx) => {
+test('hook: a ranged shell read gets no outline, first or repeat, and the covered repeat is still refused', () => withFx((fx) => {
+  makeFile(fx, 'src/big.mjs', 500, 60, (i) => (i % 50 === 0 ? `export function task${i}() {}` : `// line ${i}`));
+  assert.equal(context(sh(fx, "sed -n '1,40p' src/big.mjs")), '');
+  const d = sh(fx, "sed -n '1,40p' src/big.mjs");
+  assert.equal(decisionOf(d.json), 'deny');
+  assert.doesNotMatch(reason(d), /outline of/);
+}));
+
+test('hook: a repeat whole-file shell read is denied and carries the outline', () => withFx((fx) => {
+  makeFile(fx, 'src/big.mjs', 500, 60, (i) => (i % 50 === 0 ? `export function task${i}() {}` : `// line ${i}`));
+  sh(fx, 'cat src/big.mjs', { env: NO_CAP });
+  const d = sh(fx, 'cat src/big.mjs', { env: NO_CAP });
+  assert.equal(decisionOf(d.json), 'deny');
+  assert.match(reason(d), /outline of src\/big\.mjs \(500 lines/);
+}));
+
+test('hook: the Read hook outlines a whole-file read and its refused repeat, never a range; subagent only', () => withFx((fx) => {
   const f = makeFile(fx, 'src/big.mjs', 500, 60, (i) => (i % 50 === 0 ? `export function task${i}() {}` : `// line ${i}`));
-  assert.equal(context(rd(fx, f, 1, 40, { agent: '' })), '', 'main thread');
-  assert.match(context(rd(fx, f, 1, 40)), /task0\(\):1/);
-  assert.equal(context(rd(fx, f, 41, 40)), '', 'once');
+  assert.equal(context(rd(fx, f, undefined, undefined, { agent: '' })), '', 'main thread');
+  assert.equal(context(rd(fx, f, 1, 40)), '', 'ranged first read');
+  assert.match(context(rd(fx, f)), /task0\(\):1/);
+  runHook('hooks/read-dedupe.mjs', {
+    session_id: 's1', cwd: fx.dir, hook_event_name: 'PostToolUse', tool_name: 'Read', tool_input: { file_path: f }, agent_id: 'agent-1', agent_type: 'x',
+    tool_response: { type: 'text', file: { filePath: f, content: readFileSync(f, 'utf8'), numLines: 500, startLine: 1, totalLines: 500 } },
+  }, { args: ['--event', 'post'] });
+  const ranged = rd(fx, f, 41, 40);
+  assert.equal(decisionOf(ranged.json), 'deny', 'a covered ranged reread is still refused');
+  assert.doesNotMatch(reason(ranged), /outline of/);
+  const whole = rd(fx, f);
+  assert.equal(decisionOf(whole.json), 'deny');
+  assert.match(reason(whole), /task0\(\):1/);
 }));
 
 test('hook: the retired read_budget options left in a config change nothing', () => withFx((fx) => {
@@ -264,18 +291,18 @@ test('hook: PowerShell tool and Get-Content go through the same path', () => wit
 
 // --- review round 1 (0.31.65): outline survives a denied first read ---
 
-test('decideShell: a denied first read leaves the outline for the next read that runs', () => {
+test('decideShell: a denied first read leaves the outline for the next whole-file read that runs; a range never takes it', () => {
   const s = blank();
-  const d = shell(s, 1, 500, { cap: 300, bigLines: 800 });
+  const d = shell(s, 1, 1000, { cap: 300, bigLines: 800 });
   assert.equal(d.action, 'deny');
   assert.equal(d.outline, undefined);
-  assert.equal(shell(s, 1, 100, { bigLines: 800 }).outline, true, 'the next allowed read carries it');
-  assert.equal(shell(s, 101, 150, { bigLines: 800 }).outline, undefined, 'once');
+  assert.equal(shell(s, 1, 100, { bigLines: 800 }).outline, undefined, 'ranged');
+  assert.equal(shell(s, 1, 1000, { bigLines: 800 }).outline, true, 'the next allowed whole-file read carries it');
 });
 
 test('hook: a cat denied for its length does not use up the outline; the Read that follows carries it', () => withFx((fx) => {
   const f = makeFile(fx, 'src/big.mjs', 800, 60, (i) => (i % 50 === 0 ? `export function task${i}() {}` : `// line ${i}`));
   const d = sh(fx, 'cat src/big.mjs');
   assert.equal(decisionOf(d.json), 'deny');
-  assert.match(context(rd(fx, f, 1, 100)), /outline of .*big\.mjs/);
+  assert.match(context(rd(fx, f)), /outline of .*big\.mjs/);
 }));

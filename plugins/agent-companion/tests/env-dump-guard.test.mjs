@@ -965,3 +965,32 @@ test('PowerShell prints of env values stay denied', () => {
   for (const c of PS_ASSIGN_DENY) assert.ok(hit(c, 'powershell'), c);
 });
 test('bash bulk dumps stay denied', () => { for (const c of ['set', 'env', 'printenv']) assert.ok(hit(c), c); });
+
+test('safe to allow: names only, -c counts, -o name extraction, set/unset tests', () => {
+  for (const c of [
+    'env | cut -d= -f1', 'env | grep -c CLAUDE', 'env | grep -ciE "anthropic|claude"',
+    "env | grep -o '^CLAUDE[A-Za-z0-9_]*'", "env | grep -oE '^AGENT_COMPANION[A-Z_]*' | tr '\\n' ' '",
+    "env | grep -o -E '^(CLAUDE|ANTHROPIC)[A-Z_]*' | sort", 'env | grep -o "^\\(CLAUDE\\|AC_\\)[A-Z_]*"',
+    'env | grep -o -E "^(DISABLE_[A-Z_]*|CLAUDE_CODE_(DISABLE|PROMPT)[A-Z_]*)=" | head',
+    '[ -n "$API_TOKEN" ] && echo set || echo unset', 'echo "${API_TOKEN:+set}"',
+  ]) assert.equal(envDumpHits(c, 'bash').env, null, c);
+  for (const c of [
+    "[bool][Environment]::GetEnvironmentVariable('AC_API_KEY','User')", "if ($env:API_KEY) { 'set' } else { 'unset' }",
+    '(Get-ChildItem env:).Name',
+  ]) assert.equal(envDumpHits(c, 'powershell').env, null, c);
+});
+
+test('must refuse: unmasked values from patterns that match credentials, cut truncation, bare env and printenv', () => {
+  for (const c of [
+    'env | grep CLAUDE', 'env | grep -i anthropic', 'env | grep AGENT', 'env | grep AC_', "env | grep -Ei 'pg|database'",
+    'env | grep npm_config', 'env | grep -i word', 'env | grep CLAUDE | cut -c1-40', 'env', 'printenv',
+    "env | grep -o '^[A-Z_]*=.*'", "env | grep -o 'CLAUDE[A-Z_]*'", "env | grep -o '^[A-Za-z0-9]*'",
+    "env | grep -o '^A*[A-Za-z0-9]*'", "env | grep -o '^(A)?[A-Za-z0-9]*'", "env | grep -oE '^(A|)[A-Za-z0-9]*'",
+    "env | grep -oE '^CLAUDE|[A-Za-z0-9]*'", "env | grep -o '^A\\|[A-Za-z0-9]*'", "env | grep -o -e '^A' -e '[a-z]*'",
+    "env | grep -ozE '^CLAUDE[A-Z_]*'", "env | grep -oP '^CLAUDE[A-Z_]*'", "env | grep -o '^CLAUDE[^x]*'",
+  ]) assert.ok(envDumpHits(c, 'bash').env, c);
+  for (const c of [
+    'Get-ChildItem Env:', "Get-ChildItem Env: | Where-Object { $_.Value -match 'x' } | Select-Object Name,Value",
+    "[Environment]::GetEnvironmentVariable('AC_API_KEY','User')", "[string][Environment]::GetEnvironmentVariable('AC_API_KEY','User')",
+  ]) assert.ok(envDumpHits(c, 'powershell').env, c);
+});
