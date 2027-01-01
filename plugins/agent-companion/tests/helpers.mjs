@@ -134,9 +134,9 @@ export function childEnv(env = {}) {
   // A cloud session sets CLAUDE_CODE_REMOTE=true, which switches the resource gate and the machine-local
   // session lines off: a suite run from one must not do that to every test (tests set it when they mean it).
   delete base.CLAUDE_CODE_REMOTE;
-  // A suite run through ci-local (the resource-queue wrapper) inherits AC_RESOURCE_LEASE, the re-entry token that
-  // switches the resource gate off, and may carry RESOURCE_QUEUE=0 or a rules override. A hook child must not see the
-  // live queue's state: strip them (a test that means one passes it in `env`).
+  // A suite run through ci-local (the resource-queue wrapper) inherits AC_RESOURCE_LEASE, the re-entry token `run`
+  // reads, and may carry RESOURCE_QUEUE=0 or a rules override. A hook child must not see the live queue's state:
+  // strip them (a test that means one passes it in `env`).
   for (const k of QUEUE_ENV) delete base[k];
   // type_line_required defaults to deny in the plugin; most spawn-guard tests
   // spawn ladder rungs without a TYPE: line and are not about that rule, so
