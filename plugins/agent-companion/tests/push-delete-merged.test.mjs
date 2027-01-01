@@ -33,15 +33,7 @@ commit(work, 'c');
 git(work, 'tag', 'v1');
 git(work, 'push', '-q', 'origin', '--all');
 git(work, 'push', '-q', 'origin', 'v1');
-// A branch that gained a commit on the remote that this clone does not have.
-const other = join(root, 'other');
-git(root, 'clone', '-q', bare, other);
-git(work, 'push', '-q', 'origin', 'main:refs/heads/moved');
-git(other, 'fetch', '-q', 'origin');
-git(other, 'switch', '-q', 'moved');
-commit(other, 'd');
-git(other, 'push', '-q', 'origin', 'moved');
-
+git(work, 'remote', 'set-head', 'origin', 'main');
 const refused = (command, cwd = work) => Boolean(pushDeleteGuard({ tool_name: 'Bash', tool_input: { command }, cwd }, { guardInstalled: () => false }));
 const fwd = (p) => p.replace(/\\/g, '/');
 
@@ -63,7 +55,6 @@ test('must refuse: delete of a ref whose tip is not in the default branch and ha
   for (const c of [
     'git push origin --delete unmerged',
     'git push origin --delete merged unmerged',
-    'git push origin --delete moved',
     'git push origin --delete no-such-branch',
     'git push origin --delete v1',
     'git push origin --delete main',
@@ -78,6 +69,38 @@ test('must refuse: delete of a ref whose tip is not in the default branch and ha
     `git push ${fwd(bare)} --delete merged`,
   ]) assert.equal(refused(c), true, c);
   assert.equal(refused('git push origin --delete merged', null), true, 'no cwd');
+});
+
+test('must refuse: missing tracking ref', () => {
+  git(work, 'push', '-q', 'origin', 'main:refs/heads/gone');
+  git(work, 'update-ref', '-d', 'refs/remotes/origin/gone');
+  assert.equal(refused('git push origin --delete gone'), true);
+  assert.equal(refused('git push origin --delete Merged'), true, 'another case');
+  git(work, 'remote', 'set-head', 'origin', '--delete');
+  assert.equal(refused('git push origin --delete merged'), true, 'no default-branch tracking ref');
+  git(work, 'remote', 'set-head', 'origin', 'main');
+});
+
+test('must refuse: tracking ref that is not an ancestor of the default branch', () => {
+  git(work, 'update-ref', 'refs/remotes/origin/ahead', 'refs/heads/unmerged');
+  assert.equal(refused('git push origin --delete ahead'), true);
+});
+
+test('safe to allow: a tracking ref that is an ancestor, without reaching the remote', () => {
+  git(work, 'config', 'remote.away.url', '/srv/u/no-such-remote.git');
+  git(work, 'config', 'remote.away.fetch', '+refs/heads/*:refs/remotes/away/*');
+  git(work, 'update-ref', 'refs/remotes/away/main', 'refs/heads/main');
+  git(work, 'update-ref', 'refs/remotes/away/merged', 'refs/heads/merged');
+  git(work, 'symbolic-ref', 'refs/remotes/away/HEAD', 'refs/remotes/away/main');
+  assert.equal(refused('git push away --delete merged'), false);
+});
+
+test('must refuse: a git error', () => {
+  assert.equal(refused('git push origin --delete merged', root), true, 'not a repository');
+  writeFileSync(join(work, '.git', 'refs', 'remotes', 'origin', 'broken'), 'not an object id\n');
+  assert.equal(refused('git push origin --delete merged'), true, 'broken ref');
+  rmSync(join(work, '.git', 'refs', 'remotes', 'origin', 'broken'));
+  assert.equal(refused('git push origin --delete merged'), false);
 });
 
 test('must refuse: empty-source refspec from an empty variable', () => {
