@@ -5,6 +5,9 @@
 //   lookup-kind helper (lookup, research, survey, explore, verify): denied at the first one
 //   writer-kind helper: a one-time note at the third, denied at the fourth and every one after
 //
+// opts.mode 'warn' (option scope_tripwire_mode) lets the write through wherever the above denies and
+// adds a note instead.
+//
 // Kinds come from the brief's TYPE (else ROLE) through lib/scope-rule.mjs, the same selection
 // the scope clause uses. A brief with no TYPE or ROLE, a review, an operate task: never counted.
 // The lead's own session is never counted (the hook runs for a payload with agent_id only).
@@ -27,7 +30,10 @@ import { resolveAgentTranscript } from './runaway.mjs';
 export const LOOKUP_DENY_REASON = 'Your brief asks for no new files: report the proposal instead.';
 export const WRITER_DENY_REASON = 'Check in with the lead before building more beyond the brief.';
 export const WRITER_NOTE = 'Scope check: this is the third new file the brief does not name. Build only what the brief asks; one more beyond it will be refused, so check in with the lead first.';
-export const DEFAULTS = Object.freeze({ lookupDeny: 1, writerNote: 3, writerDeny: 4 });
+export const LOOKUP_WARN_NOTE = 'Scope check: your brief asks for no new files. This write goes ahead; report it to the lead with your result.';
+export const WRITER_WARN_NOTE = 'Scope check: this new file is beyond what your brief names. This write goes ahead; build only what the brief asks and report the extra file to the lead.';
+export const WRITER_WARN_THIRD_NOTE = 'Scope check: this is the third new file the brief does not name. Build only what the brief asks and report extra files to the lead.';
+export const DEFAULTS = Object.freeze({ lookupDeny: 1, writerNote: 3, writerDeny: 4, mode: 'deny' });
 const STATE_TTL_MS = 7 * 86400000;
 
 const norm = (s) => String(s || '').replace(/\\/g, '/');
@@ -240,8 +246,12 @@ export function checkNewFile(p, { opts = DEFAULTS, now = Date.now() } = {}) {
     writeJsonAtomic(f, { paths, noted: noted || action === 'note', kind, at: new Date(now).toISOString() });
     prune(dir, now);
     const row = { kind, count: n, file: key, agent_id: String(p.agent_id), agent_type: p.agent_type || null };
-    if (action === 'deny') return { action, reason: kind === 'lookup' ? LOOKUP_DENY_REASON : WRITER_DENY_REASON, row };
-    if (action === 'note') return { action, note: WRITER_NOTE, row };
+    const warn = String(opts.mode || '').trim().toLowerCase() === 'warn';
+    if (action === 'deny') {
+      if (warn) return { action: 'note', note: kind === 'lookup' ? LOOKUP_WARN_NOTE : WRITER_WARN_NOTE, row: { ...row, mode: 'warn' } };
+      return { action, reason: kind === 'lookup' ? LOOKUP_DENY_REASON : WRITER_DENY_REASON, row };
+    }
+    if (action === 'note') return { action, note: warn ? WRITER_WARN_THIRD_NOTE : WRITER_NOTE, row };
     return { ...pass, row };
   } catch { return pass; }
 }
