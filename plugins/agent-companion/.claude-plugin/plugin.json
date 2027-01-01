@@ -1426,7 +1426,7 @@
     "weekly_warn_pct": {
       "type": "string",
       "title": "Weekly plan warning: percentages",
-      "description": "Default \"75,90\". When the weekly plan use reaches each of these percentages, the lead gets one note with the percent used and what is left, once per percentage per plan week. The figure is the newest plan meter reading of the week, or this session's own plan units when higher; with no reading only this session is counted. Checked on each lead prompt and each foreground Agent return. Nothing is blocked. 0 turns it off.",
+      "description": "Default \"75,90\". When the weekly plan use reaches each of these percentages, the lead gets one note with the percent used and what is left, once per percentage per plan week. The figure is the account's newest plan meter reading for this week, from the last 24 hours; with no such reading there is no note. Unattended runs get none. Checked on each lead prompt and each foreground Agent return. Nothing is blocked. 0 turns it off.",
       "default": "75,90"
     },
     "subagent_context_notice_tokens": {

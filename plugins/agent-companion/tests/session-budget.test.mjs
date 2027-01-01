@@ -345,12 +345,12 @@ test('weekly warning: nothing under 75%, one note at 75%, one at 90%, and a new 
     meter(76, reset, NOW + 1000);
     const first = weekly(lead, NOW + 1000).notes;
     assert.equal(first.length, 1);
-    assert.match(first[0], /You have used 76% of the weekly plan\. About 24% is left \(about 686 of 2,860 plan units\)/);
+    assert.match(first[0], /You have used 76% of the weekly plan \(meter reading of 2026-03-04 12:00 UTC\)\. About 24% is left \(about 686 of 2,860 plan units\)/);
     assert.deepEqual(weekly(lead, NOW + 2000).notes, [], 'the next call: nothing');
     meter(91, reset + 20000, NOW + 3000); // the same reset, read a few seconds differently
     const high = weekly(lead, NOW + 3000).notes;
     assert.equal(high.length, 1);
-    assert.match(high[0], /used 91% .* About 9% is left/);
+    assert.match(high[0], /used 91% .*About 9% is left/);
     assert.deepEqual(weekly(lead, NOW + 4000).notes, []);
     // The week rolls over: the old reading no longer counts, and a fresh one warns again.
     const next = reset + DAY;
@@ -370,6 +370,21 @@ test('weekly warning: no weekly figure, no note, however much this session used'
     assert.deepEqual(weekly(lead, NOW + 1000).notes, [], 'only a reading of a week that has ended');
     appendFileSync(join(stateRoot(), 'state', 'plan-meter-samples.jsonl'), `${JSON.stringify({ ts: new Date(NOW).toISOString(), weekly_pct: 95 })}\n`);
     assert.deepEqual(weekly(lead, NOW + 2000).notes, [], 'a reading that names no reset time');
+  } finally { fx.cleanup(); }
+});
+
+test('weekly warning: a reading older than 24 hours is ignored, and an unattended run does not use up the note', () => {
+  const fx = makeFixture();
+  try {
+    const { lead } = layout(fx);
+    writeFileSync(lead, req('l1', SONNET, 1000));
+    meter(95, NOW + 3 * DAY, NOW - DAY - 1000);
+    assert.deepEqual(weekly(lead, NOW).notes, []);
+    meter(95, NOW + 3 * DAY, NOW);
+    const notes = [];
+    checkSessionBudget({ ...prompt(lead), scheduledTaskId: 'task-1' }, { threshold: 0, weeklyWarn: '75', now: NOW, deadlineMs: 1e12, notify: (_, t) => notes.push(t) });
+    assert.deepEqual(notes, []);
+    assert.equal(weekly(lead, NOW).notes.length, 1);
   } finally { fx.cleanup(); }
 });
 

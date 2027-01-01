@@ -48,12 +48,13 @@ import {
   readdirSync, statSync, renameSync, rmSync,
 } from 'node:fs';
 import { join, dirname, basename, relative } from 'node:path';
-import { stateDir, appendLog, classifyModel } from './context.mjs';
+import { stateDir, stateRootPath, appendLog, classifyModel } from './context.mjs';
 import { priceUsage } from '../../scripts/lib/pricing.mjs';
 import { usageOf, queueNotice, safe } from './runaway.mjs';
 import { requestUnits, modelWeight, weeklyLimitAt, limitDisagreement, currentRate, rateLabel } from './plan-allowance.mjs';
 import { currentConfiguredAccount, configuredAccounts, accountHistory, accountAt, currentAccount } from './account.mjs';
 import { readSampleLines, latestSample } from './plan-meter.mjs';
+import { unattendedReason } from '../../scripts/lib/usage/surface.mjs';
 
 export const SESSION_BUDGET_DEFAULT_UNITS = 350;
 const CHUNK_BYTES = 4 * 1024 * 1024; // the deadline is checked between chunks, so one big file overruns it by one 4 MB read at most
@@ -251,32 +252,38 @@ export function weeklyWarnMarks(v) {
   return [...new Set(marks)].sort((a, b) => a - b);
 }
 
-// This plan week's meter figure for the account in use: { key, pct }, or null when there is no reading of the current week (none at
-// all, one without a reset time, or one whose week has ended).
+// An older reading says too little about what is left now.
+const WEEKLY_READING_MAX_MS = 24 * 3600000;
+
+// This plan week's meter figure for the account in use: { key, pct, at }, or null when there is no reading of the current week from
+// the last 24 hours (none at all, one without a reset time, one whose week has ended, or an older one).
 function planWeek(now) {
   const samples = readSampleLines();
   if (!samples.length) return null;
   const acct = currentAccount();
   const s = latestSample(acct, samples);
   const reset = s && s.weeklyResetsAt ? Date.parse(s.weeklyResetsAt) : NaN;
-  if (!(reset > now)) return null;
+  if (!(reset > now) || !(now - s.tMs <= WEEKLY_READING_MAX_MS)) return null;
   // To the nearest hour first: two readings of one reset can differ by seconds.
   const day = new Date(Math.round(reset / 3600000) * 3600000).toISOString().slice(0, 10);
-  return { key: `week.${acct ? `${acct}.` : ''}${day}`, pct: s.weekly };
+  return { key: `week.${acct ? `${acct}.` : ''}${day}`, pct: s.weekly, at: s.tMs };
 }
 
-export function weeklyWarnText(pct, week) {
+export function weeklyWarnText(pct, week, at) {
   const used = Math.floor(pct);
   const left = Math.max(0, 100 - used);
   const units = Math.max(0, Math.round((week * left) / 100));
-  return `[agent-companion] You have used ${used}% of the weekly plan. About ${left}% is left (about ${units.toLocaleString('en-US')} of ${week.toLocaleString('en-US')} plan units).`
+  const read = Number.isFinite(at) ? ` (meter reading of ${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC)` : '';
+  return `[agent-companion] You have used ${used}% of the weekly plan${read}. About ${left}% is left (about ${units.toLocaleString('en-US')} of ${week.toLocaleString('en-US')} plan units).`
     + ' Keep the remaining work small: fewer spawns, the lowest rung that fits, and finish what is open before starting more.';
 }
 
 // Warn once per threshold per plan week. Returns the threshold announced, or 0.
 function checkWeekly(p, { marks, now, notify }) {
   const wk = planWeek(now);
-  if (!wk) return 0;
+  if (!wk || !(wk.pct >= marks[0])) return 0;
+  // A scheduled run has nobody to read it and would use up the week's one note.
+  if (unattendedReason({ payload: p, root: stateRootPath() }) !== null) return 0;
   let mark = 0;
   for (const m of marks) if (wk.pct >= m && claimLevel(wk.key, m)) mark = m; // passing two at once is one note
   if (!mark) return 0;
@@ -287,7 +294,7 @@ function checkWeekly(p, { marks, now, notify }) {
     threshold_pct: mark,
     week_pct: Math.round(wk.pct * 10) / 10,
   });
-  notify(p.session_id, weeklyWarnText(wk.pct, weeklyPlanUnits(now)));
+  notify(p.session_id, weeklyWarnText(wk.pct, weeklyPlanUnits(now), wk.at));
   return mark;
 }
 
