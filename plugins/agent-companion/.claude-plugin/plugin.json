@@ -395,7 +395,7 @@
       "type": "string",
       "title": "API reviews and workers: pinned Agent SDK version",
       "description": "The @anthropic-ai/claude-agent-sdk version the sdk review engine and the API workers install on demand into <state dir>/sdk/<version>/ (a plain x.y.z version).",
-      "default": "0.3.336"
+      "default": "0.3.358"
     },
     "api_auto_compact_window": {
       "type": "number",
