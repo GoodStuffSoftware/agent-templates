@@ -407,7 +407,7 @@ test('loadSdk: installs the pinned version once into the given dir, validates th
     assert.match(seen[0], /^file:\/\/\/.*claude-agent-sdk\/sdk\.mjs$/);
     await assert.rejects(loadSdk({ version: '1.0.0 && calc', dir, install, importer }), /not a plain version number/);
     await assert.rejects(loadSdk({ version: '9.9.8', dir: join(fx.dir, 'sdk', '9.9.8'), install: () => {}, importer }), /is not 9\.9\.8/);
-    assert.equal(DEFAULT_SDK_VERSION, '0.3.336');
+    assert.equal(DEFAULT_SDK_VERSION, '0.3.358');
   } finally { fx.cleanup(); }
 });
 
