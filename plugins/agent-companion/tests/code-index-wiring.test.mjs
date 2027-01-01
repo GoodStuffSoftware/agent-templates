@@ -196,6 +196,7 @@ T('options off: bash-tail, read-cap and subagent-context emit exactly what they 
     ];
     const env = { ...process.env, AGENT_COMPANION_STATE_DIR: join(tmp, 'state-off'), CLAUDE_PLUGIN_ROOT: undefined };
     for (const k of OPTION_KEYS) delete env[k];
+    env.CLAUDE_PLUGIN_OPTION_READ_CAP_LINES = '300'; // the shipped default differs from origin/main, so both sides get the same cap
     for (const [rel, extra] of cases) {
       const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'off-sess', cwd: repo, ...extra });
       const run = (root) => spawnSync(process.execPath, [join(root, rel)], { input, cwd: repo, env: { ...env, CLAUDE_PLUGIN_ROOT: root }, encoding: 'utf8', windowsHide: true, timeout: 20000 });

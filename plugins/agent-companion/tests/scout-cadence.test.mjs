@@ -1,3 +1,4 @@
+import './isolate.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { applyCadence, weeklyKinds, WEEKLY_KINDS_DEFAULT } from '../scripts/lib/scout-cadence.mjs';

@@ -1,5 +1,6 @@
 // The brief shapes that name a worker's one output file, as invented briefs shaped like the ones workers get.
 // At the hard context limit only that file may be written (hooks/lib/handoff-limit.mjs handoffExtra).
+import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { briefDeliverable } from '../hooks/lib/handoff-append.mjs';
