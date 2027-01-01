@@ -37,6 +37,11 @@
 // (queueNotice in lib/runaway.mjs) and drained by hooks/runaway-notice.mjs on
 // the lead's next UserPromptSubmit or right after a foreground Agent returns:
 // the runaway-notice delivery path.
+//
+// --- Weekly plan warning -----------------------------------------------------
+// Option `weekly_warn_pct` (default "75,90"): one note per threshold per plan week (per account, across sessions). The percent
+// used is the newest plan meter reading of this week, or this session's own units over weeklyPlanUnits() when that is higher
+// (with no reading, only this session is known, so the figure is a lower bound and the note says so).
 
 import {
   openSync, fstatSync, readSync, closeSync, readFileSync, writeFileSync, mkdirSync,
@@ -47,7 +52,8 @@ import { stateDir, appendLog, classifyModel } from './context.mjs';
 import { priceUsage } from '../../scripts/lib/pricing.mjs';
 import { usageOf, queueNotice, safe } from './runaway.mjs';
 import { requestUnits, modelWeight, weeklyLimitAt, limitDisagreement, currentRate, rateLabel } from './plan-allowance.mjs';
-import { currentConfiguredAccount, configuredAccounts, accountHistory, accountAt } from './account.mjs';
+import { currentConfiguredAccount, configuredAccounts, accountHistory, accountAt, currentAccount, weekStartAt } from './account.mjs';
+import { readSampleLines, latestSample } from './plan-meter.mjs';
 
 export const SESSION_BUDGET_DEFAULT_UNITS = 350;
 const CHUNK_BYTES = 4 * 1024 * 1024; // the deadline is checked between chunks, so one big file overruns it by one 4 MB read at most
@@ -235,6 +241,78 @@ function claimLevel(sessionId, level) {
   }
 }
 
+// --- Weekly plan warning ----------------------------------------------------------
+
+export const WEEKLY_WARN_DEFAULT = '75,90';
+const WEEK_MS = 7 * 86400000;
+const MONDAY_MS = Date.UTC(1970, 0, 5);
+
+// "75,90" -> [75, 90]. Anything outside 1..100 is dropped, so "0" turns the warning off.
+export function weeklyWarnMarks(v) {
+  const marks = String(v ?? '').split(/[\s,]+/).map(Number).filter((n) => n > 0 && n <= 100);
+  return [...new Set(marks)].sort((a, b) => a - b);
+}
+
+// This plan week for the account in use: { key, pct }. The reset time of the newest meter reading names the week (rolled forward
+// by whole weeks once it has passed, and then its percent belongs to an old week: pct null). With no reading, the configured
+// account's reset day, else Monday.
+function planWeek(now) {
+  const samples = readSampleLines();
+  const acct = samples.length || configuredAccounts().length ? currentAccount() : null;
+  const s = latestSample(acct, samples);
+  let reset = s && s.weeklyResetsAt ? Date.parse(s.weeklyResetsAt) : NaN;
+  let pct = null;
+  if (Number.isFinite(reset)) {
+    if (reset > now) pct = s.weekly;
+    else reset += (Math.floor((now - reset) / WEEK_MS) + 1) * WEEK_MS;
+  } else {
+    const a = currentConfiguredAccount();
+    const start = a ? weekStartAt(a.weekResetUtc, now) : MONDAY_MS + Math.floor((now - MONDAY_MS) / WEEK_MS) * WEEK_MS;
+    reset = start + WEEK_MS;
+  }
+  // To the nearest hour first: two readings of one reset can differ by seconds.
+  const day = new Date(Math.round(reset / 3600000) * 3600000).toISOString().slice(0, 10);
+  return { key: `week.${acct ? `${acct}.` : ''}${day}`, pct };
+}
+
+export function weeklyWarnText(pct, week, fromSession) {
+  const used = Math.floor(pct);
+  const left = Math.max(0, 100 - used);
+  const units = Math.max(0, Math.round((week * left) / 100));
+  const who = fromSession ? 'This session alone has used' : 'You have used';
+  return `[agent-companion] ${who} ${used}% of the weekly plan. About ${left}% is left (about ${units.toLocaleString('en-US')} of ${week.toLocaleString('en-US')} plan units).`
+    + ' Keep the remaining work small: fewer spawns, the lowest rung that fits, and finish what is open before starting more.';
+}
+
+// Warn once per threshold per plan week. `state.week` keeps the session total at the start of the week, so a long session's
+// earlier weeks do not count. Returns the threshold announced, or 0.
+function checkWeekly(p, state, r, { marks, now, notify }) {
+  const wk = planWeek(now);
+  if (!state.week) state.week = { key: wk.key, base: 0, seen: 0 };
+  else if (state.week.key !== wk.key) { state.week = { key: wk.key, base: state.week.seen, seen: state.week.seen }; state.dirty = true; }
+  const size = weeklyPlanUnits(now);
+  let own = 0;
+  if (r.complete) { // a scan still catching up is not a figure
+    state.week.seen = r.total;
+    own = (Math.max(0, r.total - state.week.base) / size) * 100;
+  }
+  const pct = Math.max(wk.pct ?? 0, own);
+  let mark = 0;
+  for (const m of marks) if (pct >= m && claimLevel(wk.key, m)) mark = m; // passing two at once is one note
+  if (!mark) return 0;
+  const fromSession = wk.pct === null || own > wk.pct;
+  appendLog('session-budget.jsonl', {
+    at: new Date(now).toISOString(),
+    session_id: p.session_id,
+    event: 'weekly_warn',
+    threshold_pct: mark,
+    week_pct: Math.round(pct * 10) / 10,
+    source: fromSession ? 'session' : 'plan_meter',
+  });
+  notify(p.session_id, weeklyWarnText(pct, size, fromSession));
+  return mark;
+}
+
 // Total plan units for the session, advancing the saved scan. { total, files,
 // complete, estTurns, unpriced, state }. `state` is mutated and must be saved.
 export function scanSession({ sessionId, transcriptPath, deadline, state }) {
@@ -327,16 +405,17 @@ export function budgetNoticeText(total, byAcct = null, now = Date.now()) {
 }
 
 // The hook's whole job, for one lead payload. Never throws. Returns what it
-// did, for tests: { fired, total, level, ... } or { skipped: why }.
-export function checkSessionBudget(p, { threshold, now = Date.now(), deadlineMs = BUDGET_DEADLINE_MS, notify = queueNotice } = {}) {
+// did, for tests: { fired, warned, total, level, ... } or { skipped: why }.
+export function checkSessionBudget(p, { threshold, weeklyWarn, now = Date.now(), deadlineMs = BUDGET_DEADLINE_MS, notify = queueNotice } = {}) {
   try {
-    if (!(threshold > 0)) return { skipped: 'off' };
+    const marks = weeklyWarnMarks(weeklyWarn);
+    if (!(threshold > 0) && !marks.length) return { skipped: 'off' };
     if (!p || !p.session_id || !p.transcript_path) return { skipped: 'no-transcript' };
     const state = loadState(p.session_id);
     const r = scanSession({
       sessionId: p.session_id, transcriptPath: p.transcript_path, deadline: now + deadlineMs, state,
     });
-    const level = Math.floor(r.total / threshold) * threshold;
+    const level = threshold > 0 ? Math.floor(r.total / threshold) * threshold : 0;
     const prior = state.level || 0;
     let fired = false;
     // An incomplete scan (deadline hit while catching up on a long history) is a lower
@@ -366,9 +445,10 @@ export function checkSessionBudget(p, { threshold, now = Date.now(), deadlineMs 
         notify(p.session_id, budgetNoticeText(r.total, r.byAcct || null, now));
       }
     }
-    if (state.dirty || state.fresh || fired || state.level !== prior) saveState(p.session_id, state);
+    const warned = marks.length ? checkWeekly(p, state, r, { marks, now, notify }) : 0;
+    if (state.dirty || state.fresh || fired || warned || (state.level || 0) !== prior) saveState(p.session_id, state);
     if (state.fresh) pruneBudgetState(now);
-    return { fired, total: r.total, level, complete: r.complete, files: r.files, estTurns: r.estTurns, unpriced: r.unpriced };
+    return { fired, warned, total: r.total, level, complete: r.complete, files: r.files, estTurns: r.estTurns, unpriced: r.unpriced };
   } catch {
     return { skipped: 'error' };
   }

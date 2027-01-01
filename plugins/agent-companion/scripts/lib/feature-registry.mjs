@@ -73,7 +73,7 @@ export const REGISTRY = [
     saving: hold('git-state Bash calls per session, held-out vs control'), benefit: null },
   { id: 'subagent_handoff_limits', class: T, options: ['subagent_*'], hooks: ['subagent-context.mjs'], guards: ['handoff-hard-limit'],
     cost: 'inject+deny', saving: none('context growth of workers capped'), benefit: { ...obs('context handoffs (workers told to hand off before overflow) and workers stopped at the hard limit'), context_handoffs: true } },
-  { id: 'runaway', class: T, options: ['runaway_*', 'session_budget_units'], hooks: ['runaway-check.mjs', 'runaway-notice.mjs'], guards: [],
+  { id: 'runaway', class: T, options: ['runaway_*', 'session_budget_units', 'weekly_warn_pct'], hooks: ['runaway-check.mjs', 'runaway-notice.mjs'], guards: [],
     cost: 'inject', saving: none('runaway sessions stopped'), benefit: null, proposed: 'merge:plan_allowance' },
   { id: 'notice_hold', class: T, options: ['notice_hold'], hooks: [], guards: [], cost: 'inject',
     saving: est('lead context not re-read for held paused-worker notices (cache-read price) minus the handed-over text. A notice about a paused worker that names a merge, a landing, a deploy, a release or a go-live is let through (reason landing-words), because such notices were acted on more often; it gives up 0.03% and 0.06% of a week of usage in the two recorded periods. The note the app sends when side sessions the lead started have ended a turn (<side-sessions-event>) is a different kind of message and is never held: the only harmless rule would have saved 0.06% and 0.13% of a week of usage in those periods, below the 0.3% that would justify it, and a broader rule also held notes the lead acted on.', 'notice_hold'), benefit: null },
