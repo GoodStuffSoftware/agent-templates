@@ -1,4 +1,4 @@
-// SessionStart and SubagentStart — put ONE line of git state in the agent's
+// SessionStart and SubagentStart: put ONE line of git state in the agent's
 // context so it does not spend turns on `git status` / `git fetch` /
 // `git rev-list` to find out where it is. The line comes from
 // scripts/git-brief.mjs, which also carries the freshness and timeout policy
@@ -9,6 +9,13 @@
 // `--event subagent-start`. The main session gets it at every SessionStart
 // source (startup, resume, clear, compact: after a compaction the old line is
 // gone and the state has moved on).
+//
+// git_brief_scope (default "main") says who gets the line: the main session only,
+// or "all" (workers too, at SubagentStart). With the scope unset, git_brief set to
+// true by the operator keeps giving it to workers, as it did before the scope
+// existed. The default is main only: measured on the operator machine in
+// December 2026, held out against on, -0.07% of a week of usage (low confidence)
+// against a 0.15% cost.
 //
 // git_brief (default true) is the trial switch: `false`, or
 // CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 in the environment, or a feature holdout
@@ -26,8 +33,17 @@
 //
 // Fails open: any error prints nothing and exits 0.
 
-import { readStdin, opt, passthrough, appendLog, sessionIsSubagent } from './lib/context.mjs';
+import { readStdin, opt, explainOption, passthrough, appendLog, sessionIsSubagent } from './lib/context.mjs';
 import { gitBrief, briefTelemetry, CACHE_TTL_MS, HOOK_DEADLINE_MS } from '../scripts/git-brief.mjs';
+
+// Workers get the line only when the operator asked for it: the scope says "all", or git_brief was
+// switched on by hand before the scope existed (a default or a holdout is not the operator's ask).
+function workersToo() {
+  const scope = String(opt('git_brief_scope', '')).trim().toLowerCase();
+  if (scope) return scope === 'all';
+  const set = explainOption('git_brief');
+  return set.source !== 'default' && set.source !== 'holdout' && !set.empty;
+}
 
 const startMs = Math.round(process.uptime() * 1000);
 const argv = process.argv.slice(2);
@@ -40,6 +56,7 @@ try {
   const p = readStdin();
   if (!opt('git_brief', true)) passthrough();
   if (EVENT !== 'session-start' && EVENT !== 'subagent-start') passthrough();
+  if (EVENT === 'subagent-start' && !workersToo()) passthrough();
   // SessionStart also fires inside a subagent that compacts; the lead's line is
   // not re-injected there (the subagent-start event already gave it one).
   if (EVENT === 'session-start' && sessionIsSubagent(p)) passthrough();

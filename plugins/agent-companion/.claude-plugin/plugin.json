@@ -898,8 +898,14 @@
     "git_brief": {
       "type": "boolean",
       "title": "Git brief",
-      "description": "Trial. At session start and at every subagent start, add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits), so agents stop running git status/fetch/rev-list by hand. The hook never fetches; scripts/git-brief.mjs (with a landed subcommand) fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
+      "description": "Trial. At session start (and at subagent start when git_brief_scope says so), add ONE line of git state to the agent context (branch, ahead/behind origin's default branch, uncommitted files, worktree, last commit, unpushed commits), so agents stop running git status/fetch/rev-list by hand. The hook never fetches; scripts/git-brief.mjs (with a landed subcommand) fetches origin's default branch at most every 5 minutes, 1.5 s cap, never prompts. Off = the hook does nothing and logs nothing; CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 does the same. Telemetry: telemetry/git-brief.jsonl.",
       "default": true
+    },
+    "git_brief_scope": {
+      "type": "string",
+      "title": "Git brief: who gets the line",
+      "description": "main (default): the main session only. all: every subagent too. Unset, an explicit git_brief true keeps giving it to subagents. The main-only default was measured on the operator machine in December 2026: held out against on, -0.07% of a week of usage, low confidence, against a 0.15% cost.",
+      "default": "main"
     },
     "pr_wait": {
       "type": "boolean",

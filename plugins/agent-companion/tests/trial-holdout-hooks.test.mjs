@@ -61,12 +61,13 @@ function makeRepo(root) {
 }
 
 for (const [event, extra] of [['session-start', {}], ['subagent-start', { agent_id: 'ag-1', agent_type: 'general-purpose' }]]) {
+  const env = event === 'subagent-start' ? { ...ENV, CLAUDE_PLUGIN_OPTION_GIT_BRIEF_SCOPE: 'all' } : ENV; // workers get the line only by scope
   test(`git_brief ${event}: a control session gets the git line and a telemetry row`, () => {
     const fx = makeFixture();
     try {
       const repo = makeRepo(fx.dir);
       const sid = sidFor('git_brief', false);
-      const r = runHook('hooks/git-brief.mjs', { session_id: sid, cwd: repo, ...extra }, { env: ENV, args: ['--event', event] });
+      const r = runHook('hooks/git-brief.mjs', { session_id: sid, cwd: repo, ...extra }, { env, args: ['--event', event] });
       assert.equal(r.status, 0);
       assert.match(r.json?.hookSpecificOutput?.additionalContext || '', /^Git: main \|/);
       assert.equal(readJsonl(join(fx.stateDir, 'telemetry', 'git-brief.jsonl')).length, 1);
@@ -78,7 +79,7 @@ for (const [event, extra] of [['session-start', {}], ['subagent-start', { agent_
     try {
       const repo = makeRepo(fx.dir);
       const sid = sidFor('git_brief', true);
-      const r = runHook('hooks/git-brief.mjs', { session_id: sid, cwd: repo, ...extra }, { env: ENV, args: ['--event', event] });
+      const r = runHook('hooks/git-brief.mjs', { session_id: sid, cwd: repo, ...extra }, { env, args: ['--event', event] });
       assert.equal(r.status, 0);
       assert.equal(r.stdout.trim(), '', 'a held-out session must not get the git line');
       assert.deepEqual(readJsonl(join(fx.stateDir, 'telemetry', 'git-brief.jsonl')), []);
