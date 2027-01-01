@@ -360,21 +360,29 @@ test('weekly warning: nothing under 75%, one note at 75%, one at 90%, and a new 
   } finally { fx.cleanup(); }
 });
 
-test('weekly warning: with no meter reading the session counts, only this week of it, and passing both thresholds is one note', () => {
+test('weekly warning: no weekly figure, no note, however much this session used', () => {
   const fx = makeFixture();
   try {
     const { lead } = layout(fx);
-    const out = (units) => Math.round((units / 10) * 1e6); // Sonnet output: 10 units per 1M tokens
-    writeFileSync(lead, req('l1', SONNET, out(2000))); // 70% of 2,860
-    assert.deepEqual(weekly(lead, NOW).notes, []);
-    appendFileSync(lead, req('l2', SONNET, out(600))); // 91%
-    const n = weekly(lead, NOW + 1000).notes;
+    writeFileSync(lead, req('l1', SONNET, 300e6)); // 3,000 units, more than a whole 2,860-unit week
+    assert.deepEqual(weekly(lead, NOW).notes, [], 'no meter reading at all');
+    meter(95, NOW - DAY, NOW - 2 * DAY);
+    assert.deepEqual(weekly(lead, NOW + 1000).notes, [], 'only a reading of a week that has ended');
+    appendFileSync(join(stateRoot(), 'state', 'plan-meter-samples.jsonl'), `${JSON.stringify({ ts: new Date(NOW).toISOString(), weekly_pct: 95 })}\n`);
+    assert.deepEqual(weekly(lead, NOW + 2000).notes, [], 'a reading that names no reset time');
+  } finally { fx.cleanup(); }
+});
+
+test('weekly warning: a reading past both percentages is one note', () => {
+  const fx = makeFixture();
+  try {
+    const { lead } = layout(fx);
+    writeFileSync(lead, req('l1', SONNET, 1000));
+    meter(93, NOW + DAY);
+    const n = weekly(lead, NOW).notes;
     assert.equal(n.length, 1);
-    assert.match(n[0], /This session alone has used 90% of the weekly plan/);
-    assert.deepEqual(weekly(lead, NOW + 2000).notes, []);
-    assert.deepEqual(weekly(lead, NOW + 7 * DAY).notes, [], 'a new week starts from zero');
-    appendFileSync(lead, req('l3', SONNET, out(2200))); // 77% of the new week
-    assert.equal(weekly(lead, NOW + 7 * DAY + 1000).notes.length, 1);
+    assert.match(n[0], /You have used 93% of the weekly plan/);
+    assert.deepEqual(weekly(lead, NOW + 1000).notes, []);
   } finally { fx.cleanup(); }
 });
 

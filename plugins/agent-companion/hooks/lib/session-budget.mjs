@@ -40,8 +40,8 @@
 //
 // --- Weekly plan warning -----------------------------------------------------
 // Option `weekly_warn_pct` (default "75,90"): one note per threshold per plan week (per account, across sessions). The percent
-// used is the newest plan meter reading of this week, or this session's own units over weeklyPlanUnits() when that is higher
-// (with no reading, only this session is known, so the figure is a lower bound and the note says so).
+// used is the account's newest plan meter reading of this week. With no such reading there is no note: one session's own units are
+// never presented as a percent of the week.
 
 import {
   openSync, fstatSync, readSync, closeSync, readFileSync, writeFileSync, mkdirSync,
@@ -52,7 +52,7 @@ import { stateDir, appendLog, classifyModel } from './context.mjs';
 import { priceUsage } from '../../scripts/lib/pricing.mjs';
 import { usageOf, queueNotice, safe } from './runaway.mjs';
 import { requestUnits, modelWeight, weeklyLimitAt, limitDisagreement, currentRate, rateLabel } from './plan-allowance.mjs';
-import { currentConfiguredAccount, configuredAccounts, accountHistory, accountAt, currentAccount, weekStartAt } from './account.mjs';
+import { currentConfiguredAccount, configuredAccounts, accountHistory, accountAt, currentAccount } from './account.mjs';
 import { readSampleLines, latestSample } from './plan-meter.mjs';
 
 export const SESSION_BUDGET_DEFAULT_UNITS = 350;
@@ -244,8 +244,6 @@ function claimLevel(sessionId, level) {
 // --- Weekly plan warning ----------------------------------------------------------
 
 export const WEEKLY_WARN_DEFAULT = '75,90';
-const WEEK_MS = 7 * 86400000;
-const MONDAY_MS = Date.UTC(1970, 0, 5);
 
 // "75,90" -> [75, 90]. Anything outside 1..100 is dropped, so "0" turns the warning off.
 export function weeklyWarnMarks(v) {
@@ -253,63 +251,43 @@ export function weeklyWarnMarks(v) {
   return [...new Set(marks)].sort((a, b) => a - b);
 }
 
-// This plan week for the account in use: { key, pct }. The reset time of the newest meter reading names the week (rolled forward
-// by whole weeks once it has passed, and then its percent belongs to an old week: pct null). With no reading, the configured
-// account's reset day, else Monday.
+// This plan week's meter figure for the account in use: { key, pct }, or null when there is no reading of the current week (none at
+// all, one without a reset time, or one whose week has ended).
 function planWeek(now) {
   const samples = readSampleLines();
-  const acct = samples.length || configuredAccounts().length ? currentAccount() : null;
+  if (!samples.length) return null;
+  const acct = currentAccount();
   const s = latestSample(acct, samples);
-  let reset = s && s.weeklyResetsAt ? Date.parse(s.weeklyResetsAt) : NaN;
-  let pct = null;
-  if (Number.isFinite(reset)) {
-    if (reset > now) pct = s.weekly;
-    else reset += (Math.floor((now - reset) / WEEK_MS) + 1) * WEEK_MS;
-  } else {
-    const a = currentConfiguredAccount();
-    const start = a ? weekStartAt(a.weekResetUtc, now) : MONDAY_MS + Math.floor((now - MONDAY_MS) / WEEK_MS) * WEEK_MS;
-    reset = start + WEEK_MS;
-  }
+  const reset = s && s.weeklyResetsAt ? Date.parse(s.weeklyResetsAt) : NaN;
+  if (!(reset > now)) return null;
   // To the nearest hour first: two readings of one reset can differ by seconds.
   const day = new Date(Math.round(reset / 3600000) * 3600000).toISOString().slice(0, 10);
-  return { key: `week.${acct ? `${acct}.` : ''}${day}`, pct };
+  return { key: `week.${acct ? `${acct}.` : ''}${day}`, pct: s.weekly };
 }
 
-export function weeklyWarnText(pct, week, fromSession) {
+export function weeklyWarnText(pct, week) {
   const used = Math.floor(pct);
   const left = Math.max(0, 100 - used);
   const units = Math.max(0, Math.round((week * left) / 100));
-  const who = fromSession ? 'This session alone has used' : 'You have used';
-  return `[agent-companion] ${who} ${used}% of the weekly plan. About ${left}% is left (about ${units.toLocaleString('en-US')} of ${week.toLocaleString('en-US')} plan units).`
+  return `[agent-companion] You have used ${used}% of the weekly plan. About ${left}% is left (about ${units.toLocaleString('en-US')} of ${week.toLocaleString('en-US')} plan units).`
     + ' Keep the remaining work small: fewer spawns, the lowest rung that fits, and finish what is open before starting more.';
 }
 
-// Warn once per threshold per plan week. `state.week` keeps the session total at the start of the week, so a long session's
-// earlier weeks do not count. Returns the threshold announced, or 0.
-function checkWeekly(p, state, r, { marks, now, notify }) {
+// Warn once per threshold per plan week. Returns the threshold announced, or 0.
+function checkWeekly(p, { marks, now, notify }) {
   const wk = planWeek(now);
-  if (!state.week) state.week = { key: wk.key, base: 0, seen: 0 };
-  else if (state.week.key !== wk.key) { state.week = { key: wk.key, base: state.week.seen, seen: state.week.seen }; state.dirty = true; }
-  const size = weeklyPlanUnits(now);
-  let own = 0;
-  if (r.complete) { // a scan still catching up is not a figure
-    state.week.seen = r.total;
-    own = (Math.max(0, r.total - state.week.base) / size) * 100;
-  }
-  const pct = Math.max(wk.pct ?? 0, own);
+  if (!wk) return 0;
   let mark = 0;
-  for (const m of marks) if (pct >= m && claimLevel(wk.key, m)) mark = m; // passing two at once is one note
+  for (const m of marks) if (wk.pct >= m && claimLevel(wk.key, m)) mark = m; // passing two at once is one note
   if (!mark) return 0;
-  const fromSession = wk.pct === null || own > wk.pct;
   appendLog('session-budget.jsonl', {
     at: new Date(now).toISOString(),
     session_id: p.session_id,
     event: 'weekly_warn',
     threshold_pct: mark,
-    week_pct: Math.round(pct * 10) / 10,
-    source: fromSession ? 'session' : 'plan_meter',
+    week_pct: Math.round(wk.pct * 10) / 10,
   });
-  notify(p.session_id, weeklyWarnText(pct, size, fromSession));
+  notify(p.session_id, weeklyWarnText(wk.pct, weeklyPlanUnits(now)));
   return mark;
 }
 
@@ -411,11 +389,14 @@ export function checkSessionBudget(p, { threshold, weeklyWarn, now = Date.now(),
     const marks = weeklyWarnMarks(weeklyWarn);
     if (!(threshold > 0) && !marks.length) return { skipped: 'off' };
     if (!p || !p.session_id || !p.transcript_path) return { skipped: 'no-transcript' };
+    const warned = marks.length ? checkWeekly(p, { marks, now, notify }) : 0;
+    // The weekly warning reads the plan meter only; the transcripts are scanned for the session budget alone.
+    if (!(threshold > 0)) return { fired: false, warned };
     const state = loadState(p.session_id);
     const r = scanSession({
       sessionId: p.session_id, transcriptPath: p.transcript_path, deadline: now + deadlineMs, state,
     });
-    const level = threshold > 0 ? Math.floor(r.total / threshold) * threshold : 0;
+    const level = Math.floor(r.total / threshold) * threshold;
     const prior = state.level || 0;
     let fired = false;
     // An incomplete scan (deadline hit while catching up on a long history) is a lower
@@ -445,8 +426,7 @@ export function checkSessionBudget(p, { threshold, weeklyWarn, now = Date.now(),
         notify(p.session_id, budgetNoticeText(r.total, r.byAcct || null, now));
       }
     }
-    const warned = marks.length ? checkWeekly(p, state, r, { marks, now, notify }) : 0;
-    if (state.dirty || state.fresh || fired || warned || (state.level || 0) !== prior) saveState(p.session_id, state);
+    if (state.dirty || state.fresh || fired || (state.level || 0) !== prior) saveState(p.session_id, state);
     if (state.fresh) pruneBudgetState(now);
     return { fired, warned, total: r.total, level, complete: r.complete, files: r.files, estTurns: r.estTurns, unpriced: r.unpriced };
   } catch {
