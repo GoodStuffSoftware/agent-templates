@@ -149,18 +149,19 @@ export function readSpawnBrief() {
   const typeNudge = declaredTypeRaw && !canonicalTaskType(declaredTypeRaw) && opt('type_line_nudge', true)
     ? `agent-companion: TYPE: ${declaredTypeRaw} is not a task type, so it routes and measures nothing. ${unknownTypeHint(declaredTypeRaw).replace(/^"[^"]*" is not a task type\. /, '')} Not blocking.`
     : null;
-  // type_line_required (0.31.17; deny | warn | off, default deny): a ladder-rung spawn
+  // type_line_required (0.31.17; deny | warn | off, default warn): a ladder-rung spawn
   // needs a TYPE: line or a line that stands in for it (WEIGHT:, KIND:, or a WARRANT:
-  // carrying a weight; CONSEQUENCE: alone routes nothing). Enforced in Gate 5 below.
-  const typeReqRaw = String(opt('type_line_required', 'deny')).toLowerCase();
-  const typeRequiredMode = ['deny', 'warn', 'off'].includes(typeReqRaw) ? typeReqRaw : 'deny';
+  // carrying a weight; CONSEQUENCE: alone routes nothing). The default is a note; "deny"
+  // refuses in Gate 5 (lib/sg-deny.mjs). The refusals measured no real catch.
+  const typeReqRaw = String(opt('type_line_required', 'warn')).toLowerCase();
+  const typeRequiredMode = ['deny', 'warn', 'off'].includes(typeReqRaw) ? typeReqRaw : 'warn';
   const hasTypeStandIn = !!(decls.TYPE || decls.WEIGHT || decls.KIND || warrantWeightMatch);
   // Rungs proper only: ladderVariants (ac-browser, ac-browser-opus) are "not a rung".
   const typeReqBare = String(input.subagent_type || '').replace(`${pluginName()}:`, '');
   const typeReqIsRung = isLadderSpawn && !ladderVariants().some((v) => v.agent === typeReqBare);
   const typeRequiredMissing = typeReqIsRung && !hasTypeStandIn && typeRequiredMode !== 'off';
   const typeRequiredWarn = typeRequiredMissing && typeRequiredMode === 'warn'
-    ? 'agent-companion: this ladder-rung brief has no `TYPE:` line (and no WEIGHT: or KIND: line that stands in for it). Add `TYPE: <task type>` on its own line; with type_line_required on its default (deny) this spawn would be refused.'
+    ? 'agent-companion: this ladder-rung brief has no `TYPE:` line (or WEIGHT: or KIND: line), so nothing records what the work was or checks that the rung fits. Add `TYPE: <task type>` on its own line, such as lookup, survey, bounded-feature, mechanical-edit or code-review.'
     : null;
   const roleNudge = [typeNudge, typeRequiredWarn].filter(Boolean).join('\n') || null;
   // NOTE: deliberately no WEIGHT/WARRANT-style "EFFORT:" line here. Unlike
