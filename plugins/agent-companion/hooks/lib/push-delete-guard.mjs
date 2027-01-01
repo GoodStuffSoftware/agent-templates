@@ -14,16 +14,18 @@
 // `git -C <X:/abs/path> push <remote> --delete <name>...` or `... push <remote> :<name>...`
 // as the whole command, is left to that guard when it is installed.
 //
-// Second exception, merged branches: `git [-C <dir>] push <remote> --delete <name>...` (or -d) is allowed when every name is a
-// branch on the remote whose tip is already in the remote's default branch (asked with ls-remote, checked with merge-base
-// --is-ancestor), so the delete loses no commit. Nothing else qualifies: the `:ref` form (what an empty variable produces),
+// Second exception, merged branches: `git [-C <dir>] push <remote> --delete <name>...` (or -d) is allowed when every name's
+// remote-tracking ref is an ancestor of the remote's default-branch tracking ref (refs/remotes/<remote>/HEAD), so the delete
+// loses no commit this clone knows of. Local refs only: the hook never reaches the network, so a commit pushed to the
+// branch since the last fetch is not seen. Nothing else qualifies: the `:ref` form (what an empty variable produces),
 // --prune, --mirror, tags, main, master, the default and guard.mergeTarget, and any command that runs something before the
-// delete (a `cd <dir> &&` is fine) or pushes again after it. Any doubt or error keeps the refusal.
+// delete (a `cd <dir> &&` is fine) or pushes again after it. A missing ref, a git error or timeout, or any doubt keeps the
+// refusal.
 // poll-guard.mjs wires it. Fails open.
 
-import { existsSync, openSync, closeSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { scanCommand, wordsOf } from './resource-gate.mjs';
 
@@ -115,32 +117,17 @@ const REMOTE = '([A-Za-z0-9._][A-Za-z0-9._-]*)';
 const NAME = '[A-Za-z0-9_][A-Za-z0-9._/-]*';
 const MERGED_DELETE = new RegExp(`^\\s*(?:cd +${DIR} *&& *)?git +(?:-C +${DIR} +)?push +(?:(?:-q|--quiet) +)*`
   + `(?:${REMOTE} +(?:--delete|-d)|(?:--delete|-d) +${REMOTE}) +(${NAME}(?: +${NAME})*)(?: +2>&1)?(?= *(?:$|[;|\\n]|&&))`);
-const LOCAL_MS = 1500;
-const REMOTE_MS = 3500;
+const GIT_MS = 1500;
 const DEADLINE_MS = 5000; // no call starts after this, so the last one ends inside the 10 s row timeout
 
+// Local git only: the hook must never reach the network.
 function gitRunner() {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' };
   for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE']) delete env[k];
   const until = Date.now() + DEADLINE_MS;
-  const check = () => { if (Date.now() > until) throw new Error('out of time'); };
-  return {
-    local(cwd, args) {
-      check();
-      return spawnSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true, timeout: LOCAL_MS, killSignal: 'SIGKILL' });
-    },
-    // stdout goes to a file: a transport child that outlives a timed-out git cannot hold a pipe open.
-    remote(cwd, args) {
-      check();
-      const tmp = mkdtempSync(join(tmpdir(), 'ac-pd-'));
-      try {
-        const out = join(tmp, 'o');
-        const fd = openSync(out, 'w');
-        let r;
-        try { r = spawnSync('git', args, { cwd, env, stdio: ['ignore', fd, 'ignore'], windowsHide: true, timeout: REMOTE_MS, killSignal: 'SIGKILL' }); } finally { closeSync(fd); }
-        return { status: r.status, stdout: readFileSync(out, 'utf8') };
-      } finally { try { rmSync(tmp, { recursive: true, force: true }); } catch { /* best effort */ } }
-    },
+  return (cwd, args) => {
+    if (Date.now() > until) throw new Error('out of time');
+    return spawnSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true, timeout: GIT_MS, killSignal: 'SIGKILL' });
   };
 }
 
@@ -157,31 +144,35 @@ export function deletesOnlyMerged(command, cwd) {
     for (const d of [cdDir, cDir]) if (d) dir = resolve(dir, nativePath(unquote(d)));
     const remote = r1 ?? r2;
     const git = gitRunner();
-    // The remote asked must be the remote pushed to.
-    const fetchUrl = git.local(dir, ['remote', 'get-url', '--all', remote]);
-    const pushUrl = git.local(dir, ['remote', 'get-url', '--push', '--all', remote]);
+    // The tracking refs must describe the remote pushed to, mapped the standard way.
+    const fetchUrl = git(dir, ['remote', 'get-url', '--all', remote]);
+    const pushUrl = git(dir, ['remote', 'get-url', '--push', '--all', remote]);
     if (fetchUrl.status !== 0 || pushUrl.status !== 0 || fetchUrl.stdout !== pushUrl.stdout) return false;
-    const target = git.local(dir, ['config', '--get-all', 'guard.mergeTarget']);
+    const spec = git(dir, ['config', '--get-all', `remote.${remote}.fetch`]);
+    const standard = `refs/heads/*:refs/remotes/${remote}/*`;
+    if (spec.status !== 0 || spec.stdout.split(/\r?\n/).filter(Boolean).some((x) => x.replace(/^\+/, '') !== standard)) return false;
+    const target = git(dir, ['config', '--get-all', 'guard.mergeTarget']);
     if (target.status !== 0 && target.status !== 1) return false;
-    const kept = new Set(['main', 'master', ...target.stdout.split(/\r?\n/).filter(Boolean).map((t) => t.split('/').pop())]);
-    const ls = git.remote(dir, ['ls-remote', '--symref', remote]);
-    if (ls.status !== 0) return false;
+    const kept = new Set(['main', 'master', 'HEAD', ...target.stdout.split(/\r?\n/).filter(Boolean).map((t) => t.split('/').pop())]);
+    // One listing, matched exactly: a name that differs only in case must not resolve on a case-insensitive disk.
+    const prefix = `refs/remotes/${remote}/`;
+    const listed = git(dir, ['for-each-ref', '--format=%(refname)%09%(objectname)%09%(symref)', prefix, 'refs/tags/']);
+    if (listed.status !== 0 || listed.stderr) return false;
     const refs = new Map();
     let head = null;
-    for (const line of ls.stdout.split(/\r?\n/)) {
-      const [a, b] = line.split('\t');
-      if (b === 'HEAD' && a.startsWith('ref: ')) head = a.slice(5);
-      else if (b) refs.set(b, a);
+    for (const line of listed.stdout.split(/\r?\n/)) {
+      const [ref, tip, symref] = line.split('\t');
+      if (ref === `${prefix}HEAD`) head = symref;
+      else if (tip) refs.set(ref, tip);
     }
-    const base = head && refs.get(head);
-    if (!base) return false;
+    const baseTip = head?.startsWith(prefix) && refs.get(head);
+    if (!baseTip) return false;
     for (const name of list.split(/ +/)) {
-      const ref = name.startsWith('refs/heads/') ? name : `refs/heads/${name}`;
-      const short = ref.slice('refs/heads/'.length);
-      if (ref === head || kept.has(short) || kept.has(short.split('/').pop())) return false;
-      if (ref !== name && [name, `refs/${name}`, `refs/tags/${name}`, `refs/remotes/${name}`].some((x) => refs.has(x))) return false;
-      const tip = refs.get(ref);
-      if (!tip || git.local(dir, ['merge-base', '--is-ancestor', tip, base]).status !== 0) return false;
+      const short = name.startsWith('refs/heads/') ? name.slice('refs/heads/'.length) : name;
+      if (prefix + short === head || kept.has(short) || kept.has(short.split('/').pop())) return false;
+      if (short === name && refs.has(`refs/tags/${name}`)) return false; // could name the tag
+      const tip = refs.get(prefix + short);
+      if (!tip || git(dir, ['merge-base', '--is-ancestor', tip, baseTip]).status !== 0) return false;
     }
     return true;
   } catch { return false; }

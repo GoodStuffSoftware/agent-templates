@@ -311,6 +311,44 @@ for (const c of UNINSTALL) test(`plugin uninstall denied: ${JSON.stringify(c).sl
 for (const c of UNINSTALL_PS) test(`plugin uninstall denied (powershell): ${JSON.stringify(c).slice(0, 90)}`, () => assert.equal(uninstalls(c, 'powershell'), true, c));
 for (const c of NOT_UNINSTALL) test(`plugin uninstall rule allows: ${JSON.stringify(c).slice(0, 90)}`, () => assert.equal(uninstalls(c, 'bash'), false, c));
 
+test('safe to allow: --help and searches that only mention plugin uninstall', () => {
+  for (const c of [
+    'claude plugin uninstall --help',
+    'claude plugin uninstall -h',
+    'claude plugin uninstall --help 2>&1 | head -20',
+    'claude plugin remove x --help',
+    'grep -rn "claude plugin uninstall" docs',
+    'rg "claude plugin uninstall" .',
+    'findstr /s "claude plugin uninstall" notes.txt',
+  ]) assert.equal(uninstalls(c), false, c);
+  assert.equal(uninstalls('Select-String -Pattern "claude plugin uninstall" -Path notes.txt', 'powershell'), false);
+});
+
+test('must refuse: a plugin uninstall that only looks like a help request', () => {
+  for (const c of [
+    'claude plugin uninstall x',
+    'claude plugin uninstall -- --help',
+    'claude plugin uninstall x --scope --help',
+    'claude plugin uninstall $F --help',
+    'claude plugin uninstall --help; claude plugin uninstall x',
+    'claude plugin uninstall x # --help',
+    'claude plugin uninstall x && echo --help',
+  ]) assert.equal(uninstalls(c), true, c);
+});
+
+test('must refuse: taskkill by image name, generic command-line filters and name lookups', () => {
+  for (const c of [
+    'taskkill /IM python.exe /F', 'taskkill /IM node.exe', 'taskkill /IM workerd.exe', 'taskkill /IM MSBuild.exe',
+    'taskkill /IM cl.exe', 'taskkill /IM doxygen.exe', 'taskkill /IM game.exe', 'taskkill /F /FI "IMAGENAME eq node.exe"',
+    'pkill node', 'killall node', 'kill $(pgrep node)',
+  ]) assert.ok(kills(c), c);
+  for (const c of [
+    'Get-Process node | Stop-Process', 'Stop-Process -Name node',
+    'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*serve.mjs*" } | ForEach-Object { Stop-Process -Id $_.ProcessId }',
+    'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*serve.cjs*" } | ForEach-Object { Stop-Process -Id $_.ProcessId }',
+  ]) assert.ok(kills(c, 'powershell'), c);
+});
+
 test('uninstall message gives the supported path', () => {
   assert.match(UNINSTALL_MSG, /marketplace update/);
   assert.match(UNINSTALL_MSG, /claude plugin update/);
