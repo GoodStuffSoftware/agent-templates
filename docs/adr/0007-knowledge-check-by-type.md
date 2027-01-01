@@ -38,7 +38,7 @@ search" clause on every brief it matched, and a session-start rule. Aggregate nu
    current official docs and say the date. The pattern is narrow on purpose (near-misses are tested).
 5. **No session-start rule.** It cost budget in the block that was already over its cap and added nothing the
    spawn clause and the how-to rule do not.
-6. **One option turns it all off:** `knowledge_check` (default on, with its environment stated in
+6. **One option turns it all off:** `knowledge_check` (default off since 0.36.29, with its environment stated in
    `docs/DEFAULTS-ENVIRONMENT.md`, as the other shipped defaults are).
 7. **Migration.** The two old user rules (`knowledge-check-spawn`, `knowledge-check-session`) are held off while the
    option is on, so nothing is doubled. They stay in the user's file and work as written when the option is off.

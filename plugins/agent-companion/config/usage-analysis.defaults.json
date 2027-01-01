@@ -808,6 +808,19 @@
       },
       "severity": "info",
       "cadence": "daily"
+    },
+    {
+      "id": "day.autoCompactionsPerSessionHour",
+      "title": "Automatic compactions per session-hour",
+      "metric": "day.autoCompactionsPerSessionHour",
+      "compare": [
+        "trailing-7"
+      ],
+      "threshold": {
+        "direction": "up-is-worse"
+      },
+      "severity": "info",
+      "cadence": "daily"
     }
   ]
 }
