@@ -1,5 +1,5 @@
 // Read cap for subagents (0.31.62): a worker that Reads a whole large text file fills its context (about 21 worker runs hit the 110K
-// hand-off on 2026-11-21, mostly that way). A Read with no `limit` on a text file longer than `read_cap_lines` (default 300) is
+// hand-off on 2026-11-21, mostly that way). A Read with no `limit` on a text file longer than `read_cap_lines` (default 700) is
 // rewritten to `limit: <read_cap_lines>` and the agent is told, in the same reply, how many lines the file has and how to read the rest.
 //
 // Output (hooks docs, PreToolUse decision control, checked 2026-11-21): hookSpecificOutput.updatedInput REPLACES the whole input
@@ -56,7 +56,7 @@ export async function narrowRange(p, file) {
   } catch { return null; }
 }
 
-const READ_CAP_LINES_DEFAULT = 300;
+const READ_CAP_LINES_DEFAULT = 700;
 const SKIP_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.tif', '.tiff', '.heic', '.avif', '.pdf', '.ipynb']);
 
 // Line count of a file by chunked reads; null when the first 8 KB hold a NUL byte (binary). A last line without a newline counts.

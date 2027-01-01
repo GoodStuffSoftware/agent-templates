@@ -1,6 +1,6 @@
 # ADR 0007: the knowledge check is per task type, with a dated line the lead can pass down
 
-**Status:** Accepted (2026-11-16), shipped in agent-companion 0.31.57.
+**Status:** Accepted (2026-11-16), shipped in agent-companion 0.31.57. Off by default since 0.36.29; the design below applies when `knowledge_check` is on.
 **Date:** 2026-11-16
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
 

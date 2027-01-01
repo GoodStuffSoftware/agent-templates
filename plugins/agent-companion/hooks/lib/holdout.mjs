@@ -45,6 +45,32 @@ export function heldOutFeatures(sessionId, rate, features, registry = []) {
   return out;
 }
 
+// Self-review hold-out: a per-writer-spawn trial, separate from the session holdouts above. SELF_REVIEW_HOLDOUT_FEATURE
+// is only the hash label (not a registry id); the assignment unit is session_id + ':' + tool_use_id.
+export const SELF_REVIEW_HOLDOUT_FEATURE = 'self_review_risk';
+const SELF_REVIEW_HOLDOUT_TYPES_OUT = new Set(['critical-change', 'novel-design']);
+
+// { arm, rate } for one spawn: arm is held | control | excluded:<why>, first matching reason wins. null when the rate
+// (clamped to [0, 0.5]) is 0, so a switched-off trial leaves no trace. The caller gathers the facts.
+export function selfReviewArm({
+  rate, sessionId, toolUseId, writer, planLeg, reviewLead, type, consequence, risk, tier, expected,
+}) {
+  const r = clampRate(rate);
+  if (!(r > 0)) return null;
+  const why = !writer ? 'non-writer'
+    : planLeg ? 'plan-leg'
+    : reviewLead ? 'review-lead'
+    : SELF_REVIEW_HOLDOUT_TYPES_OUT.has(type) ? type
+    : consequence === 'critical' ? 'consequence-critical'
+    : risk === 'high' ? 'risk-high'
+    : tier === 'gates' ? 'tier-gates'
+    : expected !== true ? 'no-protocol' // the writer would not review itself anyway
+    : !sessionId || !toolUseId ? 'no-id'
+    : null;
+  if (why) return { arm: `excluded:${why}`, rate: r };
+  return { arm: isHeldOut(`${sessionId}:${toolUseId}`, SELF_REVIEW_HOLDOUT_FEATURE, r) ? 'held' : 'control', rate: r };
+}
+
 const OFF = /^(off|false|0|no|none|disabled)$/i;
 
 // A delegation-guard style mode string as one of off | warn | block (legacy booleans and unknown words read as warn).

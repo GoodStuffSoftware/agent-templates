@@ -10,7 +10,7 @@
 //     exclusive marker file, the way lib/lead-effort-live.mjs does it.
 //   - HOW-TO: the built-in standing rule knowledge-check-howto (lib/rules.mjs), gated on the same option.
 //
-// The option knowledge_check (default on) switches all three off. Pure helpers plus one marker file; fail open.
+// The option knowledge_check (default off) switches all three on. Pure helpers plus one marker file; fail open.
 
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -35,7 +35,7 @@ export const KC_DEFAULT_TYPES = [
 export const KC_DEFAULT_TYPES_TEXT = KC_DEFAULT_TYPES.join(',');
 
 export function knowledgeCheckOn() {
-  try { return opt('knowledge_check', true) !== false; } catch { return true; }
+  try { return opt('knowledge_check', false) !== false; } catch { return false; }
 }
 
 // The configured type list, lowercase. An unset or empty option is the shipped list.

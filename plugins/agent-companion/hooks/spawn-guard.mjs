@@ -51,7 +51,7 @@ import { resolveSpawnRoute } from './lib/sg-route.mjs';
 import { autofillAndModelNotes } from './lib/sg-autofill.mjs';
 import { memoryAndShapeGates } from './lib/sg-gates.mjs';
 import { fitAndParity } from './lib/sg-fit.mjs';
-import { projectRouteAndSelfReview } from './lib/sg-review-plan.mjs';
+import { projectRouteAndSelfReview, selfReviewHoldout } from './lib/sg-review-plan.mjs';
 import { writeSpawnRow } from './lib/sg-telemetry.mjs';
 import { hardDenials } from './lib/sg-deny.mjs';
 import { reviewRoundGuard } from './lib/sg-review-rounds.mjs';
@@ -155,6 +155,9 @@ try {
   // reviews it, the 'plain' tier clause). A rung whose agent file carries the protocol (ac-sonnet-high and up) is NOT affected: its
   // suffix is the reviewer-rung note (effort floor and cap, critical rung), which is not the protocol.
   if (selfReviewInjected && !opt('self_review_parity', true)) { selfReviewSuffix = ''; selfReviewInjected = false; selfReviewExpected = false; }
+  // Self-review hold-out (self_review_holdout_rate): after the parity switch, so the arm reflects what the writer really gets.
+  const srHoldout = selfReviewHoldout({ sid, p, input, brief, declaredType, declaredRole, declaredConsequence, selfReviewExpected, srCfg });
+  if (srHoldout) selfReviewSuffix += srHoldout.suffix;
   // API review routing (api_review_route; lib/sg-review-route.mjs): decided BEFORE the spawn row so the row carries route and
   // route_reason, applied AFTER hardDenials so a denied spawn is never rewritten. A foreground-block spawn is not routed.
   const reviewRoute = gate1Action === 'block' ? null : await routeReview({
@@ -171,7 +174,7 @@ try {
     parityFloorLabel, routed, writer, writerInferred, selfReviewSpawn, reviewBySubagent, selfReviewExpected,
     selfReviewInjected, pinned, pin, pinModelOverridden, callerRow, callerDeclaredType, consequenceFromCaller,
     silentFixes, fitBeforeFix, gate1Mode, gate1Applicable, gate1Exempt, gate1Action, gate2Fired,
-    gate3Fired, gate4Applicable, gate4Action, fitRoute, lookupRouted,
+    gate3Fired, gate4Applicable, gate4Action, fitRoute, lookupRouted, srHoldout,
   });
   hardDenials({
     gate1Action, p, input, typeRequiredMissing, typeRequiredMode, subagentCaller, inheritBlock, callerAlias,

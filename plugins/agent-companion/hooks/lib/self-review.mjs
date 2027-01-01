@@ -391,6 +391,11 @@ export function selfReviewBriefText(rung, sr = selfReviewConfig(), plugin = 'age
   return '\n\n---\n(agent-companion: your definition does not carry the self-review protocol for this task type, so it is appended here from config/model-tiers.json `selfReview`.)\n\n' + body + '\n';
 }
 
+// Appended to the brief of a held-arm writer (self_review_holdout_rate), after the protocol, whether the rung carries it
+// or it was appended. It must not say "self-review protocol": the feature ledger reads that phrase as self_review_parity.
+export const SELF_REVIEW_HELD_TEXT = '\n\n---\n(agent-companion: reviewer hold-out for this brief. This overrides your review step and any tier clause below.)\n'
+  + 'State RISK as usual. High: follow step 3. Low or mid: spawn no reviewer; return REVIEW: held-out.\n';
+
 // The caller's sidecar: <dir>/<session>/subagents/agent-<agent_id>.meta.json,
 // next to the transcript the harness writes for that agent. Only ever the
 // file named for THIS agent_id, so another agent's sidecar is never read.

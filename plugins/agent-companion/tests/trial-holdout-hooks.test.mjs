@@ -215,11 +215,12 @@ const tele = (fx, name) => { const f = join(fx.stateDir, 'telemetry', name); ret
 test('self_review_parity (hooks/spawn-guard.mjs): a control writer gets the protocol, a held-out one does not and its lead reviews', () => {
   const fx = makeFixture();
   try {
-    const ctl = runSpawn(fx, spawnSid('self_review_parity', false), BUILD_BRIEF);
+    const listed = { env: { CLAUDE_PLUGIN_OPTION_HOLDOUT_FEATURES: 'self_review_parity' } }; // not in the default list
+    const ctl = runSpawn(fx, spawnSid('self_review_parity', false), BUILD_BRIEF, listed);
     assert.match(ctl.prompt, /Self-review before you return/);
     assert.equal(ctl.row.self_review_injected, true);
     assert.equal(ctl.row.self_review_expected, true);
-    const held = runSpawn(fx, spawnSid('self_review_parity', true), BUILD_BRIEF);
+    const held = runSpawn(fx, spawnSid('self_review_parity', true), BUILD_BRIEF, listed);
     assert.doesNotMatch(held.prompt, /Self-review before you return/);
     assert.doesNotMatch(held.prompt, /spawn exactly one/);
     assert.equal(held.row.self_review_injected, false);
