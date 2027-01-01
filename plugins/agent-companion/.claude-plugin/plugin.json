@@ -214,7 +214,7 @@
     "scout_weekly_kinds": {
       "type": "string",
       "title": "Scout signals reported weekly",
-      "description": "Scout signal kinds the daily scout reports once a week instead of every day, separated by commas. They are still detected daily and nothing is lost. Default: cli_release_available, model_tier_data_changed, oss_watch, project_agent_drift, session_churn, teammates_probe_suggested. Set to none to report everything daily.",
+      "description": "Scout signal kinds the daily scout reports once a week instead of every day, separated by commas. They are still detected daily; one-off notices are held for the weekly report, and ongoing conditions appear there only if they still hold. Default: cli_release_available, model_tier_data_changed, oss_watch, project_agent_drift, session_churn, teammates_probe_suggested. Set to none to report everything daily.",
       "default": "cli_release_available,model_tier_data_changed,oss_watch,project_agent_drift,session_churn,teammates_probe_suggested"
     },
     "scout_suppress_reason": {

@@ -429,6 +429,16 @@ A weekly plan warning (`weekly_warn_pct`) writes a row with `event` `weekly_warn
 | `unpriced_turns` | number | requests on a model with no price at all, counted as zero |
 | `by_account` | array | only with option `claude_accounts` set: `[{ id, units }]`, the session's units by the account active when each message was sent (`id` null = no listed account); the state file then also keeps `acct` (units by account) and `ts` (timestamp of the open request) |
 
+### `compactions.jsonl`: one record per compaction
+
+Written at SessionStart after a compaction has happened, so a failed or cancelled one is not recorded.
+
+| Field | Meaning |
+|---|---|
+| `at` | ISO time |
+| `session_id` | Session that compacted |
+| `trigger` | `auto` or `manual` |
+
 ### `subagent-context.jsonl`: one record per subagent context notice
 
 Written when a subagent's own context passes `subagent_context_notice_tokens`
