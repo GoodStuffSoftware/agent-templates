@@ -211,6 +211,12 @@
       "description": "Scout signal kinds to drop, separated by commas (for example \"model_benchmark_suggested,cli_release_available\"). A suppressed kind is neither emitted by the daily scout nor counted in its signal total, and the SessionStart line leaves it out. Empty (default) = every signal as before.",
       "default": ""
     },
+    "scout_weekly_kinds": {
+      "type": "string",
+      "title": "Scout signals reported weekly",
+      "description": "Scout signal kinds the daily scout reports once a week instead of every day, separated by commas. They are still detected daily and nothing is lost. Default: budget_notices, cli_release_available, model_tier_data_changed, oss_watch, project_agent_drift, session_churn, teammates_probe_suggested. Set to none to report everything daily.",
+      "default": "budget_notices,cli_release_available,model_tier_data_changed,oss_watch,project_agent_drift,session_churn,teammates_probe_suggested"
+    },
     "scout_suppress_reason": {
       "type": "string",
       "title": "Why those scout signals are suppressed",

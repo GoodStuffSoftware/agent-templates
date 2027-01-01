@@ -1431,7 +1431,7 @@ test('C: with every default built-in on (effort check too), the worst-case lead 
     writeFileSync(rulesPath(), JSON.stringify([{ id: 'lead-effort-check', enabled: true }]));
     // 3000 is the shipped plugin.json default, 4000 the output cap the brief names.
     for (const cap of ['3000', '4000']) {
-      withEnv({ CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: cap }, () => {
+      withEnv({ CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: cap, CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'warn' }, () => {
         for (const a of BUDGET_AUDIENCES) {
           const b = sessionStartBudget(a);
           assert.equal(b.dropped.length, 0, `${a} drops ${b.dropped} at ${cap}`);
@@ -1440,7 +1440,7 @@ test('C: with every default built-in on (effort check too), the worst-case lead 
         }
       });
     }
-    withEnv({ CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: '4000' }, () => {
+    withEnv({ CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: '4000', CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'warn' }, () => {
       assert.deepEqual(BUDGET_AUDIENCES, ['lead', 'lead-child', 'subagent']);
       assert.ok(sessionStartBudget('lead-child').wanted > sessionStartBudget('lead').wanted, 'the child-session rule only counts for a child');
       assert.ok(sessionStartBudget('subagent').wanted < sessionStartBudget('lead').wanted, 'lead-only rules stay out of a worker');
@@ -1585,7 +1585,7 @@ test('A6: the plugin.json defaults for knowledge_check and knowledge_check_types
   const manifest = JSON.parse(kcReadFile(join(KC_PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8'));
   const cfg = manifest.userConfig;
   assert.equal(cfg.knowledge_check.type, 'boolean');
-  assert.equal(cfg.knowledge_check.default, true);
+  assert.equal(cfg.knowledge_check.default, false);
   assert.equal(cfg.knowledge_check_types.default, KC_DEFAULT_TYPES.join(','));
 });
 
@@ -1997,6 +1997,9 @@ test('fire log: nothing injected writes no row; the option turns the log off', (
 
 // ---- the operator's own rules keep their place first when the block is too long ------------------------------------
 import { logRuleFires, isOperatorRule } from '../hooks/lib/rules.mjs';
+
+// These cases exercise the knowledge check, which ships off; the shipped default is covered in shipped-defaults.test.mjs.
+process.env.CLAUDE_PLUGIN_OPTION_KNOWLEDGE_CHECK = '1';
 
 const own = (id, n) => ({ id, builtin: false, then: id.slice(0, 1).repeat(n) });
 const shipped = (id, n) => ({ id, builtin: true, then: id.slice(0, 1).repeat(n) });
