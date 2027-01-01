@@ -202,7 +202,7 @@ function editSpan(text) {
   return hi > 0 ? [lo, hi] : null;
 }
 
-// A Read sent without offset or limit may still have been cut (the read-cap hook cuts it to 300 lines, the harness to 2000), and the
+// A Read sent without offset or limit may still have been cut (the read-cap hook cuts it to read_cap_lines, the harness to 2000), and the
 // transcript keeps the original input. So the range comes from the numbered lines of the result, and "whole" only when the result starts at
 // line 1 and the file has no more lines than the last one shown (counted now, for files up to 4 MB, before the deadline). Unsure: the range.
 const WHOLE_CHECK_MAX = 4 * 1024 * 1024;
