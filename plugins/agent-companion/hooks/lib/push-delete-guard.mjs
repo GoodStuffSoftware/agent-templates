@@ -13,11 +13,18 @@
 // (hooks/command-guard.mjs under the Claude home) proves merged before it allows,
 // `git -C <X:/abs/path> push <remote> --delete <name>...` or `... push <remote> :<name>...`
 // as the whole command, is left to that guard when it is installed.
-// Pure logic; poll-guard.mjs wires it. Fails open.
+//
+// Second exception, merged branches: `git [-C <dir>] push <remote> --delete <name>...` (or -d) is allowed when every name is a
+// branch on the remote whose tip is already in the remote's default branch (asked with ls-remote, checked with merge-base
+// --is-ancestor), so the delete loses no commit. Nothing else qualifies: the `:ref` form (what an empty variable produces),
+// --prune, --mirror, tags, main, master, the default and guard.mergeTarget, and any command that runs something before the
+// delete (a `cd <dir> &&` is fine) or pushes again after it. Any doubt or error keeps the refusal.
+// poll-guard.mjs wires it. Fails open.
 
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { homedir } from 'node:os';
+import { existsSync, openSync, closeSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { scanCommand, wordsOf } from './resource-gate.mjs';
 
 export const PUSH_DELETE_ACK = /guard-ack:\s*destructive-git\b/;
@@ -30,7 +37,8 @@ const SHELL_KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'un
 export const PUSH_DELETE_MSG = 'Remote delete refused: this `git push` deletes refs on the remote (an empty-source refspec `:<ref>` or `+:<ref>`, --delete, -d, --prune or --mirror). '
   + 'If a source was meant to be there, a shell variable was empty: check it before pushing. '
   + 'If the delete is intended: first push a backup ref of what it deletes (`git push <remote> <sha>:refs/heads/backup/<branch>-pre-<reason>-YYYY-MM-DD`) and verify it, '
-  + 'then re-run the command with `# guard-ack: destructive-git` appended.';
+  + 'then re-run the command with `# guard-ack: destructive-git` appended. '
+  + 'No ack is needed when every branch is already merged into the default branch: run `git -C <dir> push <remote> --delete <name>...` on its own.';
 
 const base = (w) => String(w).replace(/\\/g, '/').split('/').pop().replace(/\.exe$/i, '').toLowerCase();
 
@@ -101,12 +109,103 @@ function commandGuardInstalled(env = process.env) {
   return existsSync(join(home, 'hooks', 'command-guard.mjs'));
 }
 
+// A literal path or name: nothing the shell would expand.
+const DIR = /("[^"$`\\\n]+"|'[^'\n]+'|[A-Za-z0-9._/:-]+)/.source;
+const REMOTE = '([A-Za-z0-9._][A-Za-z0-9._-]*)';
+const NAME = '[A-Za-z0-9_][A-Za-z0-9._/-]*';
+const MERGED_DELETE = new RegExp(`^\\s*(?:cd +${DIR} *&& *)?git +(?:-C +${DIR} +)?push +(?:(?:-q|--quiet) +)*`
+  + `(?:${REMOTE} +(?:--delete|-d)|(?:--delete|-d) +${REMOTE}) +(${NAME}(?: +${NAME})*)(?: +2>&1)?(?= *(?:$|[;|\\n]|&&))`);
+const LOCAL_MS = 1500;
+const REMOTE_MS = 3500;
+const DEADLINE_MS = 5000; // no call starts after this, so the last one ends inside the 10 s row timeout
+
+function gitRunner() {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE']) delete env[k];
+  const until = Date.now() + DEADLINE_MS;
+  const check = () => { if (Date.now() > until) throw new Error('out of time'); };
+  return {
+    local(cwd, args) {
+      check();
+      return spawnSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true, timeout: LOCAL_MS, killSignal: 'SIGKILL' });
+    },
+    // stdout goes to a file: a transport child that outlives a timed-out git cannot hold a pipe open.
+    remote(cwd, args) {
+      check();
+      const tmp = mkdtempSync(join(tmpdir(), 'ac-pd-'));
+      try {
+        const out = join(tmp, 'o');
+        const fd = openSync(out, 'w');
+        let r;
+        try { r = spawnSync('git', args, { cwd, env, stdio: ['ignore', fd, 'ignore'], windowsHide: true, timeout: REMOTE_MS, killSignal: 'SIGKILL' }); } finally { closeSync(fd); }
+        return { status: r.status, stdout: readFileSync(out, 'utf8') };
+      } finally { try { rmSync(tmp, { recursive: true, force: true }); } catch { /* best effort */ } }
+    },
+  };
+}
+
+const unquote = (p) => p.replace(/^(["'])(.*)\1$/, '$2');
+const nativePath = (p) => (process.platform === 'win32' ? p.replace(/^\/([a-z])(?=\/|$)/i, '$1:') : p);
+
+/** True only when the command is a delete of branches that are all merged into the remote's default branch. Never throws. */
+export function deletesOnlyMerged(command, cwd) {
+  try {
+    const m = MERGED_DELETE.exec(command);
+    if (!m || !cwd || /\bpush\b/.test(command.slice(m[0].length))) return false;
+    const [, cdDir, cDir, r1, r2, list] = m;
+    let dir = cwd;
+    for (const d of [cdDir, cDir]) if (d) dir = resolve(dir, nativePath(unquote(d)));
+    const remote = r1 ?? r2;
+    const git = gitRunner();
+    // The remote asked must be the remote pushed to.
+    const fetchUrl = git.local(dir, ['remote', 'get-url', '--all', remote]);
+    const pushUrl = git.local(dir, ['remote', 'get-url', '--push', '--all', remote]);
+    if (fetchUrl.status !== 0 || pushUrl.status !== 0 || fetchUrl.stdout !== pushUrl.stdout) return false;
+    const target = git.local(dir, ['config', '--get-all', 'guard.mergeTarget']);
+    if (target.status !== 0 && target.status !== 1) return false;
+    const kept = new Set(['main', 'master', ...target.stdout.split(/\r?\n/).filter(Boolean).map((t) => t.split('/').pop())]);
+    const ls = git.remote(dir, ['ls-remote', '--symref', remote]);
+    if (ls.status !== 0) return false;
+    const refs = new Map();
+    let head = null;
+    for (const line of ls.stdout.split(/\r?\n/)) {
+      const [a, b] = line.split('\t');
+      if (b === 'HEAD' && a.startsWith('ref: ')) head = a.slice(5);
+      else if (b) refs.set(b, a);
+    }
+    const base = head && refs.get(head);
+    if (!base) return false;
+    for (const name of list.split(/ +/)) {
+      const ref = name.startsWith('refs/heads/') ? name : `refs/heads/${name}`;
+      const short = ref.slice('refs/heads/'.length);
+      if (ref === head || kept.has(short) || kept.has(short.split('/').pop())) return false;
+      if (ref !== name && [name, `refs/${name}`, `refs/tags/${name}`, `refs/remotes/${name}`].some((x) => refs.has(x))) return false;
+      const tip = refs.get(ref);
+      if (!tip || git.local(dir, ['merge-base', '--is-ancestor', tip, base]).status !== 0) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+// `M=; git push origin $M:refs/heads/x`: the variable is emptied in the same command, so the source is empty.
+function emptyVariableSource(command) {
+  for (const m of command.matchAll(/(?:^|[;&|\n])\s*([A-Za-z_]\w*)=(?:""|'')?(?=\s*(?:$|[;&|\n]))/g)) {
+    const name = m[1];
+    const rest = command.slice(m.index + m[0].length);
+    if (new RegExp(`(?:^|[\\s;&|])${name}=[^\\s;&|]`).test(rest)) continue;
+    const use = new RegExp(`^git\\b[^;&|\\n]*\\bpush\\b[^;&|\\n]* \\+?"?\\$\\{?${name}\\}?"?:[^ ;&|]`);
+    if (rest.split(/[;&|\n]+/).some((seg) => use.test(seg.trim()))) return `empty-source from empty ${name}`;
+  }
+  return null;
+}
+
 /** Hook entry: { kind: 'push-delete', message, mode: 'deny', detail } or null. */
 export function pushDeleteGuard(payload, { env = process.env, guardInstalled = commandGuardInstalled } = {}) {
   const command = payload?.tool_input?.command;
   if (typeof command !== 'string' || PUSH_DELETE_ACK.test(command)) return null;
-  const hit = pushDeleteHits(command);
+  const hit = pushDeleteHits(command) ?? emptyVariableSource(command);
   if (!hit) return null;
   if (CLEANUP_GRAMMAR.test(command.trim()) && guardInstalled(env)) return null;
+  if ((hit === '--delete' || hit === '-d') && deletesOnlyMerged(command, payload?.cwd)) return null;
   return { kind: 'push-delete', message: PUSH_DELETE_MSG, mode: 'deny', detail: `${hit}: ${command}` };
 }
