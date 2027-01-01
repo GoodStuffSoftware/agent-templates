@@ -314,7 +314,8 @@ function classify(cmd, shell) {
 const isSedNames = (a) => /^s(.)=\.\*\$?\1\1[a-z]*$/.test(a) || /^s([/|,:@%~#])=\.\*\$?\1((?:(?!\1)[^&\\$`\x00-\x1f])*)\1[gIi]*$/.test(a);
 
 // `grep -o` with one pattern that can only print the start of a variable's NAME: anchored, opening on a literal prefix (or a
-// group whose branches all do), then only name characters, with no alternation outside a group and `=` only at the end.
+// group whose branches all do) of at least three characters, so it cannot print the start of a line inside a multi-line
+// private key, then only name characters, with no alternation outside a group and `=` only at the end.
 function onlyNamePattern(prog, args) {
   const flags = args.filter((a) => a.length > 1 && a[0] === '-');
   if (flags.some((a) => !/^(?:-[oiEah]+|--only-matching|--ignore-case|--extended-regexp|--color(?:=\w+)?)$/.test(a))) return false;
@@ -327,23 +328,25 @@ function onlyNamePattern(prog, args) {
   let depth = 0;
   let needLiteral = true; // at the start, and at the start of each branch of a group opened there
   let leading = 0; // how many open groups were opened while a literal was still owed
+  let lit = 0; // literal characters on the shortest way here: a class or the end needs three
+  const groups = []; // per open group: the count at its start and the shortest branch so far
   let afterClass = false; // only a class may be repeated: `*` or `?` on a literal or a group would unanchor the start
   for (let i = 1; i < p.length;) {
     const rest = p.slice(i);
     let m;
-    if (rest.startsWith(open)) { depth++; if (needLiteral) leading++; i += open.length; continue; }
+    if (rest.startsWith(open)) { depth++; groups.push({ start: lit, min: Infinity }); if (needLiteral) leading++; i += open.length; continue; }
     if (needLiteral && !/^[A-Za-z0-9_]/.test(rest)) return false;
     const quant = /^[*+?]/.exec(rest) || (ere ? null : /^\\[+?]/.exec(rest));
     if (quant) { if (!afterClass) return false; i += quant[0].length; afterClass = false; continue; }
     afterClass = false;
-    if ((m = /^[A-Za-z0-9_]/.exec(rest))) needLiteral = false;
-    else if (rest.startsWith(close)) { if (!depth) return false; if (leading === depth) leading--; depth--; m = [close]; }
-    else if (rest.startsWith(alt)) { if (!depth) return false; needLiteral = leading === depth; m = [alt]; }
-    else if ((m = /^\[(?:A-Z|a-z|0-9|_)+\]/.exec(rest))) afterClass = true;
-    else return rest === '=' && !depth;
+    if ((m = /^[A-Za-z0-9_]/.exec(rest))) { needLiteral = false; lit++; }
+    else if (rest.startsWith(close)) { if (!depth) return false; if (leading === depth) leading--; depth--; lit = Math.min(lit, groups.pop().min); m = [close]; }
+    else if (rest.startsWith(alt)) { if (!depth) return false; needLiteral = leading === depth; const g = groups[groups.length - 1]; g.min = Math.min(g.min, lit); lit = g.start; m = [alt]; }
+    else if ((m = /^\[(?:A-Z|a-z|0-9|_)+\]/.exec(rest))) { if (lit < 3) return false; afterClass = true; }
+    else return rest === '=' && !depth && lit >= 3;
     i += m[0].length;
   }
-  return !depth && !needLiteral;
+  return !depth && !needLiteral && lit >= 3;
 }
 
 // does a downstream command keep values off the transcript (names only, a count, a hash, a quiet test)?

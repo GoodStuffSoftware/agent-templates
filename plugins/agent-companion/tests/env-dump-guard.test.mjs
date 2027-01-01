@@ -987,7 +987,7 @@ test('must refuse: unmasked values from patterns that match credentials, cut tru
     "env | grep -o '^[A-Z_]*=.*'", "env | grep -o 'CLAUDE[A-Z_]*'", "env | grep -o '^[A-Za-z0-9]*'",
     "env | grep -o '^A*[A-Za-z0-9]*'", "env | grep -o '^(A)?[A-Za-z0-9]*'", "env | grep -oE '^(A|)[A-Za-z0-9]*'",
     "env | grep -oE '^CLAUDE|[A-Za-z0-9]*'", "env | grep -o '^A\\|[A-Za-z0-9]*'", "env | grep -o -e '^A' -e '[a-z]*'",
-    "env | grep -ozE '^CLAUDE[A-Z_]*'", "env | grep -oP '^CLAUDE[A-Z_]*'", "env | grep -o '^CLAUDE[^x]*'",
+    "env | grep -ozE '^CLAUDE[A-Z_]*'", "env | grep -oP '^CLAUDE[A-Z_]*'", "env | grep -o '^CLAUDE[^x]*'", "env | grep -o '^M[A-Za-z0-9]*'", "env | grep -o '^MI[A-Z]*'", "env | grep -oE '^(CLAUDE|M)[A-Za-z0-9]*'",
   ]) assert.ok(envDumpHits(c, 'bash').env, c);
   for (const c of [
     'Get-ChildItem Env:', "Get-ChildItem Env: | Where-Object { $_.Value -match 'x' } | Select-Object Name,Value",
