@@ -2,6 +2,22 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.29 — 2027-01-01
+
+**Changed: agent-companion ships quieter defaults, warns about the weekly plan limit, and refuses fewer safe commands.**
+
+- **Added: a self-review trial you can turn on.** A share of writer spawns can be held out from self-review to measure what it is worth, and this is off by default.
+- **Fixed: a stopped worker can finish its deliverable.** A worker stopped at its context limit can now finish the one output file its brief names, and everything else stays stopped.
+- **Added: weekly plan warnings.** You are warned when weekly plan use reaches 75% and again at 90%.
+- **Added: a warn mode for the new-file tripwire.** The scope tripwire can now warn about new files without stopping the work.
+- **Changed: fewer spawn refusals.** In the cases measured as false alarms, the spawn guard now adds a note and lets the spawn through.
+- **Fixed: rereading part of a file returns its content.** Only rereads of a whole file are reduced to an outline.
+- **Changed: a shorter daily ops report.** The report you get each day takes less to read.
+- **Fixed: safe commands run again.** Four guards no longer refuse certain safe commands, and they still refuse every dangerous case.
+- **Changed: quieter defaults.** Keep-warm pings, the coordinator message gate and the knowledge check are now off and the read cap for workers is 700 lines, while a setting you already made is kept.
+- **Changed: workers no longer get the git line.** By default only the main session receives it.
+- **Added: a note when a session keeps compacting.** You get one note when a session has compacted repeatedly.
+
 ## 0.36.28 — 2027-01-01
 
 **Changed: API runs are ready for Opus 5.6 and Sonnet 5.6, leftover processes wait in the resource queue, and the routine, weight and leak checks report more accurately.**
