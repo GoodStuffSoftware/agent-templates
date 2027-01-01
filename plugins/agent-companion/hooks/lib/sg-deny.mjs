@@ -49,7 +49,7 @@ export function hardDenials({
       'Add ROLE: <reviewer|fixer|lander|writer|docs|lookup|operate|other> beside it. ' +
       'WEIGHT: or KIND: lines are still accepted when no type fits.' +
       (subagentCaller ? '\n\nYou are a worker spawning a worker: put the TYPE: line in the sub-worker brief yourself; the lead TYPE does not carry over.' : '') +
-      '\n\nSet type_line_required to "warn" to downgrade this to a note.'
+      '\n\nRefused because type_line_required is "deny"; "warn" (the default) makes this a note.'
     );
   }
 
