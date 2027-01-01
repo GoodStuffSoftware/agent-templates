@@ -847,6 +847,25 @@ test('under a lease with no box units (named resources only) a run still takes i
   } finally { cleanup(); }
 });
 
+test('under a bound lease a run reuses the box only while the wrapper command runs: a .done note or a dead wrapper ends it', () => {
+  for (const ended of ['', 'done note', 'dead wrapper']) {
+    const { dir, cleanup } = tmp();
+    try {
+      const WRAPPER = 9001;
+      const outer = writeLease(dir, { units: 4, kind: 'run' });
+      const file = join(dir, `lease-${outer}.json`);
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), boundPid: process.pid, wrapperPid: WRAPPER }));
+      if (ended === 'done note') writeFileSync(join(dir, `lease-${outer}.done`), String(T0));
+      const w = world(dir, { env: { CI_LOCAL_LOCK_DIR: process.env.CI_LOCAL_LOCK_DIR, AC_RESOURCE_LEASE: outer } });
+      if (ended === 'dead wrapper') w.dead.add(WRAPPER);
+      const lease = w.acquire({ desired: 3 });
+      assert.equal(lease.off === true, ended === '', ended || 'command still running');
+      assert.equal(files(dir, /^lease-.*\.json$/).length, ended ? 2 : 1, ended);
+      lease.release();
+    } finally { cleanup(); }
+  }
+});
+
 test('an AC_RESOURCE_LEASE that names no live lease here (stale, another ledger) is ignored: the run leases as before', () => {
   const { dir, cleanup } = tmp();
   try {

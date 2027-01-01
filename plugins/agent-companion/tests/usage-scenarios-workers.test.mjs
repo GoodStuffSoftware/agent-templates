@@ -133,9 +133,13 @@ function writeRoutines(fx) {
   ];
   mkdirSync(join(sessions, 'acct', 'org'), { recursive: true });
   for (const f of fires) {
-    writeFileSync(join(sessions, 'acct', 'org', `local_${f.id}.json`), JSON.stringify({
-      scheduledTaskId: 'nightly-scan', sessionId: `local_${f.id}`, cwd, model: f.model, effort: f.effort, createdAt: Date.parse(f.at),
-    }));
+    // the app keeps a copy of a record under each account folder: still one fire (routine counts and cost per run)
+    for (const acct of ['acct', 'acct2']) {
+      mkdirSync(join(sessions, acct, 'org'), { recursive: true });
+      writeFileSync(join(sessions, acct, 'org', `local_${f.id}.json`), JSON.stringify({
+        scheduledTaskId: 'nightly-scan', sessionId: `local_${f.id}`, cwd, model: f.model, effort: f.effort, createdAt: Date.parse(f.at),
+      }));
+    }
   }
   const skill = join(cdir, 'scheduled-tasks', 'nightly-scan', 'SKILL.md');
   mkdirSync(dirname(skill), { recursive: true });
