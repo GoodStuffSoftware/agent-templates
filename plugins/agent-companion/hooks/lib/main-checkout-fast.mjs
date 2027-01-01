@@ -42,7 +42,26 @@ export const sameDir = (a, b) => {
   return process.platform === 'win32' ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b);
 };
 
-const GIT_MUTATORS = /\bgit\s+((?:-C\s+(?:"[^"]*"|'[^']*'|\S+)\s+|-c\s+\S+\s+|--[a-z][a-z-]*(?:=\S+)?\s+)*)(commit|switch|checkout|reset|merge|rebase|cherry-pick|revert|am|pull|restore|stash\s+(?:pop|apply|drop)|branch\s+-[mM]|clean|apply|rm|mv|stash(?=\s*(?:$|[;&|]|push\b)))(?![\w-])/;
+const GIT_MUTATORS = /\bgit\s+((?:-C\s+(?:"[^"]*"|'[^']*'|\S+)\s+|-c\s+\S+\s+|--[a-z][a-z-]*(?:=\S+)?\s+)*)(commit|switch|checkout|reset|merge|rebase|cherry-pick|revert|am|pull|restore|stash\s+(?:pop|apply|drop)|branch\s+-[mM]|clean|apply|rm|mv|stash(?=\s*(?:$|[;&|]|push\b)))(?![\w-])/g;
+
+// `git apply` with --check, --stat, --numstat or --summary writes nothing. Every other option must be one of these harmless
+// ones (--apply, --no-*, -3 and any option taking a separate value are not), and nothing may be left for the shell to expand.
+const APPLY_READ = /^--(?:check|stat|numstat|summary)$/;
+const APPLY_BESIDE = /^(?:--(?:cached|index|verbose|reverse|recount|unidiff-zero|ignore-space-change|ignore-whitespace|allow-empty)|--(?:whitespace|exclude|include|directory)=.*|-[vRzq]|-p\d+)$/;
+
+function readOnlyApply(rest) {
+  const line = rest.replace(/(\s)\\\r?\n/g, '$1 ').split(/&&|\|\||[;|\n()]|(?<![<>])&(?![<>&])/)[0];
+  if (/[$`{}]/.test(line) || (line.split('"').length - 1) % 2 || (line.split("'").length - 1) % 2) return false;
+  let read = false;
+  for (const raw of line.split(/\s+/)) {
+    const w = raw.replace(/["'\\]/g, '');
+    if (w === '--') break;
+    if (!w.startsWith('-')) continue;
+    if (APPLY_READ.test(w)) read = true;
+    else if (!APPLY_BESIDE.test(w)) return false;
+  }
+  return read;
+}
 
 // A `cd X &&`, `cd X;`, `pushd X &&` or `Set-Location X;` earlier in the command moves the directory the git call runs in.
 const CD = /(?:^|&&|;|\|\|)\s*(?:cd|pushd|Set-Location|sl)\s+(?:-Path\s+|-LiteralPath\s+)?(?:"([^"]*)"|'([^']*)'|([^\s;&|]+))\s*(?=&&|;|\|\|)/g;
@@ -60,7 +79,7 @@ function afterCds(before, cwd) {
 // null when the command is not a mutator.
 export function gitMutation(command, cwd) {
   const text = String(command || '');
-  const m = GIT_MUTATORS.exec(text);
+  const m = [...text.matchAll(GIT_MUTATORS)].find((x) => x[2] !== 'apply' || !readOnlyApply(text.slice(x.index + x[0].length)));
   if (!m) return null;
   let dir = afterCds(text.slice(0, m.index), cwd);
   const c = /-C\s+(?:"([^"]*)"|'([^']*)'|(\S+))/.exec(m[1] || '');
