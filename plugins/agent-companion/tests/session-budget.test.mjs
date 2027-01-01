@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl, PLUGIN_ROOT } from './helpers.mjs';
 import { telemetryDir, stateDir, stateRoot } from '../hooks/lib/context.mjs';
 import {
-  planUnitsOf, checkSessionBudget, scanSession, budgetNoticeText, weeklyPlanUnits, SESSION_BUDGET_DEFAULT_UNITS,
+  planUnitsOf, checkSessionBudget, scanSession, budgetNoticeText, weeklyPlanUnits, SESSION_BUDGET_DEFAULT_UNITS, weeklyWarnMarks,
 } from '../hooks/lib/session-budget.mjs';
 import { usageOf } from '../hooks/lib/runaway.mjs';
 import { _resetPlanWeightsForTests, unitsPerPercent, modelWeight } from '../hooks/lib/plan-allowance.mjs';
@@ -184,12 +184,12 @@ test('accounts: a session across a switch is split by account; each part is read
   }
 });
 
-test('session_budget_units 0 is off: nothing scanned, logged or delivered', () => {
+test('session_budget_units 0 is off: nothing scanned, logged or delivered (the weekly warning off too)', () => {
   const fx = makeFixture();
   try {
     const { lead } = layout(fx);
     writeFileSync(lead, req('l1', OPUS, 5000000)); // 75 units
-    const r = runHook('hooks/runaway-notice.mjs', prompt(lead), { env: { CLAUDE_PLUGIN_OPTION_SESSION_BUDGET_UNITS: '0' } });
+    const r = runHook('hooks/runaway-notice.mjs', prompt(lead), { env: { CLAUDE_PLUGIN_OPTION_SESSION_BUDGET_UNITS: '0', CLAUDE_PLUGIN_OPTION_WEEKLY_WARN_PCT: '0' } });
     assert.equal(r.status, 0);
     assert.equal(r.stdout.trim(), '');
     assert.equal(existsSync(join(telemetryDir(), 'session-budget.jsonl')), false);
@@ -315,4 +315,87 @@ test('one source of truth: the week and the model weights come from plan-weights
     const r = runHook('hooks/runaway-notice.mjs', prompt(lead), { env: { CLAUDE_PLUGIN_OPTION_SESSION_BUDGET_UNITS: '10' } });
     assert.match(notice(r), /about 20 plan units \(~1% of a ~2,000-unit week\)/);
   } finally { _resetPlanWeightsForTests(); fx.cleanup(); }
+});
+
+// --- Weekly plan warning ------------------------------------------------------------
+
+const NOW = Date.parse('2026-03-04T12:00:00Z');
+const DAY = 86400000;
+
+function meter(pct, resetsAt, at = NOW) {
+  mkdirSync(join(stateRoot(), 'state'), { recursive: true });
+  appendFileSync(join(stateRoot(), 'state', 'plan-meter-samples.jsonl'),
+    `${JSON.stringify({ ts: new Date(at).toISOString(), weekly_pct: pct, weekly_resets_at: new Date(resetsAt).toISOString() })}\n`);
+}
+
+function weekly(lead, now) {
+  const notes = [];
+  const r = checkSessionBudget(prompt(lead), { threshold: 0, weeklyWarn: '75,90', now, deadlineMs: 1e12, notify: (_, t) => notes.push(t) });
+  return { r, notes };
+}
+
+test('weekly warning: nothing under 75%, one note at 75%, one at 90%, and a new week resets', () => {
+  const fx = makeFixture();
+  try {
+    const { lead } = layout(fx);
+    writeFileSync(lead, req('l1', SONNET, 1000));
+    const reset = NOW + 2 * DAY;
+    meter(74, reset);
+    assert.deepEqual(weekly(lead, NOW).notes, []);
+    meter(76, reset, NOW + 1000);
+    const first = weekly(lead, NOW + 1000).notes;
+    assert.equal(first.length, 1);
+    assert.match(first[0], /You have used 76% of the weekly plan\. About 24% is left \(about 686 of 2,860 plan units\)/);
+    assert.deepEqual(weekly(lead, NOW + 2000).notes, [], 'the next call: nothing');
+    meter(91, reset + 20000, NOW + 3000); // the same reset, read a few seconds differently
+    const high = weekly(lead, NOW + 3000).notes;
+    assert.equal(high.length, 1);
+    assert.match(high[0], /used 91% .* About 9% is left/);
+    assert.deepEqual(weekly(lead, NOW + 4000).notes, []);
+    // The week rolls over: the old reading no longer counts, and a fresh one warns again.
+    const next = reset + DAY;
+    assert.deepEqual(weekly(lead, next).notes, []);
+    meter(80, reset + 7 * DAY, next);
+    assert.equal(weekly(lead, next + 1000).notes.length, 1);
+  } finally { fx.cleanup(); }
+});
+
+test('weekly warning: no weekly figure, no note, however much this session used', () => {
+  const fx = makeFixture();
+  try {
+    const { lead } = layout(fx);
+    writeFileSync(lead, req('l1', SONNET, 300e6)); // 3,000 units, more than a whole 2,860-unit week
+    assert.deepEqual(weekly(lead, NOW).notes, [], 'no meter reading at all');
+    meter(95, NOW - DAY, NOW - 2 * DAY);
+    assert.deepEqual(weekly(lead, NOW + 1000).notes, [], 'only a reading of a week that has ended');
+    appendFileSync(join(stateRoot(), 'state', 'plan-meter-samples.jsonl'), `${JSON.stringify({ ts: new Date(NOW).toISOString(), weekly_pct: 95 })}\n`);
+    assert.deepEqual(weekly(lead, NOW + 2000).notes, [], 'a reading that names no reset time');
+  } finally { fx.cleanup(); }
+});
+
+test('weekly warning: a reading past both percentages is one note', () => {
+  const fx = makeFixture();
+  try {
+    const { lead } = layout(fx);
+    writeFileSync(lead, req('l1', SONNET, 1000));
+    meter(93, NOW + DAY);
+    const n = weekly(lead, NOW).notes;
+    assert.equal(n.length, 1);
+    assert.match(n[0], /You have used 93% of the weekly plan/);
+    assert.deepEqual(weekly(lead, NOW + 1000).notes, []);
+  } finally { fx.cleanup(); }
+});
+
+test('weekly warning: the setting is read by the hook, and 0 turns it off', () => {
+  assert.deepEqual(weeklyWarnMarks('75,90'), [75, 90]);
+  assert.deepEqual(weeklyWarnMarks('0'), []);
+  const fx = makeFixture();
+  try {
+    const { lead } = layout(fx);
+    writeFileSync(lead, req('l1', SONNET, 1000));
+    meter(80, Date.now() + DAY, Date.now());
+    const off = { CLAUDE_PLUGIN_OPTION_WEEKLY_WARN_PCT: '0' };
+    assert.equal(notice(runHook('hooks/runaway-notice.mjs', prompt(lead), { env: off })), '');
+    assert.match(notice(runHook('hooks/runaway-notice.mjs', prompt(lead))), /used 80% of the weekly plan/);
+  } finally { fx.cleanup(); }
 });

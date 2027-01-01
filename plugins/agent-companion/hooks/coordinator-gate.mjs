@@ -2,7 +2,7 @@
 //
 // In a CHILD session (one another session started), a message to its COORDINATOR (the session that started
 // it) must open with QUESTION, BLOCKED, DONE, CHANGE, FINDING or ANSWER (colon optional) or CLOUD-TEST: <branch> <sha>. An untagged one
-// is sent with a note naming the tags (coordinator_message_gate: warn, the default), denied (block) or not looked at (off). Status
+// is sent with a note naming the tags (coordinator_message_gate: warn), denied (block) or not looked at (off, the default). Status
 // belongs on the card or task list: a status message wakes the coordinator for an expensive turn.
 //
 // Passes untouched, and never gated on a guess: a send from a coordinator or a top-level session, between

@@ -95,8 +95,8 @@ try {
 
   let cap = 0;
   if (ctx.opt('read_cap', true)) {
-    cap = Number(ctx.opt('read_cap_lines', 300));
-    if (!Number.isFinite(cap) || cap < 1) cap = 300;
+    cap = Number(ctx.opt('read_cap_lines', 700));
+    if (!Number.isFinite(cap) || cap < 1) cap = 700;
     cap = Math.floor(cap);
   }
   const agent = rd.agentOf(p);
