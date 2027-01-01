@@ -151,6 +151,12 @@
       "description": "Append the self-review protocol to writer briefs on rungs that do not have it built in, so every rung checks its own work the same way before reporting.",
       "default": true
     },
+    "self_review_holdout_rate": {
+      "type": "number",
+      "title": "Self-review hold-out rate",
+      "description": "Trial, off by default. Share of writer spawns whose writer asks for no reviewer at low or mid risk (high risk still gets one), so the value of self-review can be measured. Critical work, REVIEW: lead, high-risk briefs and projects on the gates tier are left out. Each eligible spawn is chosen by a fixed hash; spawn rows record the arm. 0 (default) changes nothing; values above 0.5 count as 0.5; 0.5 is the value for a run.",
+      "default": 0
+    },
     "holdout_rate": {
       "type": "number",
       "title": "Feature holdout rate",
@@ -161,7 +167,7 @@
       "type": "string",
       "title": "Features eligible for holdout",
       "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. The shipped default lists every feature that carries a holdout mode; features without one in the registry are ignored.",
-      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index"
+      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,struggle_detector,delegation_guard,standing_rules,brevity,code_index"
     },
     "holdout_override_explicit": {
       "type": "string",
@@ -1002,6 +1008,12 @@
       "title": "New-file tripwire",
       "description": "Count the new files a helper creates that its brief does not name (the brief is the first user message of the helper's transcript; its requested output, its detail or handoff file and temporary files never count). A lookup, research, survey, explore or verify helper is denied at the first one (\"Your brief asks for no new files: report the proposal instead.\"); a writer gets one note at the third and is denied from the fourth (\"Check in with the lead before building more beyond the brief.\"). The lead's own session is never counted. Off = no counting.",
       "default": true
+    },
+    "scope_tripwire_mode": {
+      "type": "string",
+      "title": "Tripwire: refuse or warn",
+      "description": "What the new-file tripwire does where it would refuse a write. \"deny\" (default): refuse it. \"warn\": let the write through and add a note telling the helper the file is beyond its brief. Any other value reads as \"deny\". scope_tripwire off switches the whole tripwire off.",
+      "default": "deny"
     },
     "scope_tripwire_lookup_deny": {
       "type": "number",

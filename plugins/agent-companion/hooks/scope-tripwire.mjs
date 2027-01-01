@@ -2,8 +2,9 @@
 // brief does not name (lib/scope-tripwire.mjs): a lookup-kind helper is denied at the first one,
 // a writer gets one note at the third and is denied from the fourth. The lead's own Writes carry
 // no agent_id and exit at once. Options: scope_tripwire (default true), scope_tripwire_lookup_deny
-// (1), scope_tripwire_writer_note (3), scope_tripwire_writer_deny (4). Each note or deny is one row
-// in telemetry/scope-tripwire.jsonl. Fails open.
+// (1), scope_tripwire_writer_note (3), scope_tripwire_writer_deny (4), scope_tripwire_mode ("deny",
+// or "warn": a note where it would deny, and the write runs). Each note or deny is one row in
+// telemetry/scope-tripwire.jsonl. Fails open.
 
 import { readStdin, opt, passthrough, deny, callerIsSubagent, appendLog, recordDenial } from './lib/context.mjs';
 import { checkNewFile, DEFAULTS } from './lib/scope-tripwire.mjs';
@@ -17,6 +18,7 @@ try {
       lookupDeny: Math.max(1, opt('scope_tripwire_lookup_deny', DEFAULTS.lookupDeny)),
       writerNote: Math.max(1, opt('scope_tripwire_writer_note', DEFAULTS.writerNote)),
       writerDeny: Math.max(1, opt('scope_tripwire_writer_deny', DEFAULTS.writerDeny)),
+      mode: opt('scope_tripwire_mode', DEFAULTS.mode),
     },
   });
   if (r.action === 'pass') passthrough();

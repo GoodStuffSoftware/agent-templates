@@ -66,7 +66,7 @@ export const REGISTRY = [
   // Held out with option self_review_parity (boolean, default true; added to the manifest by the switches leg).
   // unitsPer 1.0: one review FIX round (a reviewer pass plus a fix pass) is roughly one 1.14 u cache rebuild at 200K opus;
   // conservative estimate, no measured figure.
-  { id: 'self_review_parity', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['self_review_parity'], hooks: [], guards: [], cost: 'inject',
+  { id: 'self_review_parity', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['self_review_parity', 'self_review_holdout_rate'], hooks: [], guards: [], cost: 'inject',
     saving: hold('review FIX rate and post-pass defects per writer, held-out vs control'), benefit: null },
   // unitsPer 0.077: the 10-16 measured units of one gh poll result, used as the stand-in for one git-state call result.
   { id: 'git_brief', class: T, holdout: ho('off', 'git_state_calls', 0.077), options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
