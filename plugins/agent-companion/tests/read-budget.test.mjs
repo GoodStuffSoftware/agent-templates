@@ -11,6 +11,8 @@ import { decide, decideShell, invalidate, record } from '../hooks/lib/read-dedup
 
 // These cases are written against a 300 line cap; the shipped default is covered in shipped-defaults.test.mjs.
 process.env.CLAUDE_PLUGIN_OPTION_READ_CAP_LINES = '300';
+// A whole-file `cat` of a file big enough for an outline needs a cap above its length.
+const NO_CAP = { CLAUDE_PLUGIN_OPTION_READ_CAP_LINES: '700' };
 
 // --- unit: parseShellRead -----------------------------------------------------
 
@@ -227,12 +229,12 @@ test('hook: untouched cases - main thread, grep pipelines, logs, outside the rep
 test('hook: the first whole-file read of a file over 400 lines carries an outline, once; a small file does not', () => withFx((fx) => {
   makeFile(fx, 'src/big.mjs', 500, 60, (i) => (i % 50 === 0 ? `export function task${i}() {}` : `// line ${i}`));
   makeFile(fx, 'src/small.mjs', 60, 60, (i) => `export function tiny${i}() {}`);
-  const o = context(sh(fx, 'cat src/big.mjs'));
+  const o = context(sh(fx, 'cat src/big.mjs', { env: NO_CAP }));
   assert.match(o, /outline of src\/big\.mjs \(500 lines/);
   assert.match(o, /task0\(\):1/);
   assert.match(o, /task50\(\):51/);
   assert.ok(o.length < 1800);
-  assert.equal(context(sh(fx, 'cat src/small.mjs')), '');
+  assert.equal(context(sh(fx, 'cat src/small.mjs', { env: NO_CAP })), '');
 }));
 
 test('hook: a ranged shell read gets no outline, first or repeat, and the covered repeat is still refused', () => withFx((fx) => {
@@ -245,8 +247,8 @@ test('hook: a ranged shell read gets no outline, first or repeat, and the covere
 
 test('hook: a repeat whole-file shell read is denied and carries the outline', () => withFx((fx) => {
   makeFile(fx, 'src/big.mjs', 500, 60, (i) => (i % 50 === 0 ? `export function task${i}() {}` : `// line ${i}`));
-  sh(fx, 'cat src/big.mjs');
-  const d = sh(fx, 'cat src/big.mjs');
+  sh(fx, 'cat src/big.mjs', { env: NO_CAP });
+  const d = sh(fx, 'cat src/big.mjs', { env: NO_CAP });
   assert.equal(decisionOf(d.json), 'deny');
   assert.match(reason(d), /outline of src\/big\.mjs \(500 lines/);
 }));
