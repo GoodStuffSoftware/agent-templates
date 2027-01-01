@@ -260,7 +260,7 @@ test('dispatcher: a background call keeps run_in_background and the correction',
 
 test('dispatcher: the resource gate quotes the corrected text, the original is gone; the output cap leaves a heredoc command alone', winOnly, async () => {
   const cmd = `${P} - <<'E'${NL}E${NL}npx vitest run`;
-  const g = await viaDispatch(cmd, { env: { [GATE]: 'rewrite', AC_RESOURCE_LEASE: undefined } }) // the suite runs inside a queue lease, which switches the gate off;
+  const g = await viaDispatch(cmd, { env: { [GATE]: 'rewrite' } });
   assert.equal(g.decision, null);
   assert.match(g.command, /resource-queue|run --class/);
   assert.ok(g.command.includes(`python3 -c '\\'''\\'' <<`) && !g.command.includes(`${P} - <<`), g.command);

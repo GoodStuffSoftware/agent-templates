@@ -322,9 +322,9 @@ test('setting: names, default deny, unknown values fall back to the default', ()
   assert.equal(pj.shared_resources_line.default, true);
 });
 
-test('env: RESOURCE_QUEUE=0 and a live lease token switch the gate off', () => {
+test('env: RESOURCE_QUEUE=0 switches the gate off; a lease token does not', () => {
   assert.equal(gateDisabledByEnv({ RESOURCE_QUEUE: '0' }), true);
-  assert.equal(gateDisabledByEnv({ AC_RESOURCE_LEASE: 'abc' }), true);
+  assert.equal(gateDisabledByEnv({ AC_RESOURCE_LEASE: 'abc' }), false);
   assert.equal(gateDisabledByEnv({ RESOURCE_QUEUE: '1' }), false);
   assert.equal(gateDisabledByEnv({}), false);
 });
@@ -363,7 +363,7 @@ test('decision: rewrite returns the wrapped command; hint returns text and no co
   assert.equal((await dec('ls -la', { mode: 'deny' })).action, 'none');
   assert.equal((await dec('npx vitest run src/a.test.ts', { mode: 'deny' })).action, 'none');
   assert.equal((await dec('npm ci', { mode: 'deny', env: { RESOURCE_QUEUE: '0' } })).action, 'none');
-  assert.equal((await dec('npm ci', { mode: 'deny', env: { AC_RESOURCE_LEASE: 'x' } })).action, 'none');
+  assert.equal((await dec('npm ci', { mode: 'deny', env: { AC_RESOURCE_LEASE: 'x' } })).action, 'deny', 'only `run` reads the ledger, so the gate still wraps');
 });
 
 // 0.36.1: workers ran `node --test plugins/agent-companion/tests/*.test.mjs` unqueued. The glob ends in .test.mjs, so the old
@@ -589,7 +589,11 @@ test('hook: never touches a command that is not heavy, one already queued, ci-lo
       assert.equal(r.json, null, c);
     }
     assert.equal(runHook('hooks/bash-tail.mjs', pl('npm ci'), { env: { ...e, RESOURCE_QUEUE: '0' } }).json, null, 'RESOURCE_QUEUE=0 in the environment');
-    assert.equal(runHook('hooks/bash-tail.mjs', pl('npm ci'), { env: { ...e, AC_RESOURCE_LEASE: 'lease-1' } }).json, null, 'nested inside a queued run');
+    // A live id and a stale one look alike here: the gate wraps both, and `run` decides from the ledger.
+    for (const token of ['ab'.repeat(6), 'lease-1']) {
+      const r = runHook('hooks/bash-tail.mjs', pl('npm ci'), { env: { ...e, AC_RESOURCE_LEASE: token } });
+      assert.match(JSON.stringify(r.json), /resource-queue\.mjs/, `a lease token (${token}) does not skip the gate`);
+    }
     assert.equal(runHook('hooks/bash-tail.mjs', pl('npm ci', { session_id: 'served:abc' }), { env: e }).json, null, 'a served (remote) call');
     assert.equal(runHook('hooks/bash-tail.mjs', { ...pl('npm ci'), tool_name: 'Read' }, { env: e }).json, null);
   } finally { fx.cleanup(); }
