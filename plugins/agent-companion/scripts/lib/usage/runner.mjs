@@ -62,7 +62,7 @@ import {
   renderReport, summaryLines, incompleteLine, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
 } from './report.mjs';
 
-export const RUNNER_VERSION = 4; // 4: efficiency sections (landings, lead compactions, Opus share, accounts, setting markers); 3: worker/routine metrics (batch 6b): richer spawn records, slash rung labels, telemetry and routine records; 2: day records, byModel, spawn start and re-spawn keys
+export const RUNNER_VERSION = 5; // 5: a scheduled run is counted once, not once per copy of its record; 4: efficiency sections (landings, lead compactions, Opus share, accounts, setting markers); 3: worker/routine metrics (batch 6b): richer spawn records, slash rung labels, telemetry and routine records; 2: day records, byModel, spawn start and re-spawn keys
 export const RESULT_SCHEMA = 'agent-companion/usage-analysis-result';
 export const LATEST_SCHEMA = 'agent-companion/usage-analysis-latest';
 export const STATUS_SCHEMA = 'agent-companion/usage-analysis-status';

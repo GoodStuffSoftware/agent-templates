@@ -80,6 +80,45 @@ test('matching run (alias vs full id, effort equals the pin): no drift signal', 
   } finally { cleanup(); }
 });
 
+test('a top-level effortLevel applies to a model no key names: matching effort is quiet, another effort is flagged', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const sessions = join(dir, 'sessions');
+    task(dir, 'scout', 'opus');
+    const pin = (name, body) => {
+      const f = join(dir, name);
+      const s = join(f, '.claude', 'settings.local.json');
+      write(s, JSON.stringify(body));
+      backdate(s);
+      return f;
+    };
+    const keyed = { 'claude-opus-5-5': { effortLevel: 'high' } };
+    record(sessions, { scheduledTaskId: 'scout', cwd: pin('only-top', { effortLevel: 'low' }), model: 'claude-opus-5-6', effort: 'low' });
+    record(sessions, { scheduledTaskId: 'scout', cwd: pin('both', { effortLevel: 'low', modelSettings: keyed }), model: 'claude-opus-5-6', effort: 'low' });
+    assert.equal(kind(run(dir, sessions)).length, 0);
+    record(sessions, { scheduledTaskId: 'scout', cwd: pin('top-differs', { effortLevel: 'low' }), model: 'claude-opus-5-6', effort: 'high' });
+    const hit = kind(run(dir, sessions));
+    assert.equal(hit.length, 1);
+    assert.match(hit[0].detail, /effort high but the folder's effort level says low/);
+  } finally { cleanup(); }
+});
+
+test('four copies of one session record, one without effort, are one run with its effort', async () => {
+  const { scheduledRuns } = await import('../scripts/lib/routine-model-drift.mjs');
+  const { dir, cleanup } = makeFixture();
+  try {
+    const sessions = join(dir, 'sessions');
+    const rec = { sessionId: 'local_abcdefgh-1111', scheduledTaskId: 'scout', model: 'claude-opus-5-5', createdAt: Date.now() - 3600 * 1000 };
+    const put = (acct, body) => write(join(sessions, acct, 'org', `${rec.sessionId}.json`), JSON.stringify(body));
+    put('a1', rec); // the copy read first has no effort
+    for (const a of ['a2', 'a3', 'a4']) put(a, { ...rec, effort: 'low' });
+    // another session sharing the first 8 characters stays its own run
+    write(join(sessions, 'a1', 'org', 'local_abcdefgh-2222.json'), JSON.stringify({ ...rec, sessionId: 'local_abcdefgh-2222', effort: 'low' }));
+    const runs = scheduledRuns(sessions, Date.now(), 24 * 3600 * 1000);
+    assert.deepEqual(runs.map((r) => r.effort), ['low', 'low']);
+  } finally { cleanup(); }
+});
+
 test('no model: line: the task is listed once, then quiet until the set changes', () => {
   const { dir, cleanup } = makeFixture();
   try {
