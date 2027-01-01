@@ -2,8 +2,11 @@
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, writeFileSync, utimesSync } from 'node:fs';
+import { join } from 'node:path';
 import { makeFixture, runHook } from './helpers.mjs';
-import { noteText, recordCompaction, loopNote } from '../scripts/lib/compact-loop.mjs';
+import { telemetryDir } from '../hooks/lib/context.mjs';
+import { noteText, recordCompaction, loopNote, loopStatePath, COMPACTIONS_LOG } from '../scripts/lib/compact-loop.mjs';
 
 const HOOK = 'hooks/checkpoint-trigger.mjs';
 const SID = '87654321-1111-4222-8333-444444444444';
@@ -58,4 +61,19 @@ test('the window is one hour and the quiet time ends', () => {
 
 test('the note never suggests a new session or capping leads', () => {
   assert.doesNotMatch(noteText(3), /fresh|new session|new chat|restart|start over|\/clear|\bcap(s|ped|ping)?\b|fewer leads|limit the (number|leads)/i);
+});
+
+test('a compaction that never finished is not counted, and old state files are pruned', () => {
+  const { cleanup } = makeFixture();
+  try {
+    run('precompact', { session_id: SID, trigger: 'auto' });
+    assert.equal(existsSync(join(telemetryDir(), COMPACTIONS_LOG)), false);
+    const old = loopStatePath('22222222-1111-4222-8333-444444444444');
+    writeFileSync(old, '{}');
+    const past = new Date(Date.now() - 15 * 86400000);
+    utimesSync(old, past, past);
+    run('compact', { session_id: SID, source: 'compact' });
+    assert.equal(existsSync(join(telemetryDir(), COMPACTIONS_LOG)), true);
+    assert.equal(existsSync(old), false);
+  } finally { cleanup(); }
 });

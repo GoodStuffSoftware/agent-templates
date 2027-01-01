@@ -17,7 +17,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readStdin, opt, passthrough, sessionIsSubagent } from './lib/context.mjs';
 import { parseTrigger, readMarker, markerPath, autoPrecompact, writeLastCompact } from '../scripts/lib/checkpoint.mjs';
-import { recordCompaction, loopNote } from '../scripts/lib/compact-loop.mjs';
+import { pendingCompaction, recordPending, loopNote } from '../scripts/lib/compact-loop.mjs';
 
 const REINJECT_DEFAULT = 3000;
 const REINJECT_CEILING = 9000;
@@ -121,6 +121,7 @@ function onCompact(p, checkpoint) {
   let text;
   try { text = checkpoint ? checkpointText(p) : undefined; } catch { /* the note still goes out */ }
   let note;
+  try { recordPending(String(p.session_id || '')); } catch { /* fail open */ }
   try { note = loopNote(String(p.session_id || '')); } catch { /* fail open */ }
   const both = [text, note].filter(Boolean).join('\n\n');
   if (both) emit('SessionStart', both);
@@ -132,7 +133,7 @@ try {
     const ev = eventArg();
     const checkpoint = opt('checkpoint', true);
     if (ev === 'precompact' && !sessionIsSubagent(p)) {
-      try { recordCompaction(String(p.session_id || ''), p.trigger); } catch { /* fail open */ }
+      try { pendingCompaction(String(p.session_id || ''), p.trigger); } catch { /* fail open */ }
     }
     if (ev === 'compact') onCompact(p, checkpoint);
     else if (!checkpoint) { /* nothing else to do */ }
