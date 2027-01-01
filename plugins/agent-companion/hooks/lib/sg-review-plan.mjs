@@ -11,10 +11,36 @@ import { planLegSpawn } from './opus-writer.mjs';
 import { writeLegPair } from './legs.mjs';
 import {
   definitionCarriesProtocol, injectionRung, optedOut, pinnedInjectionRung, reviewerRungFor,
-  selfReviewBriefText, selfReviewConfig,
+  selfReviewBriefText, selfReviewConfig, SELF_REVIEW_HELD_TEXT,
 } from './self-review.mjs';
+import { selfReviewArm } from './holdout.mjs';
+import { tierDetail } from './project-tier.mjs';
+import { declaredRiskOf } from './sg-telemetry.mjs';
+import { isWriterSpawn } from './writer-brief.mjs';
 
 const BUILTIN_AGENT_TYPES = new Set(['', 'general-purpose', 'explore', 'plan', 'claude-code-guide', 'statusline-setup', 'claude']);
+
+// The self-review hold-out (self_review_holdout_rate, default 0 = off): the spawn's arm and, for the held arm, the text to
+// append. null when off or anything fails, so the spawn and its row are exactly as without the feature.
+export function selfReviewHoldout({
+  sid, p, input, brief, declaredType, declaredRole, declaredConsequence, selfReviewExpected, srCfg,
+}) {
+  try {
+    const rate = opt('self_review_holdout_rate', 0);
+    if (!(Number(rate) > 0)) return null;
+    const sr = srCfg || selfReviewConfig();
+    const writer = !!declaredType && sr.types.includes(declaredType) && isWriterSpawn(declaredType, declaredRole)
+      && !['reviewer', 'lookup', 'operate'].includes(declaredRole);
+    let tier = null;
+    try { tier = tierDetail(p?.cwd, { brief: typeof input?.prompt === 'string' ? input.prompt : '' }).tier; } catch { /* unknown tier */ }
+    const res = selfReviewArm({
+      rate, sessionId: sid, toolUseId: p?.tool_use_id, writer, planLeg: writer && planLegSpawn(declaredType, declaredRole, brief),
+      reviewLead: writer && optedOut(brief, sr), type: declaredType, consequence: declaredConsequence,
+      risk: declaredRiskOf(input?.prompt), tier, expected: selfReviewExpected,
+    });
+    return res && { ...res, suffix: res.arm === 'held' ? SELF_REVIEW_HELD_TEXT : '' };
+  } catch { return null; }
+}
 
 export function projectRouteAndSelfReview({
   pin, fromDef, spawnAlias, route, parityYardstick, declaredType, decls, model, updatedInput, input,

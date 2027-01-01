@@ -12,7 +12,7 @@ import { tierDetail } from './project-tier.mjs';
 
 // The RISK: line of a brief (low|mid|high), read like every other declaration (not inside a fence, quote or comment);
 // null when absent, not one of the three, or anything fails.
-function declaredRiskOf(prompt) {
+export function declaredRiskOf(prompt) {
   try {
     const m = declarationValue(briefDeclarations(String(prompt ?? '')), 'RISK', /(low|mid|high)\b/.source);
     return m ? m[1].toLowerCase() : null;
@@ -35,7 +35,7 @@ export function writeSpawnRow({
   routed, writer, writerInferred, selfReviewSpawn, reviewBySubagent, selfReviewExpected, selfReviewInjected,
   pinned, pin, pinModelOverridden, callerRow, callerDeclaredType, consequenceFromCaller,
   silentFixes, fitBeforeFix, gate1Mode, gate1Applicable, gate1Exempt, gate1Action, gate2Fired, gate3Fired,
-  gate4Applicable, gate4Action, fitRoute = null, lookupRouted = false,
+  gate4Applicable, gate4Action, fitRoute = null, lookupRouted = false, srHoldout = null,
 }) {
 
   if (opt('spawn_telemetry', true) && !isCanary) {
@@ -170,6 +170,8 @@ export function writeSpawnRow({
       review_by_subagent: reviewBySubagent, // the broad count: a parity review by a subagent whose row is not positively a review
       self_review_expected: selfReviewExpected, // for a selfReview TYPE: will this writer review itself? null for other types
       self_review_injected: selfReviewInjected, // the protocol was appended to this writer's brief (a ladder rung without it)
+      // The self-review hold-out, only while self_review_holdout_rate is above 0: held | control | excluded:<why>.
+      ...(srHoldout ? { self_review_arm: srHoldout.arm, self_review_rate: srHoldout.rate } : {}),
       // --- Project pins (0.31.13) --------------------------------------------
       project_pinned: pinned,            // a project or user agent whose own definition pins model and/or effort (and project_pins is on): not judged by weight, never rewritten
       pin_scope: pinned ? pin.scope : null,   // project | user
