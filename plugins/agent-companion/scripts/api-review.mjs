@@ -470,7 +470,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
   // 0.35.0: one api-reviews row per API-routed review that ended with a result (the ledger prices plan_equiv_units later). in_tok = input + cache reads + cache writes.
   try {
     const t = r.tokens || {};
-    appendLog('api-reviews.jsonl', { at: new Date().toISOString(), session_id: String(o['session-id'] || ''), route: 'api', model: r.model || o.model, usd: Number.isFinite(Number(r.usd)) ? Number(r.usd) : null, in_tok: (Number(t.input) || 0) + (Number(t.cacheRead) || 0) + (Number(t.cacheWrite) || 0), out_tok: Number(t.output) || 0, risk: o.risk || null, plan_equiv_units: null });
+    appendLog('api-reviews.jsonl', { at: new Date().toISOString(), session_id: String(o['session-id'] || ''), route: 'api', target_tried: fo.tried, target_used: fo.used, model: r.model || o.model, usd: Number.isFinite(Number(r.usd)) ? Number(r.usd) : null, in_tok: (Number(t.input) || 0) + (Number(t.cacheRead) || 0) + (Number(t.cacheWrite) || 0), out_tok: Number(t.output) || 0, risk: o.risk || null, plan_equiv_units: null });
   } catch { /* telemetry never fails a review */ }
   return EXIT_OK;
   }

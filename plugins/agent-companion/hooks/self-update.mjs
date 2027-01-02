@@ -219,6 +219,24 @@ function compareSemver(a, b) {
   return 0;
 }
 
+// One telemetry row per notice shown, on either event and from either copy (`copy`), beside the session-load rows above.
+// `running` and `installed` are this plugin's versions; `notified` is what the notice named. Never changes the hook output.
+function noteNotice(sessionId, cwd, running, entries, rec, staleList) {
+  try {
+    const global = Boolean(process.env.AGENT_COMPANION_GLOBAL_HOOK);
+    const selfName = running ? running.name : 'agent-companion';
+    const entry = entries.get(selfName);
+    appendLog('self-update.jsonl', {
+      at: new Date().toISOString(), session_id: sessionId, project: pathKey(cwd), kind: 'notice', copy: global ? 'global' : 'plugin',
+      running: (global ? rec.loadedVersion : (running && running.version)) || null,
+      installed: (entry && entry.version) || null,
+      self: staleList.some((s) => s.name === selfName),
+      notified: staleList.map((s) => ({ plugin: s.name, installed: s.version })),
+      shown: true,
+    });
+  } catch { /* telemetry never changes the hook */ }
+}
+
 // Tail-read the transcript for the newest `Reloaded: ` marker written by
 // `/reload-plugins`. Only the last TAIL_BYTES are ever read — a positioned
 // read, never the whole file — because a transcript can run into the tens of
@@ -299,7 +317,9 @@ function noteSelfUpdate(p, sessionId, cwd, running, entries, rec, shown) {
       const prev = tailRecords(join(telemetryDir(), 'self-update.jsonl'), { bytes: 262144, filter: (l) => l.includes('"project"') });
       // Look back through this project's rows, newest first, to the last row that ran the installed version: a stale
       // row where the notice was shown, anywhere in that stretch (a resume shows no notice and must not hide it), counts.
-      const mine = prev.filter((r) => r && r.project === project);
+      // A notice row counts only when it was about this plugin running an older version; one about another plugin would end the
+      // stretch early.
+      const mine = prev.filter((r) => r && r.project === project && (r.kind !== 'notice' || (r.self === true && r.running !== r.installed)));
       for (let i = mine.length - 1; i >= 0; i--) {
         const r = mine[i];
         if (r.running === r.installed) break;
@@ -444,6 +464,7 @@ try {
   rec.at = Date.now();
   state[sessionId] = rec;
   writeJson(file, state);
+  noteNotice(sessionId, cwd, running, entries, rec, staleList);
 
   process.stdout.write(JSON.stringify({
     systemMessage: buildMessage(running ? running.name : 'agent-companion', staleList),

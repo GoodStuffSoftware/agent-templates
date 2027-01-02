@@ -655,7 +655,7 @@ The opt-in code graph was removed in 0.36.21 and nothing writes this file any mo
 
 The hooks write rows only while their option is on (`code_store`, `code_index`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). The code graph's own file is retired: see [`code-graph.jsonl`: retired](#code-graphjsonl-retired-03621).
 
-Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows: `""` for the lead, else the subagent id; the CLI rows listed under [who asked and where the answer came from](#who-asked-and-where-the-answer-came-from) carry `agent` too: the worker's id, or `null`; other CLI rows carry none), `feature` (`code_index`) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
+Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows: `""` for the lead, else the subagent id; the CLI rows listed under [who asked and where the answer came from](#who-asked-and-where-the-answer-came-from) carry `agent` too: the worker's id, or `null`; other CLI rows carry none), `feature` (`code_index`, or `code_search_trial` for the [search trial rows](#code-search-trial-rows)) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
 
 | `action` | other fields | meaning |
 |---|---|---|
@@ -670,6 +670,27 @@ Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), 
 | `anchor` | `memory` (a `hashId`), `old`, `new` | a memory anchor was added or its state changed (`fresh`, `changed`, `stale`, `moved`, `missing`, `path-only`). |
 
 Lesson recall was removed in 0.36.27. Its old `recall` rows are ignored.
+
+#### Code search trial rows
+
+Written while `code_search_trial` and `code_index` are on: one row per search for plain code names, with `feature: "code_search_trial"` and `action: "search"`. What counts as a search: [CODE-INDEX.md](CODE-INDEX.md#search-trial). The rows stay on this machine. Failed PowerShell searches are not logged.
+
+| Fields | Meaning |
+|---|---|
+| `ts`, `session_id`, `agent_id`, `agent_type` | join to the transcript; `agent_id` is empty for the lead |
+| `arm`, `arm_key`, `trial_version`, `plugin_version` | the half (`served` or `control`) and the rules it was chosen under |
+| `search_id`, `tool_use_id`, `repeat_of_search_id` | the search, and the earlier call it repeats |
+| `event` | `post`, or `failed` (a Bash call that exited non-zero) |
+| `tool`, `form`, `list`, `query`, `names` | what was searched; `query` is capped at 300 characters |
+| `names_matched` | the names the index knows; one is enough for an answer, and the added text lists only these |
+| `exact_definition` | `true` when a searched name equals (ignoring case) the name of a definition in a place of an unchanged file that the answer holds or would hold, `false` when the lookup ran and none did, `null` when no lookup ran or it did not finish |
+| `eligible`, `in_comparison` | whether the row counts |
+| `index_state`, `index_hits`, `index_paths`, `index_paths_total` | what the index found; up to 20 repo-relative paths |
+| `grep_paths`, `grep_paths_total` | what the search itself found, up to 20 paths |
+| `would_serve`, `would_reason`, `served` | `served` is true only in the served half when there was an answer |
+| `added_chars`, `added_ms`, `lookup_ms` | size of the added text; time for the whole hook and for the lookup |
+
+`would_reason` is `none`, `stale`, `dirty`, `stale_file` (every place found is in a file changed since it was indexed), `no_view`, `no_index`, `no_match`, `error`, `timeout` or `failed_call_no_delivery`. Some rows are logged only, with `eligible: false`, `in_comparison: false`, no `arm` and no lookup: `filters_command_output` (a grep that only filters a command's output), `form:git-grep`, `form:findstr`, `form:select-string`, `count_only` and `files_without_match`.
 
 #### Who asked and where the answer came from
 
@@ -692,7 +713,7 @@ A field that does not apply to a row is left out (a rewritten grep has no wait, 
 
 Example `query` row, a worker's first search in a new worktree that waited 1.2 seconds and was answered from the main checkout's copy: `{"action":"query","agent":"wk-2","folder":"<16 hex>","from":"main-copy","kick":"pending","wait_ms":1204,"wait_why":"limit","kind":"text","scope":"here","hits":1,...,"ms":1290,"source":"cli"}`.
 
-`pass:` reasons on `rewrite` rows, as the code writes them. `kind: "grep-compat"` (`bash-tail.mjs`): `findstr` and `git-<subcommand>` (`git-grep`), `parse` (the command is not a simple grep or rg line the index can answer), `pattern` (the pattern is not a whole word or fixed string), `logs-config` (an operand is a log, config or lock file, or a `logs` or `.env` folder), `no-repo` (no git root, or the repo is not listed in `code_index_projects`), `no-index`, `not-indexed`, `stale` (the repo's HEAD moved since the last sync), `dirty` (files edited since the last sync), `shadow-disabled` (two shadow mismatches in 24 hours switched rewrites off for that repo). `kind: "read-narrow"` (`read-cap.mjs`): `no-index`, `not-indexed`, `symbol-not-in-file` (the symbol searched for is not defined in the file being read). `kind: "grep-context"` (`subagent-context.mjs`): `no-definition`.
+`pass:` reasons on `rewrite` rows, as the code writes them. `kind: "grep-context"` (`subagent-context.mjs`): `no-definition`, and `trial` (the [search trial](#code-search-trial-rows) counts this search, so no note is added). `kind: "grep-compat"` (`bash-tail.mjs`): `findstr` and `git-<subcommand>` (`git-grep`), `parse` (the command is not a simple grep or rg line the index can answer), `pattern` (the pattern is not a whole word or fixed string), `logs-config` (an operand is a log, config or lock file, or a `logs` or `.env` folder), `no-repo` (no git root, or the repo is not listed in `code_index_projects`), `no-index`, `not-indexed`, `stale` (the repo's HEAD moved since the last sync), `dirty` (files edited since the last sync), `shadow-disabled` (two shadow mismatches in 24 hours switched rewrites off for that repo). `kind: "read-narrow"` (`read-cap.mjs`): `no-index`, `not-indexed`, `symbol-not-in-file` (the symbol searched for is not defined in the file being read).
 
 Two further pass reasons are decided when the rewritten command runs, so they appear as the `reason` of a `fallback-exec` row, not as a `rewrite` outcome: `pass:unindexed-in-scope` (a file in the grep's scope is not in the index) and `pass:tokenizer-old` (the store was built by an older tokenizer). The other `fallback-exec` reasons are `no index`, `not in an indexed view`, `index partial` (the view's build or catch-up is unfinished), `not handled: <why>` and `error: <message>`.
 
@@ -1169,6 +1190,7 @@ Written by `scripts/api-review.mjs`, one row per review, beside the `source: api
 |---|---|---|
 | `session_id` | string | the session that asked |
 | `route` | string | `api` |
+| `target_tried`, `target_used` | string | names of the API organisation tried first and the one that ran (never a key); they differ after a failover |
 | `model` | string | model the review ran on |
 | `usd` | number | cost in dollars (reported beside the saving, not netted) |
 | `in_tok`, `out_tok` | number | input and output tokens |
@@ -1204,7 +1226,7 @@ The benefit is the rows with `kind` other than `none`.
 
 #### `self-update.jsonl`: the stale-copy check
 
-Written by `hooks/self-update.mjs` at session start.
+Written by `hooks/self-update.mjs`: a session-load row at session start, and a notice row each time the stale-copy notice is shown (at session start or on a prompt).
 
 | field | type | meaning |
 |---|---|---|
@@ -1214,6 +1236,15 @@ Written by `hooks/self-update.mjs` at session start.
 | `installed` | string | the newest installed version |
 | `shown` | boolean | whether the stale-copy notice was shown |
 | `recovered` | boolean | true when a `shown: true` stale row comes before the project's last row where `running` equals `installed`; the lookback survives a resume row |
+
+Notice rows have `at`, `session_id`, `project`, `running`, `installed` and `shown` (always true) as above, plus these. `running` and `installed` are this plugin's versions. A notice shown at session start has a load row too, so filter on `kind` when counting session checks.
+
+| field | type | meaning |
+|---|---|---|
+| `kind` | string | `notice`; load rows have no `kind` |
+| `copy` | `plugin` \| `global` | which copy showed the notice |
+| `self` | boolean | whether the notice named this plugin |
+| `notified` | array | `{plugin, installed}` for each plugin the notice named |
 
 #### `artifact-watch.jsonl`: follow-up rows
 
@@ -1369,9 +1400,17 @@ A small share of sessions run with one feature stepped down one level from its e
 
 A session is ELIGIBLE for a listed feature when the step-down value differs from the base (the effective value without a holdout; a base already off has nothing lower) and the base comes from the default or the feature is listed in `holdout_override_explicit` (default empty; listing it is your consent). An explicitly empty setting counts as unset, so as default. Ineligible sessions get no row and no override. The model is never told it is held out.
 
-At SessionStart, once per session and eligible feature, one row is appended: `{v:2, rev, at, session_id, project, feature, arm, base, mode}`. `base` is the effective value without a holdout, `mode` the value the session runs with. `arm` is `holdout` when the hash is below `holdout_rate` (the override applies, `mode` is the step-down) and `control` otherwise (`mode` equals `base`), so the ledger compares exactly the eligible sessions. `rev` is 2 on rows written by hooks that read the session id before they ask for their option. `git_brief` and `struggle_detector` did not until then, so their held-out sessions were never held back; the ledger leaves out every row of those two features without `rev` 2 (both arms) and says how many.
+At SessionStart, once per session and eligible feature, one row is appended: `{v:2, rev, at, session_id, project, feature, arm, base, mode, rate, features, persisted}`. `rate` is the `holdout_rate` in force, `features` the feature names listed in `holdout_features` (only names the registry knows), and `persisted` is false when the saved configuration alone (the settings home and the settings files) would give other settings, as with an environment or project override; older rows have none of the three. `base` is the effective value without a holdout, `mode` the value the session runs with. `arm` is `holdout` when the hash is below `holdout_rate` (the override applies, `mode` is the step-down) and `control` otherwise (`mode` equals `base`), so the ledger compares exactly the eligible sessions. `rev` is 2 on rows written by hooks that read the session id before they ask for their option. `git_brief` and `struggle_detector` did not until then, so their held-out sessions were never held back; the ledger leaves out every row of those two features without `rev` 2 (both arms) and says how many.
 
 What the ledger counts of a session. The row's `at` is the moment the session was put in its arm: the first row ever for that feature and session, even when a resume row falls inside the window and the first one does not. A session counts from `at` if it began then (its first call ever is not earlier than `at`, give or take two minutes; again the first call of the whole transcript, not the first inside the window). A session that was already running carries the feature's rules in its context, in the held-out arm too, so it counts only from its first compaction after `at`, the main session and its workers alike. Usage, corrections, denies, outcome counters and review rows before that moment are dropped. A session with no such moment (running, never compacted since; no transcript; no activity after the moment) is left out, and each trial lists how many were left out and why (`left_out` in the ledger, and in the status reason). The ledger reads a session's holdout rows only when it has one inside the window, plus its first row ever.
+
+A change of the hold-out settings cuts a session. The side is worked out on every hook call, so changing `holdout_rate` or `holdout_features` can move a running session while its first row keeps the old side. A session keeps the side of its first row and counts only up to the first change after it, whether or not its own side changed; nothing after that goes to either group. A session that would only start counting later is left out. The settings journal records only a digest of all options, so the ledger dates changes from the hold-out rows:
+
+- rows that record their settings: the first row that shows different ones. Rows that match the saved configuration are compared with each other across projects. Rows that do not (`persisted` false) are compared only within their project, and a change there cuts only that project's such sessions.
+- a session whose side differs between two of its rows (such changes within ten minutes count as one).
+- older rows without settings that the next recorded saved settings, or the saved configuration when the ledger runs, contradict (the side at that rate is the other one, or the feature is no longer listed): just after the last such row.
+
+The saved configuration is read only for a window that ends at the present, and never from the ledger's own environment. A feature the registry no longer holds out never counts as removed from the list. A project that switches from the saved settings to an override of its own is not dated from its rows.
 
 Both groups need the minimum. Only sessions from projects that have sessions in both groups count (the interval uses no others), and the held-out group and the normal group each need 30 of them (`paired` in the ledger holds the two counts). A trial decided by a rate, such as review fixes per review, counts the reviewed sessions of projects that have reviewed sessions in both groups; the minimum, the reason, the status line, the page and the interval all use that one set, and so does its count of sessions with an event (at least 5 are needed). Below that the status is `unproven`, as for too few held-out sessions, and the reason shows both counts (`30 held-out and 2 normal sessions, 30 of each needed`). Without this, 30 held-out sessions against 2 normal ones, with no real effect, read "loses" 9% of the time and "wins" 24% of the time.
 

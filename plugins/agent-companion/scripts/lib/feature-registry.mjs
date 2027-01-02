@@ -135,6 +135,9 @@ export const REGISTRY = [
   { id: 'code_index', class: T, holdout: { mode: 'off', shippedOff: true },
     options: ['code_index', 'code_index_projects', 'code_index_budget_tokens', 'code_index_read_narrow'], hooks: [], guards: [], cost: 'inject',
     saving: hold('discovery tokens per session, held-out vs control'), benefit: null },
+  // 0.36.32 trial, off by default (ADR 0017): it splits the searches into halves itself, so it has no holdout.
+  { id: 'code_search_trial', class: T, options: ['code_search_trial'], hooks: ['code-search-trial.mjs'], guards: [], cost: 'inject',
+    saving: null, benefit: obs('files opened and searches repeated after a search, served half against control half (telemetry/code-index.jsonl)') },
   // 0.36.0: the docs standard (skill, docs-check workflow, markdownlint config). A repo-level standard with no option or hook;
   // the metric is the docs-check workflow's findings per docs-touching PR, which should trend down as the standard is followed.
   { id: 'docs_standard', class: T, options: [], hooks: [], guards: [], cost: 'none', saving: null, benefit: obs('docs-check findings per docs-touching PR, trending down') },

@@ -17,7 +17,10 @@ function writeInstalled(dir, version) {
 }
 const start = (dir, sid, source, cwd = dir, env = {}, extra = {}) =>
   runHook('hooks/self-update.mjs', { hook_event_name: 'SessionStart', session_id: sid, cwd, source, ...extra }, { env: { CLAUDE_PID: `p-${sid}`, ...env } });
-const rowsOf = (fx) => {
+// Session-load rows only. A notice shown also writes its own row (kind: 'notice'), read by noticesOf.
+const rowsOf = (fx) => allRows(fx).filter((r) => r.kind !== 'notice');
+const noticesOf = (fx) => allRows(fx).filter((r) => r.kind === 'notice');
+const allRows = (fx) => {
   const f = join(fx.stateDir, 'telemetry', 'self-update.jsonl');
   return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 };
@@ -36,6 +39,7 @@ test('self-update telemetry: a stale start writes shown:true; the next start on 
     assert.equal(rows[0].shown, true);
     assert.equal(rows[0].recovered, false);
     assert.ok(rows[0].at && rows[0].project);
+    assert.equal(noticesOf(fx).length, 1, 'one notice row beside the load row');
 
     writeInstalled(fx.dir, RUNNING);
     const b = start(fx.dir, 'sb', 'startup');
@@ -48,6 +52,7 @@ test('self-update telemetry: a stale start writes shown:true; the next start on 
     rows = rowsOf(fx);
     assert.equal(rows.length, 3);
     assert.equal(rows[2].recovered, false, 'the previous row no longer shows a stale session');
+    assert.equal(noticesOf(fx).length, 1, 'current starts write no notice row');
   } finally { fx.cleanup(); }
 });
 
@@ -63,6 +68,7 @@ test('self-update telemetry: recovery is per project; other projects stay recove
     const rows = rowsOf(fx);
     assert.equal(rows.length, 2);
     assert.equal(rows[1].recovered, false);
+    assert.deepEqual(noticesOf(fx).map((r) => r.session_id), ['sa']);
   } finally { fx.cleanup(); }
 });
 
@@ -148,6 +154,7 @@ test('self-update telemetry: global mode with a stale plugin copy marks the row 
     assert.equal(rows.length, 2);
     assert.deepEqual([rows[0].running, rows[0].installed, rows[0].shown], [RUNNING, '99.0.0', true]);
     assert.deepEqual([rows[1].running, rows[1].shown, rows[1].recovered], [RUNNING, false, true]);
+    assert.deepEqual(noticesOf(fx).map((r) => [r.session_id, r.copy]), [['sa', 'global']]);
   } finally { fx.cleanup(); }
 });
 

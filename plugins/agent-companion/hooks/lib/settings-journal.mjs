@@ -28,7 +28,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, openSync, readSync, closeSync, fstatSync, statSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { stateRootPath, settingsHomePath, claudeDir, pluginName, pluginVersion, TELEMETRY_SCHEMA, isFixtureSession, sessionHoldouts, telemetryDir, tailRecords, appendLog } from './context.mjs';
+import { stateRootPath, settingsHomePath, claudeDir, pluginName, pluginVersion, TELEMETRY_SCHEMA, isFixtureSession, sessionHoldouts, holdoutSettingsRecord, telemetryDir, tailRecords, appendLog } from './context.mjs';
 import { projectOf } from './project-tier.mjs';
 
 export const JOURNAL_FILE = 'settings-changes.jsonl';
@@ -253,9 +253,10 @@ export function recordHoldouts(p) {
     const project = (typeof p.cwd === 'string' && p.cwd ? projectOf(p.cwd) : null) || null;
     const at = new Date().toISOString();
     const rows = [];
+    const settings = holdoutSettingsRecord(); // the settings this side was worked out under (scripts/lib/holdout-changes.mjs)
     for (const { feature, arm, base, mode } of held) {
       if (done.has(feature)) continue;
-      const row = { v: 2, rev: HOLDOUT_ROW_REV, at, session_id: sid, project, feature, arm, base, mode };
+      const row = { v: 2, rev: HOLDOUT_ROW_REV, at, session_id: sid, project, feature, arm, base, mode, ...settings };
       appendLog('holdout.jsonl', row);
       rows.push(row);
     }

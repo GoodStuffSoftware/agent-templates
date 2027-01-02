@@ -200,6 +200,39 @@ test('self-update: the lookback stops at the last row that ran the installed ver
   } finally { fx.cleanup(); }
 });
 
+test('self-update: each notice shown writes one row naming the copy and both versions', () => {
+  const fx = makeFixture();
+  try {
+    writeInstalled(fx.dir, '99.0.0');
+    startSession(fx, 'sn');
+    const notices = () => tel(fx, 'self-update.jsonl').filter((r) => r.kind === 'notice');
+    assert.equal(tel(fx, 'self-update.jsonl').length, 2, 'the session-load row and the notice row');
+    assert.equal(notices().length, 1);
+    const [n] = notices();
+    assert.equal(n.session_id, 'sn');
+    assert.equal(n.project, pathKey(fx.dir));
+    assert.equal(n.copy, 'plugin');
+    assert.equal(n.running, RUNNING);
+    assert.equal(n.installed, '99.0.0');
+    assert.equal(n.self, true);
+    assert.deepEqual(n.notified, [{ plugin: 'agent-companion', installed: '99.0.0' }]);
+    assert.equal(n.shown, true);
+    runHook('hooks/self-update.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 'sn', cwd: fx.dir }, { env: { CLAUDE_PID: 'p-sn' } });
+    assert.equal(notices().length, 1, 'no second notice, no second row');
+  } finally { fx.cleanup(); }
+});
+
+test('self-update: a notice about another plugin does not end the recovered lookback', () => {
+  const fx = makeFixture();
+  try {
+    writeInstalled(fx.dir, RUNNING);
+    const other = { ...stale(fx, true), kind: 'notice', self: false, running: RUNNING, installed: RUNNING };
+    seedRows(fx, [stale(fx, true), other]);
+    startSession(fx, 'sb');
+    assert.equal(tel(fx, 'self-update.jsonl').pop().recovered, true);
+  } finally { fx.cleanup(); }
+});
+
 // --- read-cap ------------------------------------------------------------------------------------------------------
 
 test('read-cap: the hook does not import read-dedupe, and its path_hash still equals read-dedupe\'s', () => {

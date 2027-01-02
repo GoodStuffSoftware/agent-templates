@@ -2,6 +2,19 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.32 — 2027-01-02
+
+### Added
+
+- **Code search trial, off by default.** With `code_search_trial` and the code index on, half of searches for plain code names get the index's file and line for each name added next to the normal results, so the two halves can be compared.
+
+### Changed
+
+- **Changing the hold-out settings no longer mixes the two groups.** If you change the share of held-out sessions or the list of features, the usage report now counts each session already assigned only up to that change.
+- **Stale-copy notices are now recorded.** Each time agent-companion tells you to reload plugins, it logs which copy said so, the version the session was running and the version installed.
+- **API reviews now record which organisation ran them.** Each cost record names the organisation tried first and the one that ran the review, including after a failover, and never a key.
+- **A worker running low on room writes your report file first.** When its brief names an output file, the notice now asks for that file before the hand-off notes.
+
 ## 0.36.31 — 2027-01-02
 
 ### Fixed

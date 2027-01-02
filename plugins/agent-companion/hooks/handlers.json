@@ -662,6 +662,18 @@
     "timeout": 5
   },
   {
+    "id": "posttooluse.code-search-trial",
+    "event": "PostToolUse",
+    "matcher": "^(Grep|Bash|PowerShell)$",
+    "commandFilter": "grep|\\brg\\b|findstr|select-string|\\bsls\\b",
+    "args": [
+      "code-search-trial.mjs",
+      "--event",
+      "post"
+    ],
+    "timeout": 3
+  },
+  {
     "id": "posttoolusefailure.bash-exit",
     "event": "PostToolUseFailure",
     "matcher": "^Bash$",

@@ -62,6 +62,15 @@ export async function grepContext(p) {
     const t0 = Date.now();
     const root = h.findRoot(p.cwd || process.cwd());
     if (!root) return '';
+    // Code search trial (ADR 0017): a search it counts gets no note here, so the control half gets no index text.
+    if (opt('code_search_trial', false) === true) {
+      const t = await import('./lib/code-search-trial.mjs');
+      if (!t.eligibleGrep(p.tool_input, root, { cwd: p.cwd || process.cwd() }).skip) {
+        try { h.noteNamedSymbol(String(p.session_id ?? ''), String(p.agent_id ?? ''), m[1]); } catch { /* ignore */ }
+        h.logRow('code_index', 'rewrite', p, { tool: 'Grep', kind: 'grep-context', outcome: 'pass:trial', ms: Date.now() - t0 });
+        return '';
+      }
+    }
     const r = await h.loadRepos();
     const db = await h.openIndexRo();
     if (!db) return '';

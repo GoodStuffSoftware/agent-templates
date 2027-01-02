@@ -249,7 +249,8 @@ test('SessionStart writes one v:2 row per eligible feature per session, injects 
       assert.equal(r.v, 2);
       assert.equal(r.feature, 'delegation_guard');
       assert.ok(Number.isFinite(Date.parse(r.at)));
-      assert.deepEqual(Object.keys(r).sort(), ['arm', 'at', 'base', 'feature', 'mode', 'project', 'rev', 'session_id', 'v']); // rev: the revision stamp of the hook that applied the arm
+      assert.deepEqual(Object.keys(r).sort(), ['arm', 'at', 'base', 'feature', 'features', 'mode', 'persisted', 'project', 'rate', 'rev', 'session_id', 'v']); // rev: the revision stamp of the hook that applied the arm; rate, features, persisted: the hold-out settings in force
+      assert.deepEqual([r.rate, r.features, r.persisted], [0.5, ['delegation_guard'], false], 'set by the environment alone: not the saved configuration');
     }
     // A subagent's start (same session) writes nothing more; rate 0 writes nothing; an explicit setting without
     // consent writes nothing.
@@ -257,6 +258,11 @@ test('SessionStart writes one v:2 row per eligible feature per session, injects 
     runHook('hooks/settings-journal.mjs', { ...payload, session_id: 'synthetic-session-zero' }, { env: { ...env, CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE: '0' } });
     runHook('hooks/settings-journal.mjs', { ...payload, session_id: 'synthetic-session-explicit' }, { env: { ...env, CLAUDE_PLUGIN_OPTION_DELEGATION_GUARD: 'block' } });
     assert.equal(readJsonl(file).length, 2);
+    // The saved configuration gives the same settings: persisted. A listed name the registry does not know is not recorded.
+    writeHome({ holdout_rate: 0.5, holdout_features: 'delegation_guard,made_up_name' });
+    runHook('hooks/settings-journal.mjs', { ...payload, session_id: 'synthetic-session-saved' }, { env });
+    const last = readJsonl(file).at(-1);
+    assert.deepEqual([last.session_id, last.features, last.persisted], ['synthetic-session-saved', ['delegation_guard'], true]);
   } finally { done(); }
 });
 

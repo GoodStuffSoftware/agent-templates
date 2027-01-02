@@ -49,7 +49,8 @@ const EXACT_FILES = 3; // files called like a one-word query that go first
 const CREATORS_CHECKED = 40; // text hits read to find the line that declares a one-word query
 const CREATORS_SHOWN = 2; // declaring files that go first
 const GREP_VIEWS = 3; // folders searched at most by the git grep that finds a declaring line behind many text hits
-const GREP_MS = 1500; // time limit of that git grep, all folders together
+const GREP_MS = 1500; // time limit of one such git grep
+const GREP_NEXT_MS = 750; // a further folder is searched only when less than this has passed: all folders together stay under 2250 ms
 const GREP_BYTES = 4 << 20; // output read from one such git grep
 export const NEXT_STEP = 'search for one name (function, class, file or exact string)';
 
@@ -558,19 +559,18 @@ function declaredIn(hits, q) {
  */
 function declaredByGrep(db, q, ctx) {
   const re = declarationRe(q);
-  if (!re || !ctx.views.length || ctx.views.length > GREP_VIEWS) return [];
+  if (!re || !ctx.gitGrep || !ctx.views.length || ctx.views.length > GREP_VIEWS) return [];
   const globs = ['c', 'cc', 'cpp', 'cs', 'go', 'h', 'hpp', 'java', 'js', 'jsx', 'kt', 'mjs', 'cjs', 'mts', 'cts', 'ps1', 'py', 'rs', 'sh', 'ts', 'tsx', 'vue'].map((e) => `*.${e}`);
   const t0 = Date.now();
   const stmt = db.prepare(`SELECT vf.content_id, vf.path, vf.mtime_ms, vf.size FROM view_file vf${ctx.lang ? ' JOIN content c ON c.content_id = vf.content_id' : ''}
     WHERE vf.view_id = ? AND vf.path = ?${ctx.pf.sql}${ctx.lang ? ' AND c.lang = ?' : ''}`);
   const out = [];
   for (const v of ctx.views) {
-    const left = GREP_MS - (Date.now() - t0);
-    if (left <= 0) break;
+    if (Date.now() - t0 >= GREP_NEXT_MS) break;
     let g;
     try {
       g = spawnSync(ctx.git[0], [...ctx.git.slice(1), '-C', v.path, '-c', 'core.quotepath=false', 'grep', '-n', '-I', '-F', ...(q.includes('$') ? [] : ['-w']), '--untracked', '-e', q, '--', ...globs],
-        { encoding: 'utf8', windowsHide: true, timeout: left, maxBuffer: GREP_BYTES, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+        { encoding: 'utf8', windowsHide: true, timeout: GREP_MS, maxBuffer: GREP_BYTES, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
     } catch { return []; }
     if (g.error || (g.status !== 0 && g.status !== 1)) continue;
     const seen = new Set();
@@ -819,7 +819,8 @@ function hasDirectHit(q, kind, defs, all, ambiguous) {
  *   hits[] (one page), total, offset, limit, has_more, cursor, snapshotChanged,
  *   ambiguous: {name,count,candidates[]}|null, empty, fallback, transcriptsUnavailable
  * }
- * opts: {kind='any', scope='here', cwd, lang, path, limit=20, cursor, snippets=true, lessons=true, currentHead(view)->head}
+ * opts: {kind='any', scope='here', cwd, lang, path, limit=20, cursor, snippets=true, lessons=true, gitGrep=true, currentHead(view)->head}
+ * gitGrep: false skips the one `git grep` that finds a declaring line behind many text hits (a hook with a time limit).
  * `any` = definitions, then full-text/file/memory hits for files not already shown; transcripts only via kind 'transcript'.
  */
 export function search(db, query, opts = {}) {
@@ -854,6 +855,7 @@ export function search(db, query, opts = {}) {
     views: sc.views, viewIds: sc.views.map((v) => v.view_id), byId: memberOf(sc.views), current: sc.current,
     pf: pathFilter(opts, sc.current), lang: opts.lang || null, scopeName,
     git: Array.isArray(opts.git) && opts.git.length ? opts.git : ['git'], // the command (and leading arguments) of the one git search; tests replace it
+    gitGrep: opts.gitGrep !== false,
   };
   res.note = sc.note;
   res.header = indexHeader(sc, opts);

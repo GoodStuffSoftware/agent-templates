@@ -122,6 +122,24 @@ test("parity: decodeProjectDir, exactNameKey, isUnsafeDevRoot agree", () => {
   }
 });
 
+test("parity: the harness worktrees folder name is never a derived project name", () => {
+  const dev = tmp("harness");
+  for (const d of ["work" + "trees", "zorbl-internal"]) mkdirSync(join(dev, d));
+  const projects = tmp("harness-projects");
+  // a dev-root worktrees folder, its own project-dir entry, and a session run inside a .claude worktree
+  for (const tail of [["dev", "work" + "trees"], ["dev", "work" + "trees-one"], ["dev", "work" + "trees-two"], ["dev", "plimsk--claude-work" + "trees-x"]]) {
+    mkdirSync(join(projects, ["C-", U, "qzhandle", ...tail].join("-")));
+  }
+  for (const [name, m] of COPIES) {
+    const t = m.deriveTokens({ devRoots: [dev], claudeProjectsDir: projects, users: ["qzhandle"] });
+    const lower = t.names.map((n) => n.toLowerCase());
+    assert.ok(lower.includes("zorbl-internal") && lower.includes("plimsk"), name + ": " + JSON.stringify(t.names));
+    assert.ok(!lower.some((n) => n === "work" + "trees" || n === "work" + "tree"), name + ": " + JSON.stringify(t.names));
+    const hits = hitsOf(m, "the .claude/work" + "trees folder and zorbl-internal", t).filter((h) => h.label === "derived-project-name");
+    assert.deepEqual(hits.map((h) => h.token), ["zorbl-internal"], name);
+  }
+});
+
 // --- the same second-review regressions, asserted on BOTH copies ----------
 
 const hitsOf = (m, text, tokens, extra = {}) => m.scanText(text, { rel: "x.md", derived: m.compileDerived(tokens), noSha: true, ...extra }).hits;
