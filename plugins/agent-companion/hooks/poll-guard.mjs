@@ -31,6 +31,7 @@ import { envDumpGuard } from './lib/env-dump-guard.mjs';
 import { pushDeleteGuard } from './lib/push-delete-guard.mjs';
 import { claimOnce, readStamp, writeStamp } from './lib/subagent-context.mjs';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { busyLoopMode, waitLoopDeny } from './lib/busy-loop.mjs';
 import { loopDenyReason } from './lib/loop-alternatives.mjs';
 import {
@@ -233,6 +234,9 @@ try {
 
   if (!POLL_TOOLS.includes(toolName) || isReviewerSession()) passthrough(); // the poll guard is lead doctrine: off in a reviewer session
   const input = p.tool_input || {};
+  // A short hash of the Monitor command (never its text): rows with the same hash show that a warned loop was armed again.
+  const monitorHash = toolName === 'Monitor' && typeof input.command === 'string'
+    ? createHash('sha1').update(input.command).digest('hex').slice(0, 16) : null;
   // 0.36.6: Monitor with a loop that re-checks (until / while / for (;;)) is a watcher: refused, with the one alternative that fits
   // what it waits on. A stream (`tail -f x | grep ...`, `... | while read`) is not a loop that re-checks and passes. Option
   // poll_guard_busy_loop: deny (the default) | warn (note only) | off. Logged in denials.jsonl under this guard, outcome deny.
@@ -244,10 +248,10 @@ try {
     if (wd) {
       const reason = loopDenyReason(wd.kind, process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), { tool: 'Monitor', worker: callerIsSubagent(p) });
       if (bmode === 'warn') {
-        try { recordDenial('poll-guard', p, `monitor-loop ${wd.kind}: Monitor`, 'warn', { rule: `monitor-loop-${wd.kind}` }); } catch { /* telemetry never blocks */ }
+        try { recordDenial('poll-guard', p, `monitor-loop ${wd.kind}: Monitor`, 'warn', { rule: `monitor-loop-${wd.kind}`, monitor_hash: monitorHash }); } catch { /* telemetry never blocks */ }
         hint(reason);
       }
-      try { recordDenial('poll-guard', p, `monitor-loop ${wd.kind}: Monitor`, 'deny', { rule: `monitor-loop-${wd.kind}` }); } catch { /* telemetry never blocks */ }
+      try { recordDenial('poll-guard', p, `monitor-loop ${wd.kind}: Monitor`, 'deny', { rule: `monitor-loop-${wd.kind}`, monitor_hash: monitorHash }); } catch { /* telemetry never blocks */ }
       deny(reason);
     }
   }
@@ -280,7 +284,7 @@ try {
 
   if (result) {
     // Count the fire in denials.jsonl like the other guards (outcome warn: advice, the call runs).
-    try { recordDenial('poll-guard', p, `${result.kind || 'poll'}: ${toolName}`, 'warn', { rule: result.kind || 'poll' }); } catch { /* telemetry never blocks */ }
+    try { recordDenial('poll-guard', p, `${result.kind || 'poll'}: ${toolName}`, 'warn', { rule: result.kind || 'poll', monitor_hash: monitorHash }); } catch { /* telemetry never blocks */ }
     hint(result.hint);
   }
 } catch {
