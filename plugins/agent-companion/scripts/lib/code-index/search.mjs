@@ -49,7 +49,8 @@ const EXACT_FILES = 3; // files called like a one-word query that go first
 const CREATORS_CHECKED = 40; // text hits read to find the line that declares a one-word query
 const CREATORS_SHOWN = 2; // declaring files that go first
 const GREP_VIEWS = 3; // folders searched at most by the git grep that finds a declaring line behind many text hits
-const GREP_MS = 1500; // time limit of that git grep, all folders together
+const GREP_MS = 1500; // time limit of one such git grep
+const GREP_NEXT_MS = 750; // a further folder is searched only when less than this has passed: all folders together stay under 2250 ms
 const GREP_BYTES = 4 << 20; // output read from one such git grep
 export const NEXT_STEP = 'search for one name (function, class, file or exact string)';
 
@@ -565,12 +566,11 @@ function declaredByGrep(db, q, ctx) {
     WHERE vf.view_id = ? AND vf.path = ?${ctx.pf.sql}${ctx.lang ? ' AND c.lang = ?' : ''}`);
   const out = [];
   for (const v of ctx.views) {
-    const left = GREP_MS - (Date.now() - t0);
-    if (left <= 0) break;
+    if (Date.now() - t0 >= GREP_NEXT_MS) break;
     let g;
     try {
       g = spawnSync(ctx.git[0], [...ctx.git.slice(1), '-C', v.path, '-c', 'core.quotepath=false', 'grep', '-n', '-I', '-F', ...(q.includes('$') ? [] : ['-w']), '--untracked', '-e', q, '--', ...globs],
-        { encoding: 'utf8', windowsHide: true, timeout: left, maxBuffer: GREP_BYTES, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+        { encoding: 'utf8', windowsHide: true, timeout: GREP_MS, maxBuffer: GREP_BYTES, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
     } catch { return []; }
     if (g.error || (g.status !== 0 && g.status !== 1)) continue;
     const seen = new Set();

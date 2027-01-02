@@ -36,7 +36,7 @@ ADR 0011 holds hooks to a 30 ms target. A lookup can take longer, so this trial 
 - every lookup row records the time spent (`added_ms`, `lookup_ms`).
 
 The trial's lookup skips the one `git grep` that `code-index.mjs search` can run for a declaring line: it is
-synchronous, can take up to 1.5 s, and the cap cannot stop it. On 50 names from this repo, 49 got an answer both with
+synchronous, can take up to 1.5 s per folder (2.25 s over all folders), and the cap cannot stop it. On 50 names from this repo, 49 got an answer both with
 and without it, with the same text.
 
 Measured on one Windows machine, on this repo, before the check for changed files (one file read of size and time per
