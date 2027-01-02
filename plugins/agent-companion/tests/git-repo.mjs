@@ -9,6 +9,8 @@ const empty = join(mkdtempSync(join(tmpdir(), `ac-test-${process.pid}-gitcfg-`))
 writeFileSync(empty, '');
 process.env.GIT_CONFIG_GLOBAL = empty;
 process.env.GIT_CONFIG_NOSYSTEM = '1';
+// A loaded runner can take longer than the hook's own git limits; hook children inherit this.
+process.env.AC_GIT_SCOPE_TIMEOUT_MS = '60000';
 const made = [join(empty, '..')];
 process.on('exit', () => { for (const d of made) { try { rmSync(d, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } } });
 

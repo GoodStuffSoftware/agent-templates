@@ -6,12 +6,26 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import * as path from 'node:path';
 
+// One git call gets GIT_MS and all calls for one command share TOTAL_MS. The total stays under the hook handler's timeout (5 s in
+// handlers.json): a handler stopped there gives no verdict and the command would run. AC_GIT_SCOPE_TIMEOUT_MS replaces both, so that
+// tests on a loaded runner do not time out.
 const GIT_MS = 3000;
+const TOTAL_MS = 3500;
 
-function git(cwd, args) {
+function gitRunner() {
+  const set = Number(process.env.AC_GIT_SCOPE_TIMEOUT_MS);
+  const each = set > 0 ? set : GIT_MS;
+  const end = Date.now() + (set > 0 ? set : TOTAL_MS);
+  return (cwd, args) => {
+    const left = end - Date.now();
+    return left >= 1 ? git(cwd, args, Math.min(each, Math.ceil(left))) : { status: null, stdout: '' };
+  };
+}
+
+function git(cwd, args, timeout) {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' };
   for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE']) delete env[k];
-  return spawnSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true, timeout: GIT_MS, killSignal: 'SIGKILL' });
+  return spawnSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true, timeout, killSignal: 'SIGKILL' });
 }
 
 // A drive or UNC working folder is read with Windows path rules, whatever the host says.
@@ -70,9 +84,10 @@ export function createScope(cwd) {
   const { canon, physical, within } = fsPaths(P);
   const own = cwd && P.isAbsolute(cwd) ? canon(cwd) : null;
   const repos = new Map();
+  const run = gitRunner();
   const repo = (dir) => {
     if (!repos.has(dir)) {
-      const r = git(existing(dir, P), ['rev-parse', '--show-toplevel', '--git-common-dir']);
+      const r = run(existing(dir, P), ['rev-parse', '--show-toplevel', '--git-common-dir']);
       const [top, common] = r.status === 0 ? r.stdout.split(/\r?\n/) : [];
       repos.set(dir, top && common ? { top: canon(top), common: canon(P.resolve(existing(dir, P), common)) } : null);
     }
@@ -107,7 +122,7 @@ export function createScope(cwd) {
     },
     // Why this push may not run in `dir`, or null. `ref` is the branch, HEAD, HEAD:<branch> or undefined.
     push(dir, remote, ref) {
-      const info = pushInfo(dir, P);
+      const info = pushInfo(dir, P, run);
       if (info === undefined) return 'the repository the push would run in cannot be read';
       const names = new Set(['main', 'master', 'head', ...(info ? info.protected : [])]);
       const refusedName = (dst) => {
@@ -138,7 +153,7 @@ export function createScope(cwd) {
 }
 
 // null: no repository there. undefined: there is one and it cannot be read.
-function pushInfo(dir, P) {
+function pushInfo(dir, P, git) {
   if (!hasDotGit(dir, P)) return null;
   const at = existing(dir, P);
   const list = git(at, ['config', '--list', '-z']);

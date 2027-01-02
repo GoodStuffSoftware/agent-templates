@@ -125,3 +125,14 @@ test('without a working folder, cd, -C and an implicit push are refused and a na
   refuse(null, /not allowed/, 'git push origin main', 'git push origin HEAD:master');
   pass(null, 'git push origin feat/x', 'git status', 'git add -A');
 });
+
+test('git that does not answer in time refuses the push', () => {
+  const s = scene();
+  const saved = process.env.AC_GIT_SCOPE_TIMEOUT_MS;
+  process.env.AC_GIT_SCOPE_TIMEOUT_MS = '1';
+  try {
+    refuse(s.repo, /cannot be read/, 'git push origin feat/x');
+  } finally {
+    process.env.AC_GIT_SCOPE_TIMEOUT_MS = saved;
+  }
+});
