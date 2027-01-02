@@ -51,7 +51,7 @@ import { makeRoutineSource } from './routines.mjs';
 import { sessionRecordRoot } from '../routine-model-drift.mjs';
 import { homeRoot, claudeDir } from '../../../hooks/lib/context.mjs';
 import { weeklyLimitAt } from '../../../hooks/lib/plan-allowance.mjs';
-import { accountHistory } from '../../../hooks/lib/account.mjs';
+import { accountHistory, configuredAccounts, accountsBudget } from '../../../hooks/lib/account.mjs';
 import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
@@ -557,7 +557,12 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   ctx.unread.push(...histUnread);
   // The checkup's history record for the day is gone now but the stored day holds figures from it: they stay (and the limit they were divided by).
   const histGone = !hist && !!prior && (isObj(prior.week) || (Array.isArray(prior.weeks) && prior.weeks.length > 0));
-  const limit = hist && hist.dayLimitUnits > 0 ? hist.dayLimitUnits : histGone && prior.totals && prior.totals.limitUnits > 0 ? prior.totals.limitUnits : ctx.limit;
+  // With claude_accounts budgets set, a day is divided by the budget in force at its own end (limitChanges), never today's and never
+  // the figure an older history record was written with.
+  const dayBudget = accountsBudget(configuredAccounts(), dayStartMs(day, boundary) + DAY_MS - 1);
+  const limit = hist && hist.dayLimitUnits > 0 ? hist.dayLimitUnits
+    : histGone && prior.totals && prior.totals.limitUnits > 0 ? prior.totals.limitUnits
+      : dayBudget ?? (hist && hist.weeks && hist.limitUnits > 0 ? hist.limitUnits : ctx.limit);
   const f = store.read(day).facts;
   const resolved = cfg.resolved;
 
@@ -584,7 +589,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   const totals = {
     units: r4(total), main: r4(main), subagent: r4(sub), limitUnits: limit,
     pctOfWeeklyLimit: limit > 0 ? r4((total / limit) * 100) : null,
-    ...(limit !== ctx.limit ? { perAccountLimits: true } : {}),
+    ...((hist && hist.dayLimitUnits > 0) || (histGone && prior.totals && prior.totals.perAccountLimits) ? { perAccountLimits: true } : {}),
     sessions: new Set((f.rows || []).map((r) => r.sid)).size,
     spawns: (f.spawns || []).length,
     shareEstimated: total > 0 ? r4((estimated / total) * 100) : 0,

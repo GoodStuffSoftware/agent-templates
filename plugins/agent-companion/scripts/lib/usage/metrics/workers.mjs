@@ -351,6 +351,21 @@ export const WORKER_METRICS = [
     },
   },
   {
+    // Defects found after a PASS: of the PASS verdicts given 7 days before the day (telemetry.mjs), the share whose branch got a
+    // FIX or BLOCK within 7 days. An upper bound: a re-review after unrelated edits counts too. Detail: by reviewed writer.
+    id: 'review.postPassDefect', source: 'spawns', register: false, entity: 'day', label: 'M', unit: '% of PASS verdicts', direction: 'up-is-worse', pool: 'ratio',
+    needs: ['RV'], recordKinds: ['reviewpass'], params: { defaults: {} },
+    day: needsFacts,
+    stat(recs) {
+      const passes = recs.filter((r) => r.kind === 'reviewpass');
+      if (!passes.length) return { gap: true, why: 'no PASS verdict naming a branch 7 days earlier (telemetry/review-verdicts.jsonl)' };
+      const by = {};
+      for (const p of passes) { const b = (by[p.writer] ||= { defects: 0, n: 0 }); b.n += 1; if (p.defect) b.defects += 1; }
+      const n = passes.filter((p) => p.defect).length;
+      return { num: n, den: passes.length, scale: 100, sample: passes.length, detail: { defects: n, passes: passes.length, byReviewedWriter: sorted(by) } };
+    },
+  },
+  {
     // Reviewer cost: units per reviewer spawn, from the facts spawn records of type code-review.
     id: 'review.size', source: 'facts', register: false, entity: 'day', label: 'M', unit: 'units/review', direction: 'up-is-worse', pool: 'ratio',
     needs: ['F.spawn'], recordKinds: ['spawn'], params: { defaults: { type: 'code-review' } },

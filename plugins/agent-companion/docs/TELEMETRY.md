@@ -327,6 +327,10 @@ The decision register's `readSpawnRows()` reads this file once per evaluation an
 an upper bound, not a verdict-quality judgement: it also fires for a re-review after unrelated edits to
 the branch, and it misses briefs that name no branch.
 
+The usage report gives the rate as `review.postPassDefect`, beside the FIX share (`review.fixShare`): of the
+PASS verdicts naming a branch that were given 7 days before the report's day, the share with an outcome row,
+split by reviewed model and effort.
+
 ### `subagent-starts.jsonl`: one record per subagent actually starting
 
 | field | type | meaning |
@@ -1123,12 +1127,12 @@ Written by `scripts/daily-checkup.mjs` (the scout starts it in the background; s
 |---|---|
 | `v`, `day`, `from`, `to` | schema version, the day's start date, its UTC bounds |
 | `computedAt`, `dataThrough` | when the line was written, and the newest request it saw (a line written before `to` is partial) |
-| `limitUnits`, `targetPct` | the `weekly_limit_units` and `daily_pace_target_pct` used |
+| `limitUnits`, `targetPct` | the weekly limit the day figure is divided by, and `daily_pace_target_pct`. The limit is one account's: the mean of the `claude_accounts` budgets in force at the end of the day (the shared budget when they are equal), else as `weekly_limit_units` says |
 | `units`, `pct` | main, subagent and total: plan units and percent of the weekly limit |
 | `vsTargetPct` | total percent minus the target |
 | `weeks` | Only with option `claude_accounts` set: one entry per account (`id`, `label`, `start`, `units`, `limitUnits`, `pctSoFar`, `elapsedPct`, `paceAtResetPct`, `partial`, and `dayUnits`, the day's own units for that account), each message counted for the account active when it was sent (an hour a switch falls in is split by minute; `fine`, below). |
-| `unattributed` | Only with `weeks`, and only when above 0: `{ units, pct, from }`, the units (since the earliest account week start `from`) in hours no switch history covers or on an account the option does not list, and `pct` of the single-account weekly limit. They are in no account's week. |
-| `week` | `start` (the Friday 16:00Z reset), `units`, `pctSoFar` at the end of the day, `elapsedPct` of the week, `paceAtResetPct` (so far over the elapsed share), `partial` (the scan began after the week did) |
+| `unattributed` | Only with `weeks`, and only when above 0: `{ units, pct, from }`, the units (since the earliest account week start `from`) in hours no switch history covers or on an account the option does not list, and `pct` of `limitUnits`. They are in no account's week. |
+| `week` | `start` (the Friday 16:00Z reset), `units`, `pctSoFar` at the end of the day, `elapsedPct` of the week, `paceAtResetPct` (so far over the elapsed share), `partial` (the scan began after the week did). With `claude_accounts` budgets set, `units` covers every account and the percentages are of all their limits added up, recorded as `week.limitUnits` when that differs from `limitUnits` |
 | `spawns` | `total`, and `byType`, `byRole`, `byRung`: per class `n` (subagent files whose first prompt is in the day), `units` (consumed in the day) and `unitsPerSpawn`. Type and role come from the prompt's `TYPE:`/`ROLE:` lines (`none` when absent), the rung from the agent type (`sonnet/high`, `opus/medium`, `haiku`, else the type name) |
 | `subagent` | `compactions`, `compactionsPer100Spawns`, `unitsOver150k` and `shareOver150kPct` (of subagent units, requests with more than 150K context: a fixed line, kept so the series stays comparable), and since 0.31.24 `ceilingTokens`, `unitsOverCeiling` and `shareOverCeilingPct` (the same share over the active context ceiling, option `subagent_ceiling_tokens`, default 0 = off since 0.31.39; an option that is not positive measures against 175000). `ceilingTokens` is the line the day was counted against; it and the share are `null` when the day's hours were counted against more than one ceiling (the option changed) or come from a state written before 0.31.24 |
 | `ceilingNudges` | rows of `telemetry/context-ceiling.jsonl` in the day (0 when the log is missing) |

@@ -3,6 +3,7 @@
 // Sources, all below the state root and all read only:
 //   telemetry/spawns.jsonl           one row per Agent call (the spawn guard writes it)
 //   telemetry/review-verdicts.jsonl  reviewer verdicts, folded into the reviewer rows by session and tool_use_id
+//   telemetry/review-outcomes.jsonl  PASS verdicts later followed by a FIX or BLOCK on the same branch
 //   telemetry/denials.jsonl          routing-guard denials
 //   telemetry/struggle.jsonl         one row per operator prompt: the struggle detector's verdict for the session
 //
@@ -45,6 +46,7 @@ export function readTelemetry(root, { unread = null } = {}) {
   const dir = telemetryDirOf(root);
   const spawns = readRows(join(dir, 'spawns.jsonl'), unread);
   const verdicts = readRows(join(dir, 'review-verdicts.jsonl'), unread);
+  const outcomes = readRows(join(dir, 'review-outcomes.jsonl'), unread);
   const denials = readRows(join(dir, 'denials.jsonl'), unread);
   const struggle = readRows(join(dir, 'struggle.jsonl'), unread);
   const by = new Map();
@@ -58,7 +60,17 @@ export function readTelemetry(root, { unread = null } = {}) {
     return by.has(k) ? { ...r, review_verdict: by.get(k) } : r;
   });
   const sortAt = (rows, key) => rows.filter((r) => Number.isFinite(atMs(r, key))).sort((a, b) => atMs(a, key) - atMs(b, key));
+  // Every PASS that names a branch (only those can get an outcome row), API reviews included, with whether a defect followed.
+  const key = (r) => `${r.session_id}|${r.review_of_tool_use_id}`;
+  const defects = new Set((outcomes || []).filter((r) => r.post_pass_defect === true).map(key));
+  const passes = new Map();
+  for (const j of verdicts || []) {
+    if (j.review_verdict !== 'PASS' || !nonEmpty(j.reviewed_branch) || !nonEmpty(j.review_of_tool_use_id)) continue;
+    const writer = nonEmpty(j.reviewed_model) ? `${j.reviewed_model}/${nonEmpty(j.reviewed_effort) || '?'}` : '(unknown)';
+    passes.set(key(j), { at: j.at, sid: nonEmpty(j.session_id) || '(no session)', writer, defect: defects.has(key(j)) });
+  }
   return {
+    passes: [...passes.values()],
     spawns: sortAt(folded, 'at'),
     denials: sortAt(denials || [], 'at'),
     struggle: sortAt(struggle || [], 'ts'),
@@ -117,6 +129,11 @@ export function telemetryRecords(tel, day, boundary, { first = null } = {}) {
     const v = nonEmpty(r.guard_version);
     if (v && firstSeen.get(v) === atMs(r)) rec.firstSeenVersion = true;
     out.push(rec);
+  }
+  // The PASS verdicts of the day 7 days back: recordPostPassDefect looks 7 days, so by the end of `day` their window has closed.
+  for (const p of tel.passes || []) {
+    const at = atMs(p);
+    if (at >= a - 7 * DAY_MS && at < b - 7 * DAY_MS) out.push({ kind: 'reviewpass', sid: p.sid, writer: p.writer, defect: p.defect });
   }
   for (const r of tel.denials) if (inDay(r)) out.push({ kind: 'denial', sid: nonEmpty(r.session_id) || '(no session)', row: r });
   const sess = new Map();

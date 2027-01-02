@@ -242,6 +242,13 @@ export function accountLimitAt(account, t, fallback) {
   return v;
 }
 
+// One account's worth of the configured budgets in force at t, for figures measured as "shares of one account's week": the mean of the
+// budgets (weeklyLimitUnits, then limitChanges), which is the shared budget when they are equal. null: none configured.
+export function accountsBudget(accounts, t) {
+  const v = (accounts || []).map((a) => accountLimitAt(a, t, 0)).filter((x) => x > 0);
+  return v.length ? Math.round((v.reduce((s, x) => s + x, 0) / v.length) * 1e6) / 1e6 : null;
+}
+
 // The latest weekly reset (UTC, "Wed 22:00") at or before t (ms); NaN for a malformed spec.
 export function weekStartAt(resetUtc, t) {
   const m = RESET_RE.exec(resetUtc);
