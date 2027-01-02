@@ -223,7 +223,7 @@ function terminates(line, h) {
  * heredoc aware: a heredoc body is data (apostrophes, quotes and parentheses in it do
  * not count), so a commit message in `"$(cat <<'EOF' ... EOF)"` never leaks out as commands.
  */
-function skipDollarParen(s, i) {
+export function skipDollarParen(s, i) {
   let depth = 0;
   const pend = [];
   for (let j = i + 2; j < s.length; j += 1) {

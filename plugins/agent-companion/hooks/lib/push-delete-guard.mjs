@@ -35,7 +35,7 @@ import { existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { scanCommand, wordsOf } from './resource-gate.mjs';
+import { scanCommand, skipDollarParen, wordsOf } from './resource-gate.mjs';
 
 export const PUSH_DELETE_ACK = /guard-ack:\s*destructive-git\b/;
 const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--exec-path']);
@@ -121,17 +121,60 @@ const callWords = (words, shell) => {
   return w;
 };
 
-/** The deleting form in one segment's words ('empty-source :x' | '--delete' | ...), or null. */
-export function pushDeleteInWords(rawWords, depth = 0, shell = 'bash') {
+// The commands bash runs from inside `command`: the text of every `$( ... )` and backtick pair, nested ones included, outside
+// '...', comments and quoted here-documents. An opener with no match gives the rest of the text. `body`: the text is the body of an
+// unquoted here-document, where quotes and # are ordinary characters.
+function substitutions(command, out = [], level = 0, body = false) {
+  const s = command;
+  const docs = new Map(body ? [] : scanCommand(s).heredocs.filter((h) => h.from >= 0).map((h) => [h.from, h]));
+  const add = (text) => { out.push(text); if (level < 20) substitutions(text, out, level + 1); };
+  let quoted = false; // inside "..."
+  for (let i = 0; i < s.length; i += 1) {
+    const doc = quoted ? null : docs.get(i);
+    if (doc && doc.to > i) {
+      if (!doc.quoted) substitutions(s.slice(i, doc.to), out, level, true);
+      i = doc.to - 1;
+      continue;
+    }
+    const c = s[i];
+    const n = s[i + 1];
+    if (c === '\\') i += 1;
+    else if (c === '$' && n === '(') {
+      const end = skipDollarParen(s, i);
+      add(s.slice(i + 2, end));
+      i = end;
+    } else if (c === '`') {
+      let end = i + 1;
+      while (end < s.length && s[end] !== '`') end += s[end] === '\\' ? 2 : 1;
+      add(s.slice(i + 1, end).replace(quoted ? /\\([`$\\"])/g : /\\([`$\\])/g, '$1'));
+      i = end;
+    } else if (body) continue;
+    else if (c === '"') quoted = !quoted;
+    else if (quoted) continue;
+    else if (c === '$' && n === "'") {
+      for (i += 2; i < s.length && s[i] !== "'"; i += 1) if (s[i] === '\\') i += 1;
+    } else if (c === "'") {
+      const end = s.indexOf("'", i + 1);
+      i = end < 0 ? s.length : end;
+    } else if (c === '#' && (i === 0 || /[\s;&|(]/.test(s[i - 1]))) {
+      const end = s.indexOf('\n', i);
+      i = end < 0 ? s.length : end - 1;
+    }
+  }
+  return out;
+}
+
+/** The deleting form in one segment's words ('empty-source :x' | '--delete' | ...), or null. `subs`: also read `$(...)` and backticks in a wrapped shell. */
+export function pushDeleteInWords(rawWords, depth = 0, shell = 'bash', subs = shell === 'bash') {
   const w = callWords(rawWords, shell);
   if (!w.length) return null;
   const cmd = base(w[0]);
   if (shell === 'powershell' && IEX.has(cmd) && depth < 2) {
-    return pushDeleteHits(w.slice(1).filter((a) => !/^-c/i.test(a)).join(' '), depth + 1, shell);
+    return pushDeleteHits(w.slice(1).filter((a) => !/^-c/i.test(a)).join(' '), depth + 1, shell, subs);
   }
   if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(cmd) && depth < 2) {
     const i = w.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a));
-    return i >= 0 && w[i + 1] !== undefined ? pushDeleteHits(w[i + 1], depth + 1) : null;
+    return i >= 0 && w[i + 1] !== undefined ? pushDeleteHits(w[i + 1], depth + 1, 'bash', subs) : null;
   }
   const push = parsePush(w);
   if (!push) return null;
@@ -150,15 +193,18 @@ const mentionsPush = (s, shell) => (shell === 'powershell'
   ? /push/i.test(s.replace(/`/g, '').replace(PS_QUOTE_CHARS, ''))
   : /push/.test(s.replace(/\\\n/g, '').replace(/\\([A-Za-z])/g, '$1')));
 
-/** The first deleting push in a command line, or null. Never throws. */
-export function pushDeleteHits(command, depth = 0, shell = 'bash') {
+/** The first deleting push in a command line, or null. Never throws. `subs` is off for everything read from a PowerShell command. */
+export function pushDeleteHits(command, depth = 0, shell = 'bash', subs = shell === 'bash') {
   try {
     const s = String(command ?? '');
     if (!mentionsPush(s, shell)) return null;
+    const texts = subs && shell === 'bash' ? [s, ...substitutions(s)] : [s];
     for (const as of shell === 'powershell' ? ['bash', 'powershell'] : ['bash']) {
-      for (const seg of scanCommand(s, as).segments) {
-        const hit = pushDeleteInWords(wordsOf(seg.text, as, { exact: shell === 'bash' }), depth, as);
-        if (hit) return hit;
+      for (const text of texts) {
+        for (const seg of scanCommand(text, as).segments) {
+          const hit = pushDeleteInWords(wordsOf(seg.text, as, { exact: shell === 'bash' }), depth, as, subs);
+          if (hit) return hit;
+        }
       }
     }
     return null;

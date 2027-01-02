@@ -162,3 +162,33 @@ test('guard: inside quotes a backslash before a letter stays, as bash keeps it',
   check(false, ['git "pus\\h" origin :main', "git 'pus\\h' origin :main"]);
   check(true, ['git pus\\h origin :main', 'git push origin "\\\\" :main', 'bash -c "git pus\\h origin :main"']);
 });
+
+test('guard: a delete inside a command substitution is read as a command', () => {
+  check(true, [
+    'out=$(git push origin --delete main 2>&1)',
+    'echo "$(git push origin :main)"',
+    'r=`git push origin :main`',
+    'echo "`git push origin :main`"',
+    'x=$(echo "$(git push origin :main)")',
+    'x=`echo \\`git push origin :main\\``',
+    'x=$(bash -c "git push origin :main")',
+    'bash -c \'x=$(git push origin :main)\'',
+    'cat <<EOF\n$(git push origin :main)\nEOF',
+    // no matching close: the rest of the command is judged
+    'out=$(git push origin :main',
+    'r=`git push origin :main',
+    "out=$(git push origin :main # don't\n)",
+  ]);
+  check(false, [
+    'out=$(git push origin HEAD:feat/x 2>&1)',
+    'echo "$(git status)"',
+    'git commit -m "$(printf \'msg\')"',
+    "echo '$(git push origin :main)'",
+    "echo $'it\\'s $(git push origin :main)'",
+    'echo "\\$(git push origin :main)"',
+    'git commit -m "never \\`git push origin :main\\`"',
+    'git status # $(git push origin :main)',
+    "cat <<'EOF'\n$(git push origin :main)\nEOF",
+    'git commit -m "$(cat <<\'EOF\'\nno `git push origin :main` here\nEOF\n)"',
+  ]);
+});

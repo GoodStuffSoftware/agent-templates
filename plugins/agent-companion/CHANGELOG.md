@@ -7,7 +7,7 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 ### Fixed
 
 - **PowerShell commands can no longer slip a push past the guards.** Quoting, line continuations, commas and wrapper commands no longer hide a delete of main, and a stopped worker is refused any PowerShell command that cannot be read with certainty.
-- **Ordinary Bash forms no longer hide a delete of main.** A delete run through `timeout`, `nice`, `xargs` or a similar command, split over lines with a backslash, or with a backslash inside the verb is now refused.
+- **Ordinary Bash forms no longer hide a delete of main.** A delete run through `timeout`, `nice`, `xargs` or a similar command, split over lines with a backslash, with a backslash inside the verb, or inside `$( ... )` or backticks is now refused.
 
 ## 0.36.30 — 2027-01-02
 
