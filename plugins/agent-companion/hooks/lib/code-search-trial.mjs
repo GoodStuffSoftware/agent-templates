@@ -6,9 +6,9 @@
 // hook helpers; db.mjs, repos.mjs and search.mjs load on demand, in lookup().
 
 import { createHash } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { originalCommand } from './bash-exit.mjs';
 import { CI_LOGS_CONFIG, closeQuiet, findRoot, indexDir, loadRepos, openIndexRo } from './code-index-hook.mjs';
 
@@ -18,6 +18,8 @@ export const TRIAL_SOFT_MS = 400;
 export const ANSWER_MAX = 600;
 const PLACES_PER_NAME = 3;
 const PATHS_MAX = 20;
+const REPEAT_MS = 30 * 60 * 1000;
+const REPEAT_KEEP = 20;
 const SNIPPET_CUT = 200; // search.mjs cuts a text line here: a cut line may have lost the name
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]{2,}$/;
 const WIN = process.platform === 'win32';
@@ -500,6 +502,24 @@ export function armOf(key, names, salt = ARM_SALT) {
 /** Names "this search by this agent", for the repeat link. */
 export function searchId(key, names) { return createHash('sha256').update(`${key}\0${joined(names)}`).digest('hex').slice(0, 16); }
 
+/**
+ * Note this search in the agent's own state file and return the tool_use_id of its earlier call with the same search id within 30
+ * minutes, else null. The newest 20 are kept. An unreadable file means no repeat; a failed write changes nothing else.
+ */
+export function noteRepeat(sessionId, agentId, id, toolUseId, now = Date.now()) {
+  const file = join(indexDir(), 'trial', createHash('sha256').update(`${sessionId}\0${agentId || ''}`).digest('hex').slice(0, 16) + '.json');
+  let seen = [];
+  try { const o = JSON.parse(readFileSync(file, 'utf8')); if (Array.isArray(o)) seen = o; } catch { /* first search, or unreadable */ }
+  const earlier = seen.findLast((s) => s?.id === id && now - s.at <= REPEAT_MS);
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify([...seen, { id, tool_use_id: toolUseId, at: now }].slice(-REPEAT_KEEP)));
+    renameSync(tmp, file);
+  } catch { /* fail open */ }
+  return earlier?.tool_use_id ?? null;
+}
+
 // ---------------------------------------------------------------- the index --
 
 /** The places of one name in a search result that have a line: definitions and declaring lines first, as search() orders them. */
@@ -544,7 +564,7 @@ export async function lookup(root, names, { deadlineMs = TRIAL_SOFT_MS, search, 
     const hits = []; const paths = new Set();
     for (const name of new Set(names)) {
       if (late()) return done('timeout');
-      const res = run(db, name, { kind: 'any', scope: 'here', cwd: root, lessons: false });
+      const res = run(db, name, { kind: 'any', scope: 'here', cwd: root, lessons: false, gitGrep: false }); // no synchronous git grep: the time limit could not stop it
       if (!res.ok) return done('error');
       const places = placesOf(name, res.hits);
       for (const p of places) paths.add(p.path);
