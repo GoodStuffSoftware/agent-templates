@@ -627,3 +627,22 @@ test('the config digest journal is appended only by a persisted run', () => {
     appendFileSync(join(root, 'state', 'usage-config-digests.jsonl'), '');
   } finally { fx.cleanup(); }
 });
+
+test('with claude_accounts budgets a past day is divided by the budget in force that day, not today\'s and not an old record\'s', () => {
+  const fx = makeFixture();
+  const key = 'CLAUDE_PLUGIN_OPTION_CLAUDE_ACCOUNTS';
+  const saved = process.env[key];
+  const change = { from: '2026-10-03T08:00:00Z', weeklyLimitUnits: 4700 };
+  process.env[key] = JSON.stringify([{ id: 'acct-fake-aaa', label: 'first', weekResetUtc: 'Fri 16:00', weeklyLimitUnits: 2350, limitChanges: [change] }]);
+  try {
+    const root = fx.stateDir;
+    seedDays(root, FIRST, '2026-10-03');
+    // a record written before the configured budgets were used: it holds the shipped 2860
+    appendFileSync(usagePaths(root).history, `${JSON.stringify({ day: FIRST, limitUnits: 2860, weeks: [{ id: 'acct-fake-aaa', label: 'first', pctSoFar: 1 }] })}\n`);
+    run(root, { nowT: Date.parse('2026-10-04T12:00:00Z'), limitUnits: 4700 });
+    assert.deepEqual([FIRST, '2026-10-02', '2026-10-03'].map((d) => readResult(root, d).totals.limitUnits), [2350, 2350, 4700]);
+  } finally {
+    if (saved === undefined) delete process.env[key]; else process.env[key] = saved;
+    fx.cleanup();
+  }
+});

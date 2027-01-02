@@ -1081,18 +1081,26 @@ const budgetDay = (start = '2026-10-10T08:00:00Z') => {
   return buildDayRecord(budgetState(), T(start), { limit, accounts, history: [] });
 };
 
-test('budgets: two accounts at 2350 each divide the all-account figures by 2350', () => withBudgets(budgets(), () => {
+test('budgets: two accounts at 2350 each: the day is over 2350, the all-account week over 4700', () => withBudgets(budgets(), () => {
   assert.equal(checkupOptions().limit, 2350);
   const rec = budgetDay();
-  assert.deepEqual([rec.limitUnits, rec.week.pctSoFar, rec.pct.total, rec.unattributed.pct], [2350, 10, 10, 10]);
+  assert.deepEqual([rec.limitUnits, rec.week.limitUnits, rec.week.pctSoFar, rec.pct.total, rec.unattributed.pct], [2350, 4700, 5, 10, 10]);
 }));
+
+test('budgets: unequal accounts add their limits for the week and average them for the day', () => withBudgets(
+  budgets({ weeklyLimitUnits: 2860 }), () => {
+    const rec = budgetDay();
+    assert.deepEqual([rec.limitUnits, rec.week.limitUnits, rec.week.pctSoFar], [2605, 5210, 4.51]);
+  },
+));
 
 test('budgets: a limit change inside the week applies from the day it is in force', () => withBudgets(
   budgets({ limitChanges: [{ from: '2026-10-11T12:00:00Z', weeklyLimitUnits: 4700 }] }), () => {
     assert.equal(budgetDay().limitUnits, 2350, 'the day that ends before the change');
     const after = budgetDay('2026-10-11T08:00:00Z');
     assert.equal(after.limitUnits, 3525, 'the mean of 2350 and 4700');
-    assert.equal(after.week.pctSoFar, 6.67);
+    assert.equal(after.week.limitUnits, 7050, '2350 + 4700');
+    assert.equal(after.week.pctSoFar, 3.33);
   },
 ));
 

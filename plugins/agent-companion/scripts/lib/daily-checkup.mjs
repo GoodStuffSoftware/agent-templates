@@ -23,7 +23,8 @@
 //   in hooks/lib/plan-allowance.mjs, like the allowance note and the session notice:
 //   Sonnet 1, Opus 1.36, Haiku 0.5, Fable 2.75 as shipped; a model that matches no
 //   family counts as Opus, as the study did. 100% = the weekly limit option (default: 100 x units per 1% in plan-weights.json, 2860 units).
-//   With claude_accounts budgets set, 100% on the all-account figures is one account's budget (accountsBudget).
+//   With claude_accounts budgets set, 100% on the day figure is one account's budget (accountsBudget) and 100% on the
+//   all-account week is every account's budget added up.
 //
 // --- Incremental scan ------------------------------------------------------------
 //   state/daily-checkup.json holds a byte offset per transcript. A run reads only
@@ -63,7 +64,7 @@ import {
 } from './transcripts.mjs';
 import { planPriceSpecFor, planBaselineModel } from './pricing.mjs';
 import { weeklyLimitUnits, weeklyLimitAt, limitDisagreement, modelWeight } from '../../hooks/lib/plan-allowance.mjs';
-import { configuredAccounts, accountHistory, accountAt, accountLimitAt, weekStartAt } from '../../hooks/lib/account.mjs';
+import { configuredAccounts, accountHistory, accountAt, accountsBudget, weekStartAt } from '../../hooks/lib/account.mjs';
 import {
   newFacts, addRequest, addPrompt, pruneFacts, operatorPromptText, toolKindsOf, buildFactsFile, SETTLE_MS,
 } from './usage/facts.mjs';
@@ -808,23 +809,19 @@ export function accountSplit(state, endMs, accounts, history, limit, dayFromMs =
   });
   // dayLimit: the single limit the day's units are divided by so that the day's percent equals dayShare (null: all limits equal, or no day asked for).
   const dayLimit = !equal && dayShare > 0 && dayTotal > 0 ? dayTotal / dayShare : null;
-  return { weeks, dayLimit, unattributed: unatt > 0.05 ? { units: r1(unatt), pct: r2((unatt / limit) * 100), from: iso(earliest) } : null };
+  // combinedLimit: what all accounts may use in a week together, each account's own limit added up (null: no budget configured).
+  const combinedLimit = accountsBudget(accounts, endMs - 1) === null ? null : Math.round(lims.reduce((s, l) => s + l.limit, 0) * 1e6) / 1e6;
+  return { weeks, dayLimit, combinedLimit, unattributed: unatt > 0.05 ? { units: r1(unatt), pct: r2((unatt / limit) * 100), from: iso(earliest) } : null };
 }
 
 export function accountWeeks(state, endMs, accounts, history, limit) {
   return accountSplit(state, endMs, accounts, history, limit).weeks;
 }
 
-// The one weekly figure the all-account lines (the day, `week`, `unattributed`) divide by when claude_accounts gives budgets: the mean of
-// the budgets in force at t (weeklyLimitUnits, then limitChanges), which is the shared budget when they are equal. null: none configured.
-export function accountsBudget(accounts, t) {
-  const v = (accounts || []).map((a) => accountLimitAt(a, t, 0)).filter((x) => x > 0);
-  return v.length ? Math.round((v.reduce((s, x) => s + x, 0) / v.length) * 1e6) / 1e6 : null;
-}
-
 export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), target = DEFAULT_PACE_PCT, computedAt = nowMs(), accounts = null, history = null, unread = null } = {}) {
   const endMs = startMs + DAY_MS;
-  // The budgets in force at the end of this day, so a plan change moves the figure from that day on.
+  // One account's budget in force at the end of this day (the day figure and `unattributed` are shares of one account's week), so a
+  // plan change moves the figure from that day on.
   limit = accountsBudget(accounts, endMs - 1) ?? limit;
   const day = sumHours(state, startMs, endMs);
   const total = day.m + day.s;
@@ -836,10 +833,12 @@ export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), tar
   const rollout = readRollout();
   const accts = accounts && accounts.length ? accountSplit(state, endMs, accounts, history || [], limit, startMs) : null;
   // With claude_accounts set and unequal limits, the day's units are measured against each account's own limit (one ratio for the day, so the
-  // main/subagent parts add up); the week lines below keep the single limit. Equal limits or no list: exactly the single limit.
+  // main/subagent parts add up). Equal limits or no list: exactly the single limit.
   const dayLim = accts && accts.dayLimit ? accts.dayLimit : limit;
   const pct = (u) => r2((u / dayLim) * 100);
-  const wpct = (u) => r2((u / limit) * 100);
+  // `week` adds up every account's units, so it is divided by all their budgets added up.
+  const weekLimit = (accts && accts.combinedLimit) || limit;
+  const wpct = (u) => r2((u / weekLimit) * 100);
   return {
     v: SCHEMA,
     day: dayKeyOf(startMs),
@@ -856,6 +855,7 @@ export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), tar
     week: {
       start: iso(wStart),
       units: r1(weekUnits),
+      ...(weekLimit !== limit ? { limitUnits: weekLimit } : {}),
       pctSoFar: wpct(weekUnits),
       elapsedPct: r1(elapsed * 100),
       paceAtResetPct: r1(elapsed > 0 ? wpct(weekUnits) / elapsed : 0),
@@ -903,8 +903,8 @@ export function checkupOptions() {
   const accounts = configuredAccounts();
   return {
     // One account (no claude_accounts): its limit by weeklyLimitAt (the option weekly_limit_units, else its fitted figure, else 100 x the shipped
-    // units per 1%). With the list set, the all-account figures use the accounts' budgets (accountsBudget); with no budget in the list, the
-    // option or the shipped figure.
+    // units per 1%). With the list set, it is one account's budget (accountsBudget; buildDayRecord adds the budgets up for the
+    // all-account week); with no budget in the list, the option or the shipped figure.
     limit: accountsBudget(accounts, nowMs()) ?? weeklyLimitAt(accounts.length ? { account: null, plan: null, accounts: [] } : { accounts }).limit,
     target: target > 0 ? target : DEFAULT_PACE_PCT,
     ...(accounts.length ? { accounts, history: accountHistory() } : {}), // option claude_accounts; unset = the single week above
