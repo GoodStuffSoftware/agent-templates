@@ -20,7 +20,8 @@
 // A set with no record is "never audited": reported, but at most once a week (the caller keeps that clock).
 //
 // The record is <state dir>/prompt-audits.json, written by `scout-ack.mjs prompt-audited <set>`:
-// { version: 1, sets: { <id>: { at, pluginVersion, families: [...] } } }.
+// { version: 1, sets: { <id>: { at, pluginVersion, families: [...] } }, runs: [{ at, sets: [...], found, fixed }] }.
+// `runs` keeps the newest RUNS_KEPT audit runs; found and fixed are null when the run did not give them.
 
 import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -31,6 +32,7 @@ import { rulesPath } from '../../hooks/lib/rules.mjs';
 export const RECORD_FILE = 'prompt-audits.json';
 export const SETS_FILE = 'prompt-audit-sets.json';
 export const NEVER_REPEAT_DAYS = 7;
+export const RUNS_KEPT = 200;
 export const AUDIT_COMMAND = '/doctor prompt-audit <path>';
 export const AUDIT_COMMAND_NOTE = "Claude Code's own command, not part of this plugin; needs Claude Code 2.1.283 or later";
 
@@ -111,10 +113,14 @@ export function readRecord(file = stateFile(RECORD_FILE)) {
   return j && typeof j === 'object' && j.sets && typeof j.sets === 'object' && !Array.isArray(j.sets) ? j : { version: 1, sets: {} };
 }
 
-// Record that the given sets were audited now. Returns the ids written. The only writer of the record.
-export function recordAudit(ids, { now = new Date(), file = stateFile(RECORD_FILE), version = pluginVersion(), families = currentFamilies() } = {}) {
+const count = (n) => (Number.isInteger(n) && n >= 0 ? n : null);
+
+// Record that the given sets were audited now, with the run's counts of problems found and fixed (one pair for the whole run).
+// Returns the ids written. The only writer of the record.
+export function recordAudit(ids, { now = new Date(), file = stateFile(RECORD_FILE), version = pluginVersion(), families = currentFamilies(), found = null, fixed = null } = {}) {
   const rec = readRecord(file);
   for (const id of ids) rec.sets[id] = { at: now.toISOString(), pluginVersion: version ?? null, families };
+  rec.runs = [...(Array.isArray(rec.runs) ? rec.runs : []), { at: now.toISOString(), sets: [...ids], found: count(found), fixed: count(fixed) }].slice(-RUNS_KEPT);
   rec.version = 1;
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(rec, null, 2));
@@ -160,5 +166,5 @@ export function promptAuditFindings({
 export function findingDetail(f) {
   const why = f.never ? 'never audited' : `${f.reasons.join('; ')} (last audit ${f.lastAt})`;
   const n = f.paths.length;
-  return `${f.label}: ${why}. Audit the ${n} file${n === 1 ? '' : 's'} of set ${f.id} with \`${AUDIT_COMMAND}\` (${AUDIT_COMMAND_NOTE}), then record it with \`scout-ack.mjs prompt-audited ${f.id}\``;
+  return `${f.label}: ${why}. Audit the ${n} file${n === 1 ? '' : 's'} of set ${f.id} with \`${AUDIT_COMMAND}\` (${AUDIT_COMMAND_NOTE}), then record it with \`scout-ack.mjs prompt-audited ${f.id} --found <n> --fixed <n>\``;
 }
