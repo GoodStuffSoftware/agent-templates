@@ -2,6 +2,25 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.30 — 2027-01-02
+
+**Changed: agent-companion lets a stopped worker write the file you named, measures usage against your own account budgets, and records more of what its checks find.**
+
+- **Fixed: a worker at the context limit can write the file you told it to.** If your brief says to append to or update a Markdown file, that file is accepted whatever it is called.
+- **Fixed: the hand-off notice follows your brief.** A worker told not to write somewhere is no longer asked to, and a file the brief only lists as reading never decides where the hand-off record goes.
+- **Fixed: stopped workers stay on their own work.** A worker stopped at its context limit can no longer run git outside its own repository or push to main, master, the default branch or the merge target.
+- **Fixed: agents see the resume warning.** The warning about resuming a worker whose cache has expired now reaches the agent sending the message as well as you.
+- **Fixed: the daily checkup uses your account budgets.** With weekly budgets set in `claude_accounts`, its percentages are measured against those budgets instead of the built-in default.
+- **Fixed: past days keep their own budget.** The usage report divides each day by the budget in force that day, so a plan change no longer rewrites earlier days.
+- **Fixed: skill guidance matches what the plugin does.** Setup, routing and scout guidance drops old dates and incident history, names the right scout model and state folder, and gives one list of reasons to stop and ask.
+- **Changed: always and never rules are not left in memory alone.** Such rules now go to a rule record, a standing rule or CLAUDE.md, while memory keeps facts and reasons.
+- **Added: guard refusals can be counted.** Each refusal records which call and rule it was, and for a refused remote branch delete whether the branch was already merged.
+- **Added: repeated polling shows up.** Each poll warning records a fingerprint of the watch command, so you can tell whether a warned loop was started again.
+- **Added: release flags show their outcome.** The release watch status says how many flags were acted on, counting only those a lead judged real, with dismissed, answered and open ones shown apart.
+- **Added: prompt audits record what they found.** An audit can be recorded with the number of problems found and fixed.
+- **Added: resource queue grants note the load at grant time.** Each grant records how many heavy runs were already going and how much memory was free.
+- **Added: defects after a passed review are reported.** The usage report shows the share of passed reviews whose branch needed a fix within 7 days, split by the model and effort that wrote the change.
+
 ## 0.36.29 — 2027-01-01
 
 **Changed: agent-companion ships quieter defaults, warns about the weekly plan limit, and refuses fewer safe commands.**
