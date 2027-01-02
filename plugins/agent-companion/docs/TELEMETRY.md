@@ -879,6 +879,43 @@ Written by `scripts/lib/api-task.mjs` (`api-task.mjs sweep` and `run`): one row 
 
 Two sibling paths under `state/api-task/`: `claims/<task>@<slotMs>` (JSON `{t, pid}`, written before a run so a slot never runs twice; removed when the run was refused or failed having spent nothing) and `results/<task>@<slotMs>.txt` (the run's final text). The spend of a run is not written here: it is booked turn by turn in the api-credits ledger under category `workers`.
 
+### `release-watch-checks.jsonl` (in `state/`, not `telemetry/`): flag outcomes (0.36.30)
+
+The release watch's own log. Each flag episode has one outcome, taken from its latest verdict:
+
+| `outcome` | meaning |
+|---|---|
+| `acted` | a lead judged the flag real. Only these count as acted on |
+| `dismissed` | a lead judged it false |
+| `answered` | the operator replied to it or cleared its hold and nobody judged it |
+| `open` | no verdict yet, a reopened dismissal included |
+
+The `verdict`, `dismiss` and `reopen` rows carry `outcome`. Older rows have none; `release-watch.mjs status` works it out from the verdict, so they count the same way. `status` prints how many flags were acted on, and `status --json` has `outcomes`: `{flags, acted, dismissed, answered, open, actedShare}`, where `actedShare` is `acted / flags` to three decimals, or null with no flags.
+
+### `prompt-audits.json` (in `state/`, not `telemetry/`): audit run counts (0.36.30)
+
+Written by `scout-ack.mjs prompt-audited <set>... [--found N] [--fixed N]`. Beside the last audit of each set (`sets`), `runs` keeps the newest 200 runs:
+
+| field | type | meaning |
+|---|---|---|
+| `at` | ISO 8601 string | when the run was recorded |
+| `sets` | array | the set ids recorded |
+| `found` | number or null | problems found in the whole run; null when not given |
+| `fixed` | number or null | problems fixed; null when not given |
+
+A record written before 0.36.30 has no `runs`.
+
+### Resource queue grant rows (`grants.jsonl` in the queue's ledger directory, 0.36.30)
+
+The queue's grant rows gained two fields. The others are listed in [resource-queue.md](resource-queue.md#the-grants-log).
+
+| field | type | meaning |
+|---|---|---|
+| `overlapRuns` | number or null | heavy runs already running at the grant |
+| `freeRamMb` | number or null | free memory at the grant, MB |
+
+Null means the value could not be read. Rows written before 0.36.30 have neither field.
+
 ### `scope-tripwire.jsonl`: the new-file tripwire
 
 Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the brief does not name reaches a threshold: a row for the note and for each deny. Nothing for files under the threshold, for the lead, or for a brief the tripwire does not judge. Toggles: `scope_tripwire`, `scope_tripwire_lookup_deny`, `scope_tripwire_writer_note`, `scope_tripwire_writer_deny`, `scope_tripwire_mode`.

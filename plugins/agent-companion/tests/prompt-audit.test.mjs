@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { makeFixture, runScript } from './helpers.mjs';
 import { stateFile, configFilePath, stateRoot } from '../hooks/lib/context.mjs';
 import {
-  DEFAULT_SETS, SETS_FILE, RECORD_FILE, modelFamily, currentFamilies, promptAuditFindings, loadSets, expandPaths, readRecord, recordAudit,
+  DEFAULT_SETS, SETS_FILE, RECORD_FILE, RUNS_KEPT, modelFamily, currentFamilies, promptAuditFindings, loadSets, expandPaths, readRecord, recordAudit,
 } from '../scripts/lib/prompt-audit.mjs';
 
 const DAY = 86400000;
@@ -133,6 +133,52 @@ test('recordAudit writes the time, plugin version and families to the state dire
   } finally { cleanup(); }
 });
 
+test('recordAudit keeps one row of counts per run: null when not given or not a whole number, old records read, newest kept', () => {
+  const { cleanup } = makeFixture();
+  try {
+    const file = stateFile(RECORD_FILE);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ version: 1, sets: { old: { at: T0.toISOString(), pluginVersion: '1', families: [] } } }));
+    recordAudit(['x', 'y'], { now: T0, version: '9.9.9', families: [], found: 5, fixed: 0 });
+    recordAudit(['x'], { now: at(1), version: '9.9.9', families: [] });
+    recordAudit(['x'], { now: at(2), version: '9.9.9', families: [], found: -1, fixed: 1.5 });
+    const rec = readRecord();
+    assert.ok(rec.sets.old, 'the old record is kept');
+    assert.deepEqual(rec.runs, [
+      { at: T0.toISOString(), sets: ['x', 'y'], found: 5, fixed: 0 },
+      { at: at(1).toISOString(), sets: ['x'], found: null, fixed: null },
+      { at: at(2).toISOString(), sets: ['x'], found: null, fixed: null },
+    ]);
+    writeFileSync(file, JSON.stringify({ version: 1, sets: {}, runs: 'damaged' }));
+    recordAudit(['x'], { now: T0, version: '9.9.9', families: [] });
+    assert.equal(readRecord().runs.length, 1);
+    writeFileSync(file, JSON.stringify({ version: 1, sets: {}, runs: Array.from({ length: RUNS_KEPT }, (_, i) => ({ n: i })) }));
+    recordAudit(['x'], { now: T0, version: '9.9.9', families: [], found: 1, fixed: 1 });
+    const kept = readRecord().runs;
+    assert.equal(kept.length, RUNS_KEPT);
+    assert.equal(kept[0].n, 1, 'the oldest run is dropped');
+    assert.equal(kept.at(-1).found, 1);
+  } finally { cleanup(); }
+});
+
+test('scout-ack prompt-audited records --found and --fixed, says so, and refuses a non-number', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const set = DEFAULT_SETS[0].id;
+    const ok = runScript('scripts/scout-ack.mjs', ['prompt-audited', set, '--found', '3', '--fixed', '2'], { cwd: dir });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, /\(found 3, fixed 2\)/);
+    const one = runScript('scripts/scout-ack.mjs', ['prompt-audited', '--found', '0', set], { cwd: dir });
+    assert.equal(one.status, 0, one.stderr);
+    assert.match(one.stdout, /\(found 0, fixed not given\)/);
+    assert.deepEqual(readRecord().runs.map((r) => [r.sets, r.found, r.fixed]), [[[set], 3, 2], [[set], 0, null]]);
+    for (const bad of [['--found', 'many'], ['--fixed'], ['--fixed', '-1']]) {
+      assert.equal(runScript('scripts/scout-ack.mjs', ['prompt-audited', set, ...bad], { cwd: dir }).status, 2, bad.join(' '));
+    }
+    assert.equal(readRecord().runs.length, 2, 'a refused run records nothing');
+  } finally { cleanup(); }
+});
+
 test('the scout: never audited once a week at most, then quiet after the audit is recorded, due again after 30 days', () => {
   const { dir, cleanup } = makeFixture();
   try {
@@ -157,7 +203,7 @@ test('the scout: never audited once a week at most, then quiet after the audit i
     assert.equal(first[0].dispatch, 'manual-check');
     assert.match(first[0].detail, /my test texts: never audited/);
     assert.match(first[0].detail, /\/doctor prompt-audit <path>/);
-    assert.match(first[0].detail, /set mine with `\/doctor prompt-audit <path>` \(Claude Code's own command, not part of this plugin; needs Claude Code 2\.1\.283 or later\), then record it with `scout-ack\.mjs prompt-audited mine`/);
+    assert.match(first[0].detail, /set mine with `\/doctor prompt-audit <path>` \(Claude Code's own command, not part of this plugin; needs Claude Code 2\.1\.283 or later\), then record it with `scout-ack\.mjs prompt-audited mine --found <n> --fixed <n>`/);
     assert.match(first[0].detail, /the 1 file of set/);
     assert.doesNotMatch(first[0].detail, /nobody wrote/, 'a set with no files here is skipped');
     assert.equal(run('2026-12-03T00:00:00Z').length, 0, 'not again within a week');

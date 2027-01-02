@@ -1916,7 +1916,7 @@ function heldAtGrant(ctx, state) {
 function harmAtGrant(ctx, state) {
   let overlapRuns = null; let freeRamMb = null;
   try { overlapRuns = state.leases.filter((l) => (l.kind === 'run' || l.kind === 'full') && !(l.boundPid > 0)).length + state.legacy.length; } catch { /* no ledger view */ }
-  try { const mb = Math.round(ctx.freemem() / MB); if (Number.isFinite(mb) && mb >= 0) freeRamMb = mb; } catch { /* no memory read */ }
+  try { const bytes = ctx.freemem(); if (Number.isFinite(bytes) && bytes >= 0) freeRamMb = Math.round(bytes / MB); } catch { /* no memory read */ }
   return { overlapRuns, freeRamMb };
 }
 
