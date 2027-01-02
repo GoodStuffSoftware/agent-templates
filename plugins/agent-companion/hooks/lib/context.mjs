@@ -2814,10 +2814,24 @@ function holdoutOwner(key) {
 // This session's eligible features: Map(feature -> { arm: 'holdout'|'control', base, mode }), plus the consent set.
 // The holdout_features list used when the option is not set. It must equal the manifest default (.claude-plugin/plugin.json); tests/holdout.test.mjs holds the two together.
 export const HOLDOUT_FEATURES_FALLBACK = 'checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,struggle_detector,delegation_guard,standing_rules,brevity,code_index';
-// The hold-out settings in force, { rate, features }, as the assignment reads them (holdout rows record them; the ledger compares).
+// The hold-out settings in force, { rate, features }, as the assignment reads them.
+const holdoutSettingsFrom = (raw) => ({ rate: clampRate(coerceOption(raw('holdout_rate'), 0.1)), features: listOption(raw('holdout_features') ?? HOLDOUT_FEATURES_FALLBACK) });
 export function holdoutSettings() {
-  const rate = clampRate(coerceOption(resolveOptionBase('holdout_rate').raw, 0.1));
-  return { rate, features: listOption(resolveOptionBase('holdout_features').raw ?? HOLDOUT_FEATURES_FALLBACK) };
+  return holdoutSettingsFrom((key) => resolveOptionBase(key).raw);
+}
+// The same from the saved configuration alone (the settings home, then the settings files), never from this process's environment:
+// the ledger compares hold-out rows with it (scripts/lib/holdout-changes.mjs).
+export function persistedHoldoutSettings() {
+  return holdoutSettingsFrom((key) => scalarOrUndefined(settingsHomeValue(key)) ?? scalarOrUndefined(optionFromSettingsSource(key)?.value));
+}
+// What a holdout row records: the settings in force, the listed names the registry knows (no other text from the option), and
+// whether the saved configuration alone gives the same (false: an environment or project override).
+export function holdoutSettingsRecord() {
+  const { rate, features } = holdoutSettings();
+  const saved = persistedHoldoutSettings();
+  const norm = (list) => [...new Set(list)].sort();
+  const known = new Set((getFeatureRegistry()?.REGISTRY || []).map((e) => e.id));
+  return { rate, features: norm(features).filter((f) => known.has(f)), persisted: saved.rate === rate && norm(saved.features).join() === norm(features).join() };
 }
 function holdoutAssignment(sid) {
   if (_holdoutAssign && _holdoutAssign.sid === sid) return _holdoutAssign;

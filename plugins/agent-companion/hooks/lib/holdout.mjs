@@ -103,9 +103,6 @@ export function holdoutChange(entry, key, spec, baseRaw) {
   return null;
 }
 
-// A feature list as a short hash (holdout rows record it); order and repeats do not matter.
-export const listHash = (list) => createHash('sha1').update([...new Set(list)].sort().join(',')).digest('hex').slice(0, 12);
-
 // A comma, semicolon or space separated option value as a list.
 export function listOption(v) {
   return String(v ?? '').split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);

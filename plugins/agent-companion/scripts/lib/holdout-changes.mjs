@@ -1,57 +1,72 @@
 // When the hold-out settings changed, worked out from the hold-out rows. A change of holdout_rate or holdout_features can move a
 // running session to the other side (the hooks work the side out on every call) while its first row keeps the old one, so a trial
-// counts a session only up to the first change after its assignment. Nothing here reads files or options.
-import { holdoutFraction, listHash } from '../../hooks/lib/holdout.mjs';
+// counts a session only up to the first change after its assignment. Nothing here reads files or options. The settings journal is
+// no source: it holds a digest of all options, which cannot tell a hold-out change from any other.
+import { holdoutFraction, eligibleFeatures } from '../../hooks/lib/holdout.mjs';
+import { REGISTRY } from './feature-registry.mjs';
 
 export const FLIP_GROUP_MS = 10 * 60 * 1000; // flips this close together are one change, at the earliest
 
-const key = (rate, hash) => `${rate}\u0000${hash}`;
+// How far a row's settings reach: '*' = the saved configuration (every session it governs), or the row's project when the session
+// ran with other settings than the saved ones (an environment or project override; the row says persisted: false).
+export const holdoutScope = (r) => (r.persisted === false ? `p:${r.project || ''}` : '*');
 
-// rows: v2 hold-out rows with _t (ms). now: { rate, features } in force when the ledger runs, or null when not known.
-// -> change times (ms), ascending. Three signs, in the order they are trusted:
-//  1. rows that record their settings (rate, list_hash): the first row showing different ones marks the change.
+const recorded = (r) => Number.isFinite(r.rate) && Array.isArray(r.features);
+
+// rows: v2 hold-out rows with _t (ms). now: { rate, features } of the saved configuration when the window ends at the present, else
+// null. -> Map(scope -> change times (ms), ascending). Three signs:
+//  1. rows that record their settings (rate, features): the first row of a scope that shows different ones marks the change.
 //  2. a session's arm differs from its earlier arm.
-//  3. rows without settings that the next known settings (a later row's, or `now`) contradict: the session's side at that rate is the
-//     other one, or its feature is no longer listed. The change is placed just after the last contradicted row, so nothing later counts.
-export function holdoutChangeTimes(rows, now = null) {
+//  3. rows without settings that the next known saved settings (a later row's, or `now`) contradict: the session's side at that rate
+//     is the other one, or its feature is no longer listed. The change is placed just after the last contradicted row.
+// A feature the registry no longer holds out is never "no longer listed": retiring one is not a change of the operator's settings.
+export function holdoutChanges(rows, now = null, registry = REGISTRY) {
+  const live = new Set(eligibleFeatures(registry).map((e) => e.id));
+  const key = (s) => `${s.rate} ${[...new Set(s.features)].filter((f) => live.has(f)).sort()}`;
+  const contradicts = (r, s) => (live.has(r.feature) && !s.features.includes(r.feature))
+    || (holdoutFraction(r.session_id, r.feature) < s.rate) !== (r.arm === 'holdout');
   const sorted = (rows || []).filter((r) => r.session_id && r.feature && Number.isFinite(r._t) && (r.arm === 'holdout' || r.arm === 'control'))
     .sort((a, b) => a._t - b._t);
-  const times = [];
-  const flips = [];
+  const found = new Map(); // scope -> Set of times
+  const add = (scope, t) => (found.get(scope) || found.set(scope, new Set()).get(scope)).add(t);
+
+  const last = new Map(); // scope -> last row that recorded its settings
   const arms = new Map(); // feature|session -> last arm seen
-  let bare = []; // rows without settings since the last row that had them
-  let last = null; // the last row that recorded its settings
-  const check = (known) => {
-    const listed = known.features ? new Set(known.features) : null;
-    let t = -Infinity;
-    for (const r of bare) {
-      const gone = listed && !listed.has(r.feature);
-      const moved = Number.isFinite(known.rate) && (holdoutFraction(r.session_id, r.feature) < known.rate) !== (r.arm === 'holdout');
-      if (gone || moved) t = Math.max(t, r._t);
-    }
-    if (t > -Infinity) times.push(t + 1);
-  };
+  const flipped = new Map(); // scope -> time of the last flip counted
   for (const r of sorted) {
-    const k = `${r.feature}\u0000${r.session_id}`;
-    if (arms.has(k) && arms.get(k) !== r.arm) flips.push(r._t);
-    arms.set(k, r.arm);
-    if (Number.isFinite(r.rate) && r.list_hash) {
-      if (!last) check({ rate: r.rate }); // the list is a hash in a row: only the rate can be checked against older rows
-      else if (key(r.rate, r.list_hash) !== key(last.rate, last.list_hash)) times.push(r._t);
-      last = r; bare = [];
-    } else bare.push(r);
-  }
-  if (now) {
-    if (last && key(now.rate, listHash(now.features)) !== key(last.rate, last.list_hash)) {
-      // changed since the last row that recorded them: nothing after that row is known to be from the old settings
-      times.push(last._t + 1);
+    const scope = holdoutScope(r);
+    if (recorded(r)) {
+      if (last.has(scope) && key(last.get(scope)) !== key(r)) add(scope, r._t);
+      last.set(scope, r);
     }
-    check(now);
+    const k = `${r.feature}\u0000${r.session_id}`;
+    if (arms.has(k) && arms.get(k) !== r.arm && r._t - (flipped.get(scope) ?? -Infinity) > FLIP_GROUP_MS) { add(scope, r._t); flipped.set(scope, r._t); }
+    arms.set(k, r.arm);
   }
-  let group = -Infinity;
-  for (const t of flips) if (t - group > FLIP_GROUP_MS) { times.push(t); group = t; }
-  return [...new Set(times)].sort((a, b) => a - b);
+  // changed since the last row that recorded the saved settings: nothing after that row is known to be from them
+  const saved = last.get('*');
+  if (now && saved && key(now) !== key(saved)) add('*', saved._t + 1);
+
+  // Sign 3, walking back in time. A later override row of the same project that agrees with the old row explains it.
+  let nextSaved = null;
+  const nextHere = new Map(); // project -> next row that recorded its settings
+  const latest = new Map(); // the settings that contradict -> time of the last contradicted row
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const r = sorted[i];
+    if (recorded(r)) {
+      nextHere.set(r.project || '', r);
+      if (holdoutScope(r) === '*') nextSaved = r;
+      continue;
+    }
+    const known = nextSaved || now;
+    const own = nextHere.get(r.project || '');
+    if (!known || !contradicts(r, known) || (own?.persisted === false && !contradicts(r, own))) continue;
+    if (!latest.has(key(known))) latest.set(key(known), r._t);
+  }
+  for (const t of latest.values()) add('*', t + 1);
+
+  return new Map([...found].map(([scope, times]) => [scope, [...times].sort((a, b) => a - b)]));
 }
 
-// The first change after an assignment at `at`, or Infinity.
-export const holdoutUntil = (at, changes) => (changes || []).find((t) => t > at) ?? Infinity;
+// The first change after the assignment row `row`, in its scope, or Infinity.
+export const holdoutUntil = (row, changes) => (row && changes?.get(holdoutScope(row))?.find((t) => t > row._t)) ?? Infinity;

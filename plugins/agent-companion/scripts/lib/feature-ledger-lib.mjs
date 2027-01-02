@@ -14,7 +14,7 @@ import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tok
 import { newExtraState, scanExtra, extraWantsLine, mergeExtra, savingEventsExtra as savingEventsExtraA } from './feature-ledger-estimators.mjs';
 import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS, apiBudgetDollars, projectTierGuardrail, noticeHoldStats } from './feature-ledger-estimators-telemetry.mjs';
 import { hashId } from './code-index/repos.mjs';
-import { holdoutChangeTimes, holdoutUntil } from './holdout-changes.mjs';
+import { holdoutChanges, holdoutUntil } from './holdout-changes.mjs';
 import { codeIndexUse } from './feature-ledger-ci-use.mjs';
 import { outcomeCounters, finalizeOutcomes, OUTCOME_COUNTERS } from './feature-ledger-outcomes.mjs';
 
@@ -645,7 +645,7 @@ export function holdoutDifference(sessions, { seed = 11, reps = 400 } = {}) {
 // every pair is listed in `pairs` with its own n and interval. Returns one estimate per feature that has rows.
 // reviews: Map session id -> number of reviewVerdicts rows in the session (the denominator of the review_fix rate). costOf(id): the feature's own
 // cost as % of total usage (netted from an outcome saving; the usage difference is already net of it).
-export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN, reviews = new Map(), costOf = () => 0, sizeOf = () => null, now = null, changes = holdoutChangeTimes(rows, now) }) {
+export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN, reviews = new Map(), costOf = () => 0, sizeOf = () => null, now = null, changes = holdoutChanges(rows, now, registry) }) {
   const byFeature = new Map(); // feature -> Map(pair -> { base, mode, first, treated: Set, control: Set })
   const controls = new Map(); // feature -> Map(base -> { pair, first, ids: Set }): a control session ran the feature unchanged, whatever contrast the others were in
   const seen = new Set();
@@ -659,7 +659,7 @@ export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, m
       const cm = controls.get(r.feature) || new Map(); controls.set(r.feature, cm);
       const bk = String(r.base ?? '?');
       const c = cm.get(bk) || { pair: `${r.base ?? '?'}->${r.mode ?? '?'}`, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, ids: new Set(), at: new Map() }; cm.set(bk, c);
-      c.first = Math.min(c.first, r._t); c.ids.add(r.session_id); c.at.set(r.session_id, r._t);
+      c.first = Math.min(c.first, r._t); c.ids.add(r.session_id); c.at.set(r.session_id, r);
       continue;
     }
     const pair = `${r.base ?? '?'}->${r.mode ?? '?'}`;
@@ -667,7 +667,7 @@ export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, m
     const g = pairs.get(pair) || { pair, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, treated: new Set(), control: new Set(), at: new Map(), voided: { treated: new Set(), control: new Set() } }; pairs.set(pair, g);
     g.first = Math.min(g.first, r._t);
     if (stale) { g.voided.treated.add(r.session_id); continue; }
-    g.treated.add(r.session_id); g.at.set(r.session_id, r._t);
+    g.treated.add(r.session_id); g.at.set(r.session_id, r);
   }
   // A control session is compared with every treated pair of its feature that has the same base value (block->warn and warn->off are
   // separate contrasts with separate bases, so a control never crosses into the other step). Sets: no session twice inside one pair.
@@ -739,13 +739,13 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   };
 }
 
-function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map(), costPct = 0, sizeOf = () => null, changes = [] }) {
+function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map(), costPct = 0, sizeOf = () => null, changes = new Map() }) {
   const OUT = [['usage', (s) => s.mainUnits + s.subUnits], ['corrections', (s) => s.corrections || 0], ['partials', (s) => s.partials || 0], ['denies', (s) => s.denies || 0]];
   {
     // Each session counts from its own moment (trialView); the others are left out and tallied by reason and arm.
     const treated = []; const control = []; const ids = new Map(); const left = {};
     const out = (reason, arm, n = 1) => { const o = left[reason] || (left[reason] = { treated: 0, control: 0 }); o[arm] += n; };
-    const take = (sid, arm, list) => { const at = g.at?.get(sid); const v = trialView(scan.sessions.get(sid), at, holdoutUntil(at, changes)); if (v.view) { list.push(v.view); ids.set(v.view, sid); } else out(v.reason, arm); };
+    const take = (sid, arm, list) => { const row = g.at?.get(sid); const v = trialView(scan.sessions.get(sid), row?._t, holdoutUntil(row, changes)); if (v.view) { list.push(v.view); ids.set(v.view, sid); } else out(v.reason, arm); };
     for (const sid of g.treated) take(sid, 'treated', treated);
     for (const sid of g.control) take(sid, 'control', control);
     if (g.voided) { out('rows-before-fix', 'treated', g.voided.treated.size); out('rows-before-fix', 'control', g.voided.control.size); }
@@ -892,7 +892,7 @@ function ciArms(scan, rows, feature, changes) {
     if (r.feature !== feature || !r.session_id || arms.has(r.session_id)) continue;
     if (r.arm !== 'holdout' && r.arm !== 'control') continue;
     const s = scan.sessions?.get(r.session_id);
-    if (s && Number.isFinite(s.start)) arms.set(r.session_id, { arm: r.arm === 'holdout' ? 't' : 'c', proj: s.proj, until: holdoutUntil(r._t, changes) });
+    if (s && Number.isFinite(s.start)) arms.set(r.session_id, { arm: r.arm === 'holdout' ? 't' : 'c', proj: s.proj, until: holdoutUntil(r, changes) });
   }
   return arms;
 }
@@ -956,7 +956,7 @@ export function codeIndexGuards({ scan, rows }) {
 }
 
 // code_index: discovery tokens per session, held-out (treated) against control.
-export function codeIndexReader({ scan, telemetry, minTreated = HOLDOUT_MIN, changes = holdoutChangeTimes(telemetry?.holdout) }) {
+export function codeIndexReader({ scan, telemetry, minTreated = HOLDOUT_MIN, changes = holdoutChanges(telemetry?.holdout) }) {
   const calls = scan?.calls || {}; const rows = telemetry?.codeIndex || [];
   const arms = ciArms(scan, telemetry?.holdout, 'code_index', changes);
   const injected = new Map();
@@ -1077,7 +1077,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     c /= ids.length; s /= ids.length;
     return Math.max(c, s) > 0 ? { value: Math.max(c, s), source: s > c ? 'saving' : 'cost' } : null;
   };
-  const changes = holdoutChangeTimes(telemetry.holdout, holdoutNow);
+  const changes = holdoutChanges(telemetry.holdout, holdoutNow, registry);
   const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total, reviews, costOf, sizeOf, changes });
   const holdOf = new Map(hold.map((h) => [h.feature, h]));
   // L13: the code_index outcome reader (a missing scan.calls or telemetry reads as no data: unproven)

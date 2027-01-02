@@ -7,7 +7,7 @@
 import { homedir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { stateDir, telemetryDir, holdoutSettings } from '../hooks/lib/context.mjs';
+import { stateDir, telemetryDir, persistedHoldoutSettings } from '../hooks/lib/context.mjs';
 import { renderHtml } from './lib/feature-ledger-html.mjs';
 import { budgetDir } from './ci-budget.mjs';
 import { scanTranscripts, collectTelemetry, priorHistory, buildLedger, writeLedger } from './lib/feature-ledger-lib.mjs';
@@ -36,6 +36,10 @@ export function parseArgs(argv, now = Date.now()) {
   if (since >= until) throw new Error('--since must be before --until');
   return { ...a, since, until, custom: !!(a.since || a.until) };
 }
+
+// The hold-out settings "now", for the change dating: the saved configuration, and only for a window that ends at the present
+// (a window that ended earlier says nothing about what was set since).
+export const holdoutNowFor = (until, now) => (until >= now ? persistedHoldoutSettings() : null);
 
 const f2 = (n) => (n == null ? '   -  ' : n.toFixed(2).padStart(6));
 
@@ -70,7 +74,8 @@ export function renderTable(ledger) {
 }
 
 async function main() {
-  const args = parseArgs(process.argv.slice(2));
+  const startedAt = Date.now();
+  const args = parseArgs(process.argv.slice(2), startedAt);
   const root = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, 'projects') : join(homedir(), '.claude', 'projects');
   const dir = args.outDir ? resolve(args.outDir) : join(stateDir(), 'ledger'); // --out-dir: the ledger files, history and scan cache all live there
   const t0 = Date.now();
@@ -81,7 +86,7 @@ async function main() {
   const telemetry = await collectTelemetry(telemetryDir(), args.since, args.until, { grantsDir: budgetDir(), unread: telemetryUnread });
   if (telemetryUnread.length) process.stderr.write(`feature-ledger: telemetry ${unreadNote(telemetryUnread)}\n`);
   const adhoc = args.custom || !!args.projectPrefix; // a filtered or custom-window run never enters history
-  const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: adhoc ? {} : priorHistory(dir, args.since), projectPrefix: args.projectPrefix, windowKind: args.custom ? 'custom' : 'default', unread: telemetryUnread, holdoutNow: holdoutSettings() });
+  const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: adhoc ? {} : priorHistory(dir, args.since), projectPrefix: args.projectPrefix, windowKind: args.custom ? 'custom' : 'default', unread: telemetryUnread, holdoutNow: holdoutNowFor(args.until, startedAt) });
   const file = writeLedger(dir, ledger);
   if (!adhoc) { if (ledger.totals.incomplete) noteLedgerIncomplete(dir, ledger.totals.unread_note, ledger.totals.unread_files); else clearLedgerIncomplete(dir); } // the weekly run prints nothing anyone reads: the scout shows this note
   let htmlFile = null;
