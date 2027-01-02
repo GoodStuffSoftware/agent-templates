@@ -6,7 +6,7 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 
 ### Fixed
 
-- **PowerShell commands can no longer slip a push past the guards.** A backslash or text joined to a quoted word no longer hides a push to main or a remote delete from a worker's git checks.
+- **PowerShell commands can no longer slip a push past the guards.** Quoting, line continuations, commas and wrapper commands no longer hide a delete of main, and a stopped worker is refused any PowerShell command that cannot be read with certainty.
 
 ## 0.36.30 — 2027-01-02
 

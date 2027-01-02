@@ -226,11 +226,36 @@ const HEREDOC = /^([\s\S]*?\s-m[ \t]+)"\$\(cat <<(['"])([A-Za-z_][A-Za-z0-9_]*)\
 // redirects, a lone &, $, backticks, ( ) { } (substitution, expansion, subshell, brace expansion), # (comment), a backslash that starts a word
 // or ends a line. Inside "..." no $, backtick or backslash; inside '...' anything. Each word keeps its quote kind ('single', 'double', or null
 // for bare or mixed) because a commit message must be one quoted literal.
-// 0.36.31: in PowerShell a backslash is an ordinary character, and anything this cannot read as PowerShell would is refused: quoted text with
-// something attached (PowerShell ends the argument at the closing quote, or starts a comment), --%, a splatted @name, and a quoted argument
-// that Windows PowerShell 5.1 would hand to git as none or as more than one.
+// 0.36.31: in PowerShell a backslash is an ordinary character, and anything this cannot read with certainty is refused. Outside quotes:
+// backtick $ @ # , % ( ) { } < > a lone & or |, and a CR without an LF (PS_NON_ASCII below covers curly quotes and odd blanks). In quotes: text attached to the closing quote
+// (PowerShell ends the argument there, or starts a comment), a " outside a commit message (git would strip it and read another argument), and
+// an argument that Windows PowerShell 5.1 would hand to git as none or as more than one. '' inside '...' is one apostrophe.
+//
+// Threat model: this guard catches a worker's mistakes, not a worker that sets out to hide a command. It must stop any command
+// a worker could plausibly write by accident that pushes to or deletes a protected branch (and, for the stopped-worker limit,
+// anything that runs git outside the worker's repository). It must not refuse normal commands. In PowerShell it refuses what
+// it cannot read with certainty. Forms that only appear when someone hides a command on purpose are out of scope.
 const PS_ATTACHED = 'quoted text with something attached to it (PowerShell reads it as separate arguments or a comment); quote the whole argument';
 const PS_NATIVE = 'PowerShell would not pass this quoted text to git as one argument (it is empty, or holds " or a trailing backslash); reword it';
+const PS_INNER_QUOTE = 'a " inside a quoted argument is only allowed in a commit message (git would strip it and read something else)';
+
+// A PowerShell quoted string starting at s[i]: { text, end } (end: the closing quote), or null. '' inside '...' is one apostrophe.
+function psQuoted(s, i) {
+  const q = s[i];
+  let text = '';
+  for (let from = i + 1; ;) {
+    const j = s.indexOf(q, from);
+    if (j < 0) return null;
+    text += s.slice(from, j);
+    if (q !== "'" || s[j + 1] !== "'") return { text, end: j };
+    text += q;
+    from = j + 2;
+  }
+}
+
+// Is the next word the value of a commit's -m?
+const isMessage = (words) => words[words.length - 1]?.v === '-m'
+  && words.some((x) => x.v === 'commit') && !words.some((x) => x.v === '--');
 
 // Would Windows PowerShell 5.1 pass `v` to a program as exactly one argument? It wraps `v` in quotes only when it has a blank outside
 // double quotes and escapes nothing, so the program's own parser can split it, or run it into what follows. Every reading of "" counts.
@@ -265,9 +290,7 @@ function scan(s, shell = 'bash') {
     w.v += text;
     if (kind !== 'bare' || w.kinds[w.kinds.length - 1] !== 'bare') w.kinds.push(kind);
   };
-  let bad = null; // PowerShell: a bare word it reads differently
   const endWord = () => {
-    if (ps && w && w.kinds.every((k) => k === 'bare') && (w.v === '--%' || /^@[A-Za-z_?]/.test(w.v))) bad = `"${clip(w.v)}" (PowerShell stop-parsing or splatting) is not allowed`;
     if (w) words.push({ v: w.v, quoted: w.kinds.length === 1 && w.kinds[0] !== 'bare' ? w.kinds[0] : null });
     w = null;
   };
@@ -280,11 +303,12 @@ function scan(s, shell = 'bash') {
     const c = s[i];
     const n = s[i + 1];
     if (ps && (c === "'" || c === '"')) {
-      const j = s.indexOf(c, i + 1);
-      if (j < 0) return { why: 'unterminated quote' };
-      const t = s.slice(i + 1, j);
+      const q = psQuoted(s, i);
+      if (!q) return { why: 'unterminated quote' };
+      const { text: t, end: j } = q;
       if (c === '"' && /[$`]/.test(t)) return { why: 'a "..." string with $ or a backtick (use single quotes)' };
       if (w || !/^[ \t\r\n;&|]?$/.test(s[j + 1] ?? '')) return { why: PS_ATTACHED };
+      if (t.includes('"') && !isMessage(words)) return { why: PS_INNER_QUOTE };
       if (!psOneArg(t)) return { why: PS_NATIVE };
       piece(c === "'" ? 'single' : 'double', t);
       i = j;
@@ -300,6 +324,8 @@ function scan(s, shell = 'bash') {
       if (/[$`\\]/.test(t)) return { why: 'a "..." string with $, a backtick or a backslash (use single quotes)' };
       piece('double', t);
       i = j;
+    } else if (ps && (/[@,%]/.test(c) || (c === '#' && w) || (c === '\r' && n !== '\n'))) {
+      return { why: `${c === '\r' ? 'a carriage return on its own' : `"${c}"`} outside quotes is not allowed in PowerShell (quote the whole argument)` };
     } else if (c === ' ' || c === '\t') endWord();
     else if (c === ';' || c === '\n' || c === '\r') endSeg();
     else if (c === '&') { if (n !== '&') return { why: 'background & is not allowed' }; endSeg('&&'); i += 1; }
@@ -314,7 +340,7 @@ function scan(s, shell = 'bash') {
     } else piece('bare', c);
   }
   endSeg();
-  return bad ? { why: bad } : { segs };
+  return { segs };
 }
 
 // The options each verb may carry, and nothing else (default-deny: git also accepts shortened long options, so a list of bad ones would leak).

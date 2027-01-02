@@ -23,7 +23,13 @@
 // delete (a `cd <dir> &&` is fine) or pushes again after it. A missing ref, a git error or timeout, or any doubt keeps the
 // refusal.
 // For the PowerShell tool the command is read both as bash and as PowerShell, and a delete found by either reading counts.
+// A second, cruder check (psBackstop) then denies anything that still looks like deleting a protected branch.
 // poll-guard.mjs wires it. Fails open.
+//
+// Threat model: this guard catches a worker's mistakes, not a worker that sets out to hide a command. It must stop any command
+// a worker could plausibly write by accident that pushes to or deletes a protected branch (and, for the stopped-worker limit,
+// anything that runs git outside the worker's repository). It must not refuse normal commands. In PowerShell it refuses what
+// it cannot read with certainty. Forms that only appear when someone hides a command on purpose are out of scope.
 
 import { existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -126,11 +132,20 @@ export function pushDeleteInWords(rawWords, depth = 0, shell = 'bash') {
   return empty ? `empty-source ${empty}` : null;
 }
 
+// Every character PowerShell takes as a quote.
+const PS_QUOTE_CHARS = /['"\u2018-\u201E]/g;
+
+// Can the command hold a `push` at all? The text is looked at as the shell would join it: PowerShell drops backticks and quotes
+// (`pu`sh`), bash drops the backslash before a letter (`pus\h`).
+const mentionsPush = (s, shell) => (shell === 'powershell'
+  ? /push/i.test(s.replace(/`/g, '').replace(PS_QUOTE_CHARS, ''))
+  : /push/.test(s.replace(/\\([A-Za-z])/g, '$1')));
+
 /** The first deleting push in a command line, or null. Never throws. */
 export function pushDeleteHits(command, depth = 0, shell = 'bash') {
   try {
     const s = String(command ?? '');
-    if (!/push/i.test(s)) return null;
+    if (!mentionsPush(s, shell)) return null;
     for (const as of shell === 'powershell' ? ['bash', 'powershell'] : ['bash']) {
       for (const seg of scanCommand(s, as).segments) {
         const hit = pushDeleteInWords(wordsOf(seg.text, as), depth, as);
@@ -138,6 +153,71 @@ export function pushDeleteHits(command, depth = 0, shell = 'bash') {
       }
     }
     return null;
+  } catch { return null; }
+}
+
+// --- PowerShell backstop -------------------------------------------------------------------------------
+// The readings above follow PowerShell's rules, and any rule they miss is a delete that gets through. This one follows none: it
+// takes the backticks and quotes out, cuts at every separator, and denies a piece that holds `git`, later `push`, and later a
+// delete of a protected branch. So wrapper strings (iex, powershell -c, cmd /c, Start-Process) are judged too. The price is that
+// text which only mentions such a command (a commit message, a comment) is denied as well.
+const PROTECTED = ['main', 'master', 'head'];
+
+// The pieces of each simplified copy: quotes dropped or turned into blanks ('x':main is two arguments), parentheses cutting or
+// not (`git -C (pwd) push`, `-ArgumentList @('push', ...)`).
+function backstopPieces(command) {
+  const joined = String(command)
+    .replace(/`(?:\r\n|\r|\n)/g, ' ') // a line continuation
+    .replace(/`/g, '')
+    .replace(/[\d*]?>&\d/g, ' '); // 2>&1 is not a separator
+  const pieces = [];
+  for (const copy of [joined.replace(PS_QUOTE_CHARS, ''), joined.replace(PS_QUOTE_CHARS, ' ')]) {
+    pieces.push(...copy.split(/[;|&(){}\r\n]/), ...copy.replace(/@?\(|\)/g, ' ').split(/[;|&{}\r\n]/));
+  }
+  return pieces.map((p) => p.replace(/^\s*(?:\$[\w:]+\s*\+?=\s*)+/, '').split(/[\s,]+/).filter(Boolean));
+}
+
+// What one piece deletes: { flag } for --mirror and --prune, else the names deleted as [{ hit, name }].
+function backstopDeletes(words) {
+  const git = words.findIndex((w) => base(w) === 'git');
+  const push = git < 0 ? -1 : words.findIndex((w, k) => k > git && w.toLowerCase() === 'push');
+  if (push < 0) return { names: [] };
+  const rest = words.slice(push + 1);
+  const all = rest.find((w) => /^--(?:mirror|prune)$/i.test(w));
+  if (all) return { flag: all.toLowerCase() };
+  const flag = rest.some((w) => /^--delete$/i.test(w)) ? '--delete' : rest.some((w) => /^-[vqnfu46]*d[vqnfud46]*$/i.test(w)) ? '-d' : null;
+  const short = (w) => w.replace(/^\+?:?/, '').replace(/^(?:refs\/)?heads\//i, '').toLowerCase();
+  const names = rest.filter((w) => /^\+?:./.test(w)).map((w) => ({ hit: `empty-source ${w}`, name: short(w) }));
+  if (flag) names.push(...rest.filter((w) => !w.startsWith('-')).map((w) => ({ hit: flag, name: short(w) })));
+  return { names };
+}
+
+// guard.mergeTarget and each remote's default branch, as this clone knows them.
+function extraProtected(cwd, until) {
+  const out = [];
+  try {
+    const git = gitRunner(Math.min(until, Date.now() + GIT_MS));
+    const target = git(cwd, ['config', '--get-all', 'guard.mergeTarget']);
+    if (target.status === 0) for (const t of target.stdout.split(/\r?\n/).filter(Boolean)) out.push(t, t.split('/').pop());
+    const heads = git(cwd, ['for-each-ref', '--format=%(symref)', 'refs/remotes/*/HEAD']);
+    if (heads.status === 0) for (const h of heads.stdout.split(/\r?\n/).filter(Boolean)) out.push(h.replace(/^refs\/remotes\/[^/]+\//, ''));
+  } catch { /* the built-in names still apply */ }
+  return out.map((n) => n.toLowerCase());
+}
+
+/** A PowerShell command that looks like deleting a protected branch: the deleting form, or null. Never throws. */
+export function psBackstop(command, cwd = null, { until = Date.now() + DEADLINE_MS } = {}) {
+  try {
+    const pieces = backstopPieces(command);
+    const found = [];
+    for (const words of pieces) {
+      const d = backstopDeletes(words);
+      if (d.flag) return d.flag;
+      found.push(...d.names);
+    }
+    if (!found.length) return null;
+    const known = (list) => found.find((f) => list.includes(f.name) || list.includes(f.name.split('/').pop()));
+    return (known(PROTECTED) ?? (cwd ? known(extraProtected(cwd, until)) : undefined))?.hit ?? null;
   } catch { return null; }
 }
 
@@ -316,11 +396,14 @@ export function pushDeleteGuard(payload, { env = process.env, guardInstalled = c
   const command = payload?.tool_input?.command;
   if (typeof command !== 'string' || PUSH_DELETE_ACK.test(command)) return null;
   const shell = payload?.tool_name === 'PowerShell' ? 'powershell' : 'bash';
-  const hit = pushDeleteHits(command, 0, shell) ?? emptyVariableSource(command);
+  const parsed = pushDeleteHits(command, 0, shell) ?? emptyVariableSource(command);
+  const until = Date.now() + SHARED_MS;
+  const backstop = shell === 'powershell' ? psBackstop(command, payload?.cwd, { until }) : null;
+  const hit = parsed ?? backstop;
   if (!hit) return null;
   if (CLEANUP_GRAMMAR.test(command.trim()) && guardInstalled(env)) return null;
-  const until = Date.now() + SHARED_MS;
-  if ((hit === '--delete' || hit === '-d') && deletesOnlyMerged(command, payload?.cwd, { now, until })) return null;
+  // A delete of a protected branch is never a merged-branch clean-up, whatever else the command starts with.
+  if (!backstop && (hit === '--delete' || hit === '-d') && deletesOnlyMerged(command, payload?.cwd, { now, until })) return null;
   const rule = hit.startsWith('empty-source from empty ') ? 'empty-variable-source' : hit.split(' ')[0];
   return { kind: 'push-delete', message: PUSH_DELETE_MSG, mode: 'deny', detail: `${hit}: ${command}`, rule, tipMerged: deletedTipMerged(command, payload?.cwd, { until, shell }) };
 }
