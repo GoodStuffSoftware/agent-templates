@@ -1,6 +1,7 @@
 # ADR 0011: our own cross-project code index and transcript index, linked to memories
 
 **Status:** Accepted (2026-12-07), release 0.36.0. Supersedes ADR 0009. Decided 2026-12-16: the code graph is removed in 0.36.21 (see [Decision 2026-12-16](#decision-2026-12-16-graphify-removed)). Amended 2026-12-13 for 0.36.20: [new worktrees](#amendment-03620-new-worktrees). The `lesson_recall` part is superseded: it was removed in 0.36.27, and what this record says about it is history.
+The 2026-12-17 decision not to build the search hook is superseded by [ADR 0017](0017-code-search-trial.md) (0.36.32).
 **Date:** 2026-12-07
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
 **Code:** `scripts/code-index.mjs`, `scripts/lib/code-index/*.mjs`, `hooks/code-store.mjs`,

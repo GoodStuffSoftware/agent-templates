@@ -655,7 +655,7 @@ The opt-in code graph was removed in 0.36.21 and nothing writes this file any mo
 
 The hooks write rows only while their option is on (`code_store`, `code_index`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). The code graph's own file is retired: see [`code-graph.jsonl`: retired](#code-graphjsonl-retired-03621).
 
-Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows: `""` for the lead, else the subagent id; the CLI rows listed under [who asked and where the answer came from](#who-asked-and-where-the-answer-came-from) carry `agent` too: the worker's id, or `null`; other CLI rows carry none), `feature` (`code_index`) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
+Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows: `""` for the lead, else the subagent id; the CLI rows listed under [who asked and where the answer came from](#who-asked-and-where-the-answer-came-from) carry `agent` too: the worker's id, or `null`; other CLI rows carry none), `feature` (`code_index`, or `code_search_trial` for the [search trial rows](#code-search-trial-rows)) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
 
 | `action` | other fields | meaning |
 |---|---|---|
@@ -670,6 +670,25 @@ Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), 
 | `anchor` | `memory` (a `hashId`), `old`, `new` | a memory anchor was added or its state changed (`fresh`, `changed`, `stale`, `moved`, `missing`, `path-only`). |
 
 Lesson recall was removed in 0.36.27. Its old `recall` rows are ignored.
+
+#### Code search trial rows
+
+Written while `code_search_trial` and `code_index` are on: one row per search for plain code names, with `feature: "code_search_trial"` and `action: "search"`. What counts as a search: [CODE-INDEX.md](CODE-INDEX.md#search-trial). The rows stay on this machine. Failed PowerShell searches are not logged.
+
+| Fields | Meaning |
+|---|---|
+| `ts`, `session_id`, `agent_id`, `agent_type` | join to the transcript; `agent_id` is empty for the lead |
+| `arm`, `arm_key`, `trial_version`, `plugin_version` | the half (`served` or `control`) and the rules it was chosen under |
+| `search_id`, `tool_use_id`, `repeat_of_search_id` | the search, and the earlier call it repeats |
+| `event` | `post`, or `failed` (a Bash call that exited non-zero) |
+| `tool`, `form`, `list`, `query`, `names` | what was searched; `query` is capped at 300 characters |
+| `eligible`, `in_comparison` | whether the row counts |
+| `index_state`, `index_hits`, `index_paths`, `index_paths_total` | what the index found; up to 20 repo-relative paths |
+| `grep_paths`, `grep_paths_total` | what the search itself found, up to 20 paths |
+| `would_serve`, `would_reason`, `served` | `served` is true only in the served half when there was an answer |
+| `added_chars`, `added_ms`, `lookup_ms` | size of the added text; time for the whole hook and for the lookup |
+
+`would_reason` is `none`, `stale`, `dirty`, `no_view`, `no_index`, `no_match`, `error`, `timeout` or `failed_call_no_delivery`. Some rows are logged only, with `eligible: false` and no lookup: `filters_command_output` (a grep that only filters a command's output; also `in_comparison: false` and no `arm`), `form:git-grep`, `form:findstr` and `form:select-string`.
 
 #### Who asked and where the answer came from
 
@@ -692,7 +711,7 @@ A field that does not apply to a row is left out (a rewritten grep has no wait, 
 
 Example `query` row, a worker's first search in a new worktree that waited 1.2 seconds and was answered from the main checkout's copy: `{"action":"query","agent":"wk-2","folder":"<16 hex>","from":"main-copy","kick":"pending","wait_ms":1204,"wait_why":"limit","kind":"text","scope":"here","hits":1,...,"ms":1290,"source":"cli"}`.
 
-`pass:` reasons on `rewrite` rows, as the code writes them. `kind: "grep-compat"` (`bash-tail.mjs`): `findstr` and `git-<subcommand>` (`git-grep`), `parse` (the command is not a simple grep or rg line the index can answer), `pattern` (the pattern is not a whole word or fixed string), `logs-config` (an operand is a log, config or lock file, or a `logs` or `.env` folder), `no-repo` (no git root, or the repo is not listed in `code_index_projects`), `no-index`, `not-indexed`, `stale` (the repo's HEAD moved since the last sync), `dirty` (files edited since the last sync), `shadow-disabled` (two shadow mismatches in 24 hours switched rewrites off for that repo). `kind: "read-narrow"` (`read-cap.mjs`): `no-index`, `not-indexed`, `symbol-not-in-file` (the symbol searched for is not defined in the file being read). `kind: "grep-context"` (`subagent-context.mjs`): `no-definition`.
+`pass:` reasons on `rewrite` rows, as the code writes them. `kind: "grep-compat"` (`bash-tail.mjs`): `findstr` and `git-<subcommand>` (`git-grep`), `parse` (the command is not a simple grep or rg line the index can answer), `pattern` (the pattern is not a whole word or fixed string), `logs-config` (an operand is a log, config or lock file, or a `logs` or `.env` folder), `no-repo` (no git root, or the repo is not listed in `code_index_projects`), `no-index`, `not-indexed`, `stale` (the repo's HEAD moved since the last sync), `dirty` (files edited since the last sync), `shadow-disabled` (two shadow mismatches in 24 hours switched rewrites off for that repo). `kind: "read-narrow"` (`read-cap.mjs`): `no-index`, `not-indexed`, `symbol-not-in-file` (the symbol searched for is not defined in the file being read). `kind: "grep-context"` (`subagent-context.mjs`): `no-definition`, and `trial` (the [search trial](#code-search-trial-rows) counts the call, so the definition note is left out).
 
 Two further pass reasons are decided when the rewritten command runs, so they appear as the `reason` of a `fallback-exec` row, not as a `rewrite` outcome: `pass:unindexed-in-scope` (a file in the grep's scope is not in the index) and `pass:tokenizer-old` (the store was built by an older tokenizer). The other `fallback-exec` reasons are `no index`, `not in an indexed view`, `index partial` (the view's build or catch-up is unfinished), `not handled: <why>` and `error: <message>`.
 

@@ -4,6 +4,10 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 
 ## 0.36.32 — 2027-01-02
 
+### Added
+
+- **Code search trial, off by default.** With `code_search_trial` and the code index on, half of searches for plain code names get the index's file and line for each name added next to the normal results, so the two halves can be compared.
+
 ### Changed
 
 - **Changing the hold-out settings no longer mixes the two groups.** If you change the share of held-out sessions or the list of features, the usage report now counts each session already assigned only up to that change.
