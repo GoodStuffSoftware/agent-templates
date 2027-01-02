@@ -14,6 +14,9 @@ the same search by the same agent always lands on the same side. Both halves run
 compared.
 
 - The search always runs as typed. Nothing is rewritten, blocked or denied, and any failure in the hook adds nothing.
+- A stale index adds nothing: the head moved, edited files are not yet indexed, or a file no longer has the size and
+  modified time it was indexed with.
+- The added text starts with `[code-search]`, so the usage report charges it to this trial and not to `code_index`.
 - It covers the Grep tool and `grep`, `egrep` and `rg` in Bash and PowerShell, in projects where `code_index` is on.
 - The switch is `code_search_trial`, **off by default** because the plugin is public.
 
@@ -36,7 +39,8 @@ The trial's lookup skips the one `git grep` that `code-index.mjs search` can run
 synchronous, can take up to 1.5 s, and the cap cannot stop it. On 50 names from this repo, 49 got an answer both with
 and without it, with the same text.
 
-Measured on one Windows machine, on this repo:
+Measured on one Windows machine, on this repo, before the check for changed files (one file read of size and time per
+file found) was added:
 
 | What | Median | p95 |
 |---|---|---|

@@ -17,6 +17,7 @@ import { armOf, lookup } from '../hooks/lib/code-search-trial.mjs';
 import { handle } from '../hooks/code-search-trial.mjs';
 import { rowMatches, selectHandlers } from '../hooks/lib/dispatch-match.mjs';
 import { grepContext } from '../hooks/subagent-context.mjs';
+import { attribute } from '../scripts/lib/feature-ledger-lib.mjs';
 
 const PLUGIN = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = join(PLUGIN, 'scripts', 'code-index.mjs');
@@ -105,7 +106,8 @@ T('served half: the text is added next to the result and the row says so', async
   const agent = served('a');
   const { out, rows } = await run(grepCall(agent, NAME));
   assert.equal(out?.hookSpecificOutput.hookEventName, 'PostToolUse', JSON.stringify(rows));
-  assert.match(out.hookSpecificOutput.additionalContext, /^\[code-index\] fetchUserRecord: src\/users\.js:1 \(function\)/);
+  assert.match(out.hookSpecificOutput.additionalContext, /^\[code-search\] From the code index: fetchUserRecord: src\/users\.js:1 \(function\)/);
+  for (const script of ['code-search-trial.mjs', 'bash-exit.mjs', 'dispatch.mjs', null]) assert.equal(attribute(script, out.hookSpecificOutput.additionalContext), 'code_search_trial', String(script));
   assert.deepEqual(Object.keys(out.hookSpecificOutput).sort(), ['additionalContext', 'hookEventName']);
   assert.equal(rows.length, 1);
   const r = rows[0];
@@ -150,6 +152,45 @@ T('a failed Bash call: the served half gets the text; with delivery off nothing 
   const off = await run(p, 'failed', { failureDelivers: false });
   assert.equal(off.out, null);
   assert.deepEqual([off.rows[0].would_serve, off.rows[0].would_reason, off.rows[0].in_comparison, off.rows[0].index_state], [false, 'failed_call_no_delivery', false, 'fresh']);
+});
+
+T('a file changed outside the edit tools gives no line from it; unchanged files still answer', async () => {
+  const dir = join(tmp, 'stale', 'demo');
+  makeRepo(dir, {
+    'src/a.js': 'export function fetchUserRecord(id) {\n  return lookupTable[id];\n}\n',
+    'src/b.js': 'export function saveUserRecord(id) {\n  return lookupTable[id];\n}\n',
+  });
+  build(dir);
+  const ask = (names) => lookup(dir, names, { deadlineMs: 20_000 });
+  const clean = await ask(['fetchUserRecord', 'saveUserRecord']);
+  assert.deepEqual([clean.index_state, clean.hits.map((h) => h.places[0].path)], ['fresh', ['src/a.js', 'src/b.js']], JSON.stringify(clean));
+  writeFileSync(join(dir, 'src', 'a.js'), '// added by a formatter\n' + readFileSync(join(dir, 'src', 'a.js'), 'utf8'));
+  const one = await ask(['fetchUserRecord', 'saveUserRecord']);
+  assert.deepEqual([one.index_state, one.hits.map((h) => h.name), one.paths], ['fresh', ['saveUserRecord'], ['src/b.js']], JSON.stringify(one));
+  const agent = agentIn('served', [NAME], 'stale');
+  const { out, rows } = await run(grepCall(agent, NAME, { cwd: dir }));
+  assert.equal(out, null);
+  assert.deepEqual([rows[0].index_state, rows[0].would_reason, rows[0].would_serve, rows[0].served, rows[0].index_hits], ['stale_file', 'stale_file', false, false, 0]);
+  rmSync(join(dir, 'src', 'b.js'));
+  assert.equal((await ask(['saveUserRecord'])).index_state, 'stale_file');
+});
+
+T('a name is not answered with the definition of a longer name', async () => {
+  const dir = join(tmp, 'partial', 'demo');
+  makeRepo(dir, { 'src/a.js': 'export function getUserById(id) {\n  return id;\n}\n' });
+  build(dir);
+  const got = await lookup(dir, ['getUser'], { deadlineMs: 20_000 });
+  assert.deepEqual([got.index_state, got.hits], ['fresh', []], JSON.stringify(got));
+  assert.equal((await lookup(dir, ['getUserById'], { deadlineMs: 20_000 })).hits[0].places[0].line, 1);
+});
+
+T('a count and a files-without-match search are logged rows with no arm and no lookup', async () => {
+  const agent = served('c');
+  for (const [command, reason] of [[`grep -c ${NAME} src/users.js`, 'count_only'], [`grep -L ${NAME} src/other.js`, 'files_without_match']]) {
+    const { out, rows } = await run(bashCall(agent, command));
+    assert.equal(out, null);
+    assert.deepEqual([rows.length, rows[0].would_reason, rows[0].eligible, rows[0].in_comparison, rows[0].arm, rows[0].index_state], [1, reason, false, false, null, null], command);
+  }
 });
 
 T('nothing and no row: option off, code_index off, project not listed, no repo, not eligible, background', async () => {
@@ -258,7 +299,7 @@ T('failure event through bash-exit: the served half gets the text, and the optio
   assert.equal(on.json?.hookSpecificOutput.hookEventName, 'PostToolUseFailure', on.stdout + on.stderr);
   assert.deepEqual(readRows().slice(before).map((r) => [r.event, r.served]), [['failed', true]]);
   const silent = runHook('hooks/bash-exit.mjs', p, { env: { ...env, CLAUDE_PLUGIN_OPTION_BASH_EXIT_TELEMETRY: 'false' }, cwd: repo });
-  assert.match(silent.json?.hookSpecificOutput.additionalContext ?? '', /code-index/, 'the trial does not depend on the exit log');
+  assert.match(silent.json?.hookSpecificOutput.additionalContext ?? '', /\[code-search\] /, 'the trial does not depend on the exit log');
   const off = runHook('hooks/bash-exit.mjs', p, { env: { ...env, CLAUDE_PLUGIN_OPTION_CODE_SEARCH_TRIAL: 'false' }, cwd: repo });
   assert.deepEqual([off.status, off.stdout], [0, '']);
 });
