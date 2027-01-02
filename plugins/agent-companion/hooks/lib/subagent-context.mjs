@@ -265,6 +265,8 @@ export const nameablePath = (s) => (typeof s === 'string' && s && s.length <= 40
 export const EDIT_RECORD = 'Read it, then Edit it to add';
 export const EDIT_RECORD_REFRESHED = 'Read it again (it was refreshed), then Edit it to add'; // only on the refusal where the plugin refreshed the record
 export const deliverableNote = (d) => `Findings go to ${d}; Write or Edit works on it.`;
+// The size notice's order when the brief names an output file: that file first, the record second.
+const firstFile = (d) => `first write ${d} (Write or Edit works on it), so your findings are in the file your brief names.`;
 // The brief forbids writing where the record is kept (auto-handoff.mjs recordBanned): no ask to write it, the final reply is the handoff.
 export const REPORT_IS_HANDOFF = 'Your brief forbids writing where the handoff record is kept, so write no handoff record: put what is done, what is left and the exact next step in your final reply, starting "DONE: partial".';
 
@@ -319,12 +321,16 @@ export function subagentNoticeText(kinds, threshold, variant = 'writer', info = 
   const del = nameablePath(info.deliverable);
   if (info.banned) return `${lead}${variant === 'readonly' ? 'then stop reading. ' : 'commit and push WIP. '}${REPORT_IS_HANDOFF}${del ? ` Your deliverable is ${del}: Write or Edit works on it.` : ''}`;
   if (variant === 'readonly') {
-    if (auto) return `${ctxHead}the record is at ${auto}; Read it, then Edit it to add at most 10 lines of ${del ? 'what is left' : 'findings and what is left'} under its heading${del ? `. ${deliverableNote(del)} Return` : ', and return'} "${HANDOFF_RETURN.replace('<path>', auto)}".`;
+    if (auto) return del
+      ? `${ctxHead}${firstFile(del)} Then the record is at ${auto}; Read it, then Edit it to add at most 10 lines of what is left under its heading. Return "${HANDOFF_RETURN.replace('<path>', auto)}".`
+      : `${ctxHead}the record is at ${auto}; Read it, then Edit it to add at most 10 lines of findings and what is left under its heading, and return "${HANDOFF_RETURN.replace('<path>', auto)}".`;
     return `${lead}write your findings so far to ${del ? `${del} (Write or Edit works on it)` : 'your detail file (or the plan file your brief names)'} and return them with what is left; you edit nothing in the repo, so there is nothing to hand off but the findings.`;
   }
-  if (auto) return `${ctxHead}the record is at ${auto}; Read it, then Edit it to add at most 10 lines of ${del ? 'next steps' : 'next steps and findings'} under its heading${del ? `. ${deliverableNote(del)} Push anything safe and return` : ', push anything safe, and return'} "${HANDOFF_RETURN.replace('<path>', auto)}".`;
+  if (auto) return del
+    ? `${ctxHead}${firstFile(del)} Then the record is at ${auto}; Read it, then Edit it to add at most 10 lines of next steps under its heading. Push anything safe and return "${HANDOFF_RETURN.replace('<path>', auto)}".`
+    : `${ctxHead}the record is at ${auto}; Read it, then Edit it to add at most 10 lines of next steps and findings under its heading, push anything safe, and return "${HANDOFF_RETURN.replace('<path>', auto)}".`;
   // 0.31.66: the handoff file starts with the worker's own transcript path, so a successor can search it instead of asking.
   const tr = typeof info.transcript === 'string' && info.transcript && !/[\r\n`]/.test(info.transcript)
     ? ` Top line: transcript: ${info.transcript}` : '';
-  return `${lead}commit and push WIP, write <task>-handoff.md (done, remaining, files, branch and sha, next step; ${HANDOFF_STYLE}), end with "${HANDOFF_RETURN}".${del ? ` Your deliverable is ${del}: Write or Edit works on it.` : ''}${tr}`;
+  return `${lead}${del ? `write ${del} first (Write or Edit works on it), then ` : ''}commit and push WIP, write <task>-handoff.md (done, remaining, files, branch and sha, next step; ${HANDOFF_STYLE}), end with "${HANDOFF_RETURN}".${tr}`;
 }
