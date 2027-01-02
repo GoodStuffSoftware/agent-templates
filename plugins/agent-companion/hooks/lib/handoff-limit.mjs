@@ -87,6 +87,7 @@ export function warnText(ctx, handoff, hard, variant = 'writer', deliverable = n
     const first = readonly ? write.charAt(0).toUpperCase() + write.slice(1) : `Commit and push now; ${write}`;
     return `[agent-companion] Context at ${kTokens(ctx)}: about ${kTokens(left)} left, then calls are refused. ${first}. If about ${warnCalls(left)} more calls finish the work, finish; if not, ${banned ? 'keep what is left for your final reply' : 'note what is left in <task>-handoff.md now'} and go on. One call at a time, no whole-file prints.`;
   }
+  if (banned) return `[agent-companion] Context at ${kTokens(ctx)}${handoff ? ` (handoff notice at ${kTokens(handoff)})` : ''}: ${variant === 'readonly' ? '' : 'commit and push as you go; '}keep your findings and what is left for your final reply.`;
   const lines = `handoff notice at ${kTokens(handoff)}${hard ? `, hard stop at ${kTokens(hard)}` : ''}`;
   if (variant === 'readonly') return `[agent-companion] Context at ${kTokens(ctx)} (${lines}): keep your findings so far in your detail file, so a handoff at any moment loses nothing.`;
   // 0.31.67: the plugin writes the handoff record itself at the notice (lib/auto-handoff.mjs; option subagent_auto_handoff); commit and push as you go.
@@ -144,11 +145,15 @@ export const DENY_STREAK_TEXT = 5; // denied calls in a row from which the reaso
 export const streakPrefix = (n) => (n >= DENY_STREAK_TEXT ? `${n} calls refused: write the handoff now or give your final reply. ` : '');
 
 // The post-release hold keeps the text it had before 0.36.23, character for character (the hold shares this code but not the new rules).
-function heldDenyText(why, variant, auto) {
+function heldDenyText(why, variant, auto, banned = false) {
   const head = '[agent-companion] A post-release hold is on: work is paused and this call is blocked, and so is every call except the handoff. '
     + holdWaitText('subagent')
     + (why ? `Bash and PowerShell allow only plain git add/commit/push/status/diff/log; this command was refused: ${why}. ` : '');
   const rec = typeof auto === 'string' && auto && !/[\r\n`]/.test(auto) ? auto : '';
+  if (banned) {
+    const push = variant === 'readonly' ? '' : 'Push anything safe (plain git add, commit, push, status, diff and log). ';
+    return `${head}${push}${REPORT_IS_HANDOFF} Everything else, including starting agents, stays blocked.`;
+  }
   if (rec) {
     return `${head}The record is at ${rec}: append at most 10 lines of next steps under its heading${variant === 'readonly' ? '' : ' and push anything safe (git add, commit, push, status, diff and log are allowed)'}, then end with "${HANDOFF_RETURN.replace('<path>', rec)}". Everything else, including starting agents, stays blocked.`;
   }
@@ -162,12 +167,13 @@ function heldDenyText(why, variant, auto) {
 // `why`: for a refused Bash/PowerShell command, the specific reason (gitCheck, or the append parser's when the command was aimed at the record or
 // the deliverable); null for every other tool. `more`: { deliverable, tool, refreshed } from the hook (0.36.23; refreshed: the plugin refreshed the record on this very refusal); the post-release hold ignores it.
 export function denyText(ctx, hard, variant = 'writer', why = null, held = false, auto = null, more = null) {
-  if (held) return heldDenyText(why, variant, auto);
+  if (held) return heldDenyText(why, variant, auto, !!(more && more.banned));
   const rec = nameablePath(auto);
   const del = more ? nameablePath(more.deliverable) : '';
   const ret = HANDOFF_RETURN;
   // What the shell allows must be said as it is: plain git everywhere; in Bash, with a record, also a plain append to it (PowerShell stays git-only).
-  const own = rec && del ? 'the record or the deliverable' : (rec ? 'the record' : (del ? 'the deliverable' : ''));
+  const named = more && more.banned ? '' : rec; // a banned record is never offered
+  const own = named && del ? 'the record or the deliverable' : (named ? 'the record' : (del ? 'the deliverable' : ''));
   const rules = own && more && more.tool === 'Bash'
     ? `Bash allows plain git add/commit/push/status/diff/log or plain appends to or reads of ${own} by full path (no sed -i, other file or other pipe)`
     :'Bash and PowerShell allow only plain git add/commit/push/status/diff/log (no pipe, redirect, backtick, $(...) or other command, and only the listed options)';

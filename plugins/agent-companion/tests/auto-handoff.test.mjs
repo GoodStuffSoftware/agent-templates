@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, existsSync, readFileSync, statSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
+import { homedir } from 'node:os';
 import { makeFixture, runHook } from './helpers.mjs';
 import { warnText } from '../hooks/lib/handoff-limit.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
@@ -659,5 +660,39 @@ test('hooks: reading material stays untouched, and a brief that forbids ~/.claud
     assert.doesNotMatch(d, /Edit it to add|write a handoff file/);
     const end = runHook('hooks/runaway-check.mjs', { ...pre(lead, fx.dir), hook_event_name: 'SubagentStop', agent_transcript_path: agentFile, last_assistant_message: 'still going' }, { env: ON });
     assert.equal(end.json?.decision, undefined, 'the report stands as the handoff');
+  } finally { fx.cleanup(); }
+});
+
+test('another worker, or a third person, never names the record folder', () => {
+  const T = '/tmp/w/.claude/tasks/other-job';
+  for (const brief of [`The failed worker's hand-off is ${T}/a-handoff.md`, `The audit put its results in ${T}/scan-detail.md`,
+    `The previous hand-off is ${T}/a-handoff.md`, `Hand-off of the audit is ${T}/a-handoff.md`]) {
+    assert.equal(briefOutputDir(brief), null, brief);
+  }
+  assert.equal(briefOutputDir(`Your hand-off file is ${T}/mine-handoff.md.`), T);
+});
+
+test('an earlier but or except does not drop the ban', () => {
+  const rec = join(homedir(), '.claude', 'agent-companion', 'x-auto-handoff.md');
+  for (const brief of ['You may read ~/.claude, but never write under ~/.claude.', 'Do not push, but write nothing under ~/.claude']) {
+    assert.equal(writeBanned(brief, rec), true, brief);
+  }
+});
+
+test('hooks: the ban holds with the auto hand-off option off', () => {
+  const fx = makeFixture();
+  try {
+    const { lead, agentFile } = layout(fx);
+    const off = { ...ON, CLAUDE_PLUGIN_OPTION_SUBAGENT_AUTO_HANDOFF: 'false' };
+    writeFileSync(agentFile, user('GOAL: build it. Write nothing under ~/.claude.') + say('a1', 118000, 'working'));
+    const t = ctxText(run(lead, fx.dir, off));
+    assert.match(t, /write no handoff record/);
+    assert.doesNotMatch(t, /handoff\.md/);
+    writeFileSync(agentFile, say('a2', 155000, 'more'), { flag: 'a' });
+    const d = reason(run(lead, fx.dir, off));
+    assert.match(d, /write no handoff record/);
+    assert.doesNotMatch(d, /write a handoff file/);
+    const end = runHook('hooks/runaway-check.mjs', { ...pre(lead, fx.dir), hook_event_name: 'SubagentStop', agent_transcript_path: agentFile, last_assistant_message: 'still going' }, { env: off });
+    assert.equal(end.json?.decision, undefined);
   } finally { fx.cleanup(); }
 });

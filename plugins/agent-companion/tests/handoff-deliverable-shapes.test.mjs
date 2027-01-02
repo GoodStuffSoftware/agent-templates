@@ -127,3 +127,28 @@ test('with an ordered file, every other write stays refused', () => {
   assert.equal(call('C:/Box/w/drafts/Widget-setup-state.md'), true);
   assert.equal(call('C:/Box/w/drafts/Widget-setup-work.md'), null);
 });
+
+// --- 0.36.30: quoted or described text is never an order, and more ways of saying one ------------------------------
+test('a fenced, quoted, example or negated line is no order', () => {
+  for (const brief of [
+    'For example: update C:/Box/w/x.md',
+    'e.g. update C:/Box/w/x.md',
+    'Shape of a brief: \n```\nupdate C:/Box/w/x.md\n```\nDone.',
+    '> append your results to C:/Box/w/x.md',
+    'Never do these: \n- update C:/Box/w/x.md',
+    'Check that the tool can open and write to C:/Box/w/sample.md',
+    'For example: \n- update the handoff file.\nCarry on from C:/Box/w/a-handoff.md.',
+  ]) assert.equal(BD(brief), null, brief);
+});
+
+test('clear orders with more words still name the file', () => {
+  for (const brief of [
+    'Append a Stage B section to C:/Box/w/x.md',
+    'Update the state file C:/Box/w/x.md',
+    'Append to your notes file C:/Box/w/x.md',
+    'When done update C:/Box/w/x.md',
+    'Before returning append your results to C:/Box/w/x.md',
+    'Read the notes, then update C:/Box/w/x.md',
+    'Do the review and append your findings to C:/Box/w/x.md',
+  ]) assert.equal(BD(brief), 'C:/Box/w/x.md', brief);
+});

@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join, isAbsolute, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { stateDir, claudeDir, opt } from './context.mjs';
-import { INPUT_CUE, INPUT_AFTER, NOT, NOT_AFTER, WRITE_CUES, ONLY_OUTPUT, underOutputHeading } from './handoff-append.mjs';
+import { INPUT_CUE, INPUT_AFTER, NOT, NOT_AFTER, WRITE_CUES, ONLY_OUTPUT, underOutputHeading, ORDER, joinedOrderOk } from './handoff-append.mjs';
 import { safe } from './runaway.mjs';
 import { redact } from './redact.mjs';
 
@@ -71,7 +71,21 @@ const OUTPUT_CUES = [
   /\b(?:detail|hand-?off|output|deliverable|scratch|scratchpad)(?:\s+(?:file|path|folder|dir|directory))?(?:\s*\([^)\n]{0,40}\))?\s*(?::|=|\bis)\**$/i, // a label: "Detail file:", "Hand-off:"
   /\b(?:details|outputs|report|deliverables|findings|notes|task|work)\s+(?:file|path|folder|dir|directory)(?:\s*\([^)\n]{0,40}\))?\s*(?::|=|\bis)\**$/i, // these words alone often head reading material: "Task:", "Notes:"
 ];
-const SOMEONE_ELSE = /\b(?:another|other|sibling|last|first)\s+(?:worker|agent|task|job|leg|session)\b/i; // "another worker writes its notes to <path>"
+const SOMEONE_ELSE = /\b(?:another|other|sibling|last|first|previous|failed|earlier|prior)\s+(?:worker|agent|task|job|leg|session)\b|\b(?:its|their|his|her)\b|\b(?:worker|agent|task|job|leg|session|reviewer|lead|run)['’]s\b/i; // "another worker writes its notes to <path>"
+
+// A cue with a verb counts only as an order to this worker (imperative or "you"): "the audit put its results in <path>" describes. A label
+// that reads "... is" counts only with "your": "the failed worker's hand-off is <path>" does not.
+const CUE_VERB = /\b(?:write|writes|save|saves|put|puts|append|store|place|keep|leave|create|produce|revise|rewrite)\b/i;
+const ORDERED_VERB = new RegExp(`${ORDER}(?:(?:now|always|[a-z]+ly)\\s+)?(?:write|save|put|append|store|place|keep|leave|create|produce|revise|rewrite)\\b`, 'gi');
+const IS_LABEL = /(?:\bis|\bwill be)\s*\**\s*(?:the\s+)?(?:(?:plan|detail|review)\s+)?(?:file)?$/i;
+function cueCounts(re, before) {
+  const hit = re.exec(before);
+  if (!hit) return false;
+  if (ONLY_OUTPUT.includes(re)) return true;
+  if (IS_LABEL.test(hit[0])) return /\byour\b/i.test(before);
+  if (!CUE_VERB.test(hit[0])) return true;
+  return [...before.matchAll(ORDERED_VERB)].some((m) => joinedOrderOk(before, m[0]));
+}
 
 
 // Is the path at `at` named as a place the worker writes? An input word or a negation in its sentence says no.
@@ -80,7 +94,7 @@ function outputMention(text, at, length) {
   const before = line.split(/[.!?;]\s+/).pop().replace(/[\s"'`(<[]+$/, '');
   const after = text.slice(at + length, at + length + 90);
   if (INPUT_CUE.test(before) || SOMEONE_ELSE.test(before) || NOT.test(before) || NOT_AFTER.test(after.slice(0, 60)) || INPUT_AFTER.test(after)) return false;
-  return OUTPUT_CUES.some((re) => re.test(before)) || underOutputHeading(text, at);
+  return OUTPUT_CUES.some((re) => cueCounts(re, before)) || underOutputHeading(text, at);
 }
 
 // --- Where the brief forbids writing ------------------------------------------------------------------
@@ -112,8 +126,10 @@ export function writeBanned(brief, file) {
         last = m.index + m[0].length;
         const before = seen.replace(/(?:\bP\s*(?:,|\bor\b|\band\b|\bnor\b)\s*)+$/i, '').replace(/[\s"'`(<[*]+$/, ' ');
         seen += 'P';
-        if (!raw || BUT_NOT_THERE.test(before)) continue;
-        if (!BAN_BEFORE.some((re) => re.test(before)) && !BAN_AFTER.test(sentence.slice(last))) continue;
+        if (!raw) continue;
+        // "outside", "but" and the like excuse the folder only between the ban verb and the path: an earlier "but" does not.
+        const ban = BAN_BEFORE.map((re) => re.exec(before)).find(Boolean);
+        if (ban ? BUT_NOT_THERE.test(ban[0]) : !BAN_AFTER.test(sentence.slice(last)) || BUT_NOT_THERE.test(before.slice(-30))) continue;
         const full = raw.replace(/^(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)(?=[\\/]|$)/i, homedir());
         const roots = claudeHome.test(raw) ? [join(homedir(), '.claude'), claudeDir()] : [full];
         if (roots.some((r) => target.startsWith(`${norm(r)}/`))) return true;

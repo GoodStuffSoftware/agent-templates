@@ -326,16 +326,60 @@ export const WRITE_CUES = [
   /\b(?:output|deliverable|report)\s+(?:is|will be|=)\s+(?:the\s+)?(?:(?:plan|detail|review)\s+)?(?:file)?$/i,
   new RegExp(`\\b(?:write|save|put)\\b.*\\band\\s+(?:(?:the|your|a)\\s+)?${NOUN}\\s+(?:to|in|into|at)\\s*$`, 'i'), // "Write A to x and the plan to <path>"
 ];
-const ORDER = '(?:^\\s*(?:(?:\\d{1,2}[.)]|[-*>#])\\s*)*\\**\\s*|[:,(]\\s*|\\b(?:and|then|also|please|finally)\\s+|\\byou\\s+(?:(?:must|should|will|also|then)\\s+)?)';
-const WHAT = '(?:(?:a|an|the|your|my|its|this|that|all|one|short|new|final|full|detailed)\\s+)*(?:"[^"\\n]{1,40}"\\s+|[\\w-]{1,20}\\s+)?(?:section|entry|line|row|notes?|results?|findings?|report|summary|status|outcome|log|details?|it|answer|write-?up|list|table)(?:\\s+(?:file|document))?';
+export const ORDER = '(?:^\\s*(?:(?:\\d{1,2}[.)]|[-*>#])\\s*)*\\**\\s*|[:,(]\\s*|\\b(?:and|then|also|please|finally)\\s+|\\b(?:when\\s+(?:done|finished)|before\\s+returning)\\s+|\\byou\\s+(?:(?:must|should|will|may|can|also|then)\\s+)?)';
+const WHAT = '(?:(?:a|an|the|your|my|its|this|that|all|one|short|new|final|full|detailed)\\s+)*(?:(?:"[^"\\n]{1,40}"|[\\w-]{1,20})\\s+){0,3}(?:section|entry|line|row|notes?|results?|findings?|report|summary|status|outcome|log|details?|it|answer|write-?up|list|table)(?:\\s+(?:file|document))?';
 // The imperative only: "the script writes its log to <path>" describes code, "append your results to <path>" orders the worker.
 const DIRECT_CUES = [
   new RegExp(`${ORDER}(?:write|append|add|record|save|put)\\s+${WHAT}\\s+(?:to|in|into|at|under)\\s*:?(?:\\s*the)?(?:\\s*file)?$`, 'i'),
-  new RegExp(`${ORDER}(?:update|append\\s+to|write\\s+to)(?:\\s+the)?(?:\\s+file)?$`, 'i'),
+  new RegExp(`${ORDER}(?:update|append\\s+to|write\\s+to)(?:\\s+(?:the|your)(?:\\s+[\\w-]{1,20}(?=\\s+file))?)?(?:\\s+file)?$`, 'i'),
 ];
 const OTHER_WORKER = /\b(?:another|other|sibling|last)\s+(?:worker|agent|task|job|leg|session)\b/i;
 const HANDOFF_ORDER = new RegExp(`${ORDER}(?:update|append\\s+to)\\s+(?:the|your)\\s+hand-?off(?:\\s+file)?\\b`, 'i');
 const CARRY_ON = /\b(?:carry on|continue|resume|pick up)\b/i;
+// An order joined on with "and" or a comma counts only when its sentence itself opens as an order: "check that the tool can open and write to <path>" describes.
+const JOINED = /^(?:,|and\b)/i;
+const OPENS_ORDER = /^[\s*>#-]*(?:(?:\d{1,2}[.)])\s*)?\**\s*(?:(?:[a-z]+ly|now|always)[\s,]+)?(?:write|append|add|record|save|put|update|read|review|fix|do|run|commit|push|finish|complete|research|investigate|analy[sz]e|compare|audit|implement|build|make|check|verify|test|confirm|keep|then|also|please|you)\b/i;
+const OPENS_WHEN = /^[\s*>#-]*(?:(?:\d{1,2}[.)])\s*)?\**\s*(?:when|after|before|once|finally|if)\b/i;
+const HEDGED = /\b(?:can|could|may|might|would|whether|if)\b/i;
+export function joinedOrderOk(before, order) {
+  if (!JOINED.test(order)) return true;
+  if (OPENS_WHEN.test(before)) return true;
+  return OPENS_ORDER.test(before) && !HEDGED.test(before.slice(0, before.lastIndexOf(order)));
+}
+// Text a brief only quotes or describes is never an order: a code fence, a blockquote, an example, or a list under a negating or example lead-in.
+const EXAMPLE = /\b(?:for example|for instance|such as|example|avoid)\b|\be\.g\./i;
+const FENCE = /^\s*(?:```|~~~)/;
+export function quotedOrExample(text) {
+  const lines = text.split('\n');
+  const starts = [];
+  const skip = [];
+  let fence = false;
+  let at = 0;
+  for (let i = 0; i < lines.length; i++) {
+    starts.push(at);
+    at += lines[i].length + 1;
+    const mark = FENCE.test(lines[i]);
+    skip.push(mark || fence || /^\s*>/.test(lines[i]));
+    if (mark) fence = !fence;
+  }
+  // The line that introduces line i: the nearest line above that is no list item, when line i is an item or follows a line ending in ":".
+  const leadOf = (i) => {
+    let j = i - 1;
+    if (!/^\s*(?:\d{1,2}[.)]|[-*])\s/.test(lines[i])) {
+      while (j >= 0 && !lines[j].trim()) j--;
+      return j >= 0 && /:\s*\r?$/.test(lines[j]) ? lines[j] : '';
+    }
+    while (j >= 0 && i - j < 60 && ITEM.test(lines[j].replace(/\r$/, ''))) j--;
+    return j >= 0 ? lines[j] : '';
+  };
+  return (index) => {
+    let i = starts.length - 1;
+    while (i > 0 && starts[i] > index) i--;
+    if (skip[i]) return true;
+    const lead = leadOf(i);
+    return NOT.test(lead) || EXAMPLE.test(lead);
+  };
+}
 const TRIM_TAIL = /[.:;!,)\]]+$/;
 const REL = /(?<![A-Za-z0-9_.~\\/<>-])(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]*[A-Za-z0-9_]\.md(?![A-Za-z0-9_])/g;
 const WHERE = /^\s*(?:in|into|under|inside|next to|beside|alongside)\s/i; // "REVIEW-a.md in that folder"
@@ -348,6 +392,7 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
     const text = String(brief || '').slice(0, 200000);
     const win = platform === 'win32';
     const { cwd = null, exists = existsSync } = opts || {};
+    const quoted = quotedOrExample(text);
     const cuts = [0]; // sentence starts
     for (const m of text.matchAll(/[.!?](?=\s)|\n/g)) cuts.push(m.index + 1);
     const folderNear = (at, cue) => { // the one absolute folder named in the sentence holding `at` and the one before it
@@ -424,7 +469,9 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
       const base = full ? full.split(/[\\/]/).pop() : '';
       if (key && !FORBIDDEN.test(full) && !REPO_DOC.test(base) && !NOT.test(before) && !NOT_AFTER.test(text.slice(end, end + 60))) {
         const order = DIRECT_CUES.map((re) => re.exec(before)).find(Boolean);
-        if (order && !INPUT_CUE.test(order[0]) && !OTHER_WORKER.test(before)) direct.set(key, full);
+        // the whole line up to the order, before the sentence split: "e.g. update <path>"
+        const lead = order ? line.slice(0, Math.max(0, line.lastIndexOf(order[0]))) : '';
+        if (order && !INPUT_CUE.test(order[0]) && !OTHER_WORKER.test(before) && !EXAMPLE.test(lead) && joinedOrderOk(before, order[0]) && !quoted(m.index)) direct.set(key, full);
         if (/hand-?off/i.test(base) && CARRY_ON.test(text.slice(end, end + 300).split(/[.!?](?=\s)|\n/)[0])) carried.set(key, full);
       }
       if (INPUT_CUE.test(before) || NOT.test(before) || NOT_AFTER.test(text.slice(end, end + 60)) || INPUT_AFTER.test(text.slice(end, end + 90))) ids.forEach((i) => i && inputs.add(i));
@@ -435,7 +482,15 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
     if (ok.length) return ok.length === 1 ? ok[0].full : null;
     const only = (m) => (m.size === 1 ? [...m.values()][0] : null);
     if (direct.size) return only(direct);
-    const ordered = text.split(/\n|(?<=[.!?;])\s/).some((l) => HANDOFF_ORDER.test(l) && !NOT.test(l.slice(0, l.search(HANDOFF_ORDER) + 40)));
+    let offset = 0;
+    const ordered = text.split('\n').some((l) => {
+      const start = offset;
+      offset += l.length + 1;
+      return !quoted(start) && l.split(/(?<=[.!?;])\s/).some((s) => {
+        const found = HANDOFF_ORDER.exec(s);
+        return found && !NOT.test(s.slice(0, found.index + 40)) && !EXAMPLE.test(s.slice(0, found.index)) && joinedOrderOk(s, found[0]);
+      });
+    });
     return ordered ? only(carried) : null;
   } catch { return null; }
 }

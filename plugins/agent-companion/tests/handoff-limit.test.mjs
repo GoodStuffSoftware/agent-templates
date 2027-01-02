@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 import { tempRepo } from './git-repo.mjs';
 import { telemetryDir, stateDir } from '../hooks/lib/context.mjs';
-import { gitOnly, gitCheck, refusal, isHandoffPath, handoffReturnPath, finalIsComplete, handoffFileWritten, limitRowFor, nearLimit } from '../hooks/lib/handoff-limit.mjs';
+import { denyText, gitOnly, gitCheck, refusal, isHandoffPath, handoffReturnPath, finalIsComplete, handoffFileWritten, limitRowFor, nearLimit } from '../hooks/lib/handoff-limit.mjs';
 
 const SID = 'sess-handoff';
 const AGENT = 'worker-handoff-test-1';
@@ -840,4 +840,12 @@ test('a slow git: the refusal goes out without writing the record, inside the 5 
     const next = run(lead, 'Bash', { command: 'git push origin main' }, AUTO);
     assert.match(reason(next), /The record is at/);
   } finally { fx.cleanup(); }
+});
+
+test('under a ban the refusal offers no record, held or not', () => {
+  for (const held of [false, true]) {
+    const t = denyText(160000, 150000, 'writer', 'no', held, '/tmp/w/x-auto-handoff.md', { banned: true, tool: 'Bash', deliverable: null });
+    assert.match(t, /write no handoff record/);
+    assert.doesNotMatch(t, /the record is at|appends to or reads of|write a handoff file|x-auto-handoff/i);
+  }
 });

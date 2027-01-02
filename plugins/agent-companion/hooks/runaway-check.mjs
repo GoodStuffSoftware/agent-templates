@@ -181,7 +181,7 @@ function handoffStopGuard(p, path) {
   if (namesHandoff(msg) && handoffReturnPath(msg, p.cwd, ev)) return null;
   if (ev.written.size > 0) return null;
   const brief = readBrief(path);
-  if (opt('subagent_auto_handoff', true) !== false && recordBanned(p, brief)) return null; // the brief forbids writing there: the final reply is the handoff
+  if (recordBanned(p, brief)) return null; // the brief forbids writing there: the final reply is the handoff
   if (!claimOnce(`handoff-end-block-${p.agent_id}`)) return null;
   if (blockCanTakeEffect(path)) appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'end-block', soft));
   const deliverable = payloadDeliverable(p, brief);
