@@ -1169,6 +1169,7 @@ Written by `scripts/api-review.mjs`, one row per review, beside the `source: api
 |---|---|---|
 | `session_id` | string | the session that asked |
 | `route` | string | `api` |
+| `target_tried`, `target_used` | string | names of the API organisation tried first and the one that ran (never a key); they differ after a failover |
 | `model` | string | model the review ran on |
 | `usd` | number | cost in dollars (reported beside the saving, not netted) |
 | `in_tok`, `out_tok` | number | input and output tokens |
@@ -1204,7 +1205,7 @@ The benefit is the rows with `kind` other than `none`.
 
 #### `self-update.jsonl`: the stale-copy check
 
-Written by `hooks/self-update.mjs` at session start.
+Written by `hooks/self-update.mjs`: a session-load row at session start, and a notice row each time the stale-copy notice is shown (at session start or on a prompt).
 
 | field | type | meaning |
 |---|---|---|
@@ -1214,6 +1215,15 @@ Written by `hooks/self-update.mjs` at session start.
 | `installed` | string | the newest installed version |
 | `shown` | boolean | whether the stale-copy notice was shown |
 | `recovered` | boolean | true when a `shown: true` stale row comes before the project's last row where `running` equals `installed`; the lookback survives a resume row |
+
+Notice rows have `at`, `session_id`, `project`, `running`, `installed` and `shown` (always true) as above, plus these. `running` and `installed` are this plugin's versions. A notice shown at session start has a load row too, so filter on `kind` when counting session checks.
+
+| field | type | meaning |
+|---|---|---|
+| `kind` | string | `notice`; load rows have no `kind` |
+| `copy` | `plugin` \| `global` | which copy showed the notice |
+| `self` | boolean | whether the notice named this plugin |
+| `notified` | array | `{plugin, installed}` for each plugin the notice named |
 
 #### `artifact-watch.jsonl`: follow-up rows
 
