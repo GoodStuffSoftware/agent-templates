@@ -446,14 +446,26 @@ export function verdictOf(episode, rows = readRows()) {
   }
   return v;
 }
+// The one outcome of a flag episode, from its latest verdict: 'acted' (a lead found it real), 'dismissed' (a lead found it false), 'answered'
+// (the operator replied or cleared it and nobody judged it) or 'open' (no verdict yet, a reopened dismissal included). The rows that settle an
+// episode carry it too.
+const OUTCOME_OF = { real: 'acted', false: 'dismissed', unknown: 'answered' };
+export const outcomeOf = (verdict) => OUTCOME_OF[verdict && verdict.verdict] ?? 'open';
+// How many flags had each outcome, and the share acted on (null when there are no flags).
+export function outcomeCounts(list = episodes()) {
+  const out = { flags: list.length, acted: 0, dismissed: 0, answered: 0, open: 0, actedShare: null };
+  for (const e of list) out[outcomeOf(e.verdict)] += 1;
+  if (list.length) out.actedShare = Math.round((out.acted / list.length) * 1000) / 1000;
+  return out;
+}
 export function episodes(rows = readRows()) {
   const out = [];
   for (const r of rows) if (r && r.event === 'flag-open' && r.episode && !out.some((e) => e.episode === r.episode)) out.push({ episode: r.episode, version: r.version ?? null, flags: r.flags ?? [] });
-  return out.map((e) => ({ ...e, verdict: verdictOf(e.episode, rows) }));
+  return out.map((e) => { const verdict = verdictOf(e.episode, rows); return { ...e, verdict, outcome: outcomeOf(verdict) }; });
 }
 // An operator's answer (ack, clear hold) ends the episode as unknown unless a verdict is already there.
 const operatorVerdict = (f, cause, at) => {
-  try { if (f && f.openedAt && !verdictOf(f.openedAt)) appendRow({ at: iso(at), event: 'verdict', episode: f.openedAt, version: f.version ?? null, verdict: 'unknown', cause, by: 'operator' }); } catch { /* never throws */ }
+  try { if (f && f.openedAt && !verdictOf(f.openedAt)) appendRow({ at: iso(at), event: 'verdict', episode: f.openedAt, version: f.version ?? null, verdict: 'unknown', outcome: 'answered', cause, by: 'operator' }); } catch { /* never throws */ }
 };
 
 // `candidates` is an array or a function of the fresh flag (the list to keep). The flag is re-read under the lock, so a noteShown or a candidate
@@ -608,7 +620,7 @@ export function dismissFlag({ cause, reason, at = now() } = {}) {
     });
     if (refusal) return { ok: false, message: refusal };
     if (!wrote) return { ok: false, message: 'refused: the flag file could not be written.' };
-    appendRow({ at: iso(at), event: 'dismiss', origin: 'lead', by: 'lead', verdict: 'false', cause: c, reason: r, episode: f.openedAt ?? null, version: f.version ?? null, flags: (f.flags || []).map((x) => ({ name: x.name, value: x.value })), duringHold: held });
+    appendRow({ at: iso(at), event: 'dismiss', origin: 'lead', by: 'lead', verdict: 'false', outcome: 'dismissed', cause: c, reason: r, episode: f.openedAt ?? null, version: f.version ?? null, flags: (f.flags || []).map((x) => ({ name: x.name, value: x.value })), duringHold: held });
     if (held) { try { unlinkSync(paths().scopeNotice); } catch { /* sessions see the hold notice once more, with the finding */ } }
     const line = `- [ ] ${iso(at).slice(0, 10)} agent-companion | DISMISSED release-watch flag ${flagNames(f)} on ${f.version || '?'} (${c}): ${r.replace(/[.\s]+$/, '')}. Reverse: say "reopen flag".`;
     const logged = logDecisionLine(line);
@@ -626,7 +638,7 @@ export function recordVerdict({ verdict, cause, at = now() } = {}) {
     if (!c) return { ok: false, message: 'refused: --cause "<text>" is required (what the flag turned out to be).' };
     const f = readFlag();
     if (!f || !f.openedAt) return { ok: false, message: 'refused: no flag episode on record.' };
-    appendRow({ at: iso(at), event: 'verdict', episode: f.openedAt, version: f.version ?? null, verdict: v, cause: c, by: 'lead' });
+    appendRow({ at: iso(at), event: 'verdict', episode: f.openedAt, version: f.version ?? null, verdict: v, outcome: outcomeOf({ verdict: v }), cause: c, by: 'lead' });
     return { ok: true, message: `verdict recorded for the episode opened ${f.openedAt}: ${v} (${c}).` };
   } catch (e) { return { ok: false, message: `refused: ${String(e && e.message || e)}` }; }
 }
@@ -642,7 +654,7 @@ export function reopenFlag({ at = now() } = {}) {
       return { ...cur, clearedAt: null, clearedBy: null, ackedAt: null, ack: null, notifiedAt: null, shownTo: {}, remindedTo: {}, candidates: (cur.candidates || []).filter((c) => !c.reopen), cooldown: cur.dismissal.prevCooldown || {}, dismissal: { ...cur.dismissal, reopenedAt: iso(at) } };
     });
     if (!next) return null;
-    appendRow({ at: iso(at), event: 'reopen', episode: f.openedAt ?? null, version: f.version ?? null, by: 'operator' });
+    appendRow({ at: iso(at), event: 'reopen', episode: f.openedAt ?? null, version: f.version ?? null, outcome: 'open', by: 'operator' });
     return next;
   } catch { return null; }
 }

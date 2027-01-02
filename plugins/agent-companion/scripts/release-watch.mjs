@@ -1516,7 +1516,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
   if (inst && !(rs && rs.releases.some((r) => r.T === inst.T))) pending = { version: inst.version, T: iso(inst.T), armBy: iso(Math.floor(Math.max(at, inst.T) / 600e3) * 600e3 + 600e3) }; const flag = S.readFlag(); const hold = S.readHold();
   const rows = rs ? checkRows(rs.baseAnchor) : [];
   const standing = S.readJson(S.paths().standing);
-  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, dismissal: flag && flag.dismissal ? flag.dismissal : null, episodes: S.episodes(), episodesWithoutVerdict: S.episodes().filter((e) => !e.verdict).length, hold: hold && !hold.clearedAt && S.isOwnHold(hold) ? hold : null, ignoredHold: hold && !hold.clearedAt && !S.isOwnHold(hold) ? hold : null, standing: standing || null, pending, waiting: waitingList(rs, at), lastTick: S.readJson(S.paths().tick) }, null, 1);
+  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, dismissal: flag && flag.dismissal ? flag.dismissal : null, episodes: S.episodes(), outcomes: S.outcomeCounts(), episodesWithoutVerdict: S.episodes().filter((e) => !e.verdict).length, hold: hold && !hold.clearedAt && S.isOwnHold(hold) ? hold : null, ignoredHold: hold && !hold.clearedAt && !S.isOwnHold(hold) ? hold : null, standing: standing || null, pending, waiting: waitingList(rs, at), lastTick: S.readJson(S.paths().tick) }, null, 1);
   const lines = [];
   if (pending) lines.push(`release ${pending.version || '?'} installed ${pending.T}: not armed yet; the 10-minute job arms it by ${hhmm(Date.parse(pending.armBy))}`);
   if (!rs) lines.push('no watch armed (no tick has seen an install yet)');
@@ -1566,6 +1566,8 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
     const n = (v) => eps.filter((e) => e.verdict && e.verdict.verdict === v).length;
     const none = eps.filter((e) => !e.verdict).length;
     for (const e of (all ? eps : eps.slice(-5))) lines.push(`  episode ${e.episode} ${e.version || '?'} ${e.flags.map((x) => `${x.name}=${x.value}`).join(', ') || '-'}: ${e.verdict ? `verdict ${e.verdict.verdict.toUpperCase()}${e.verdict.cause ? ` (${e.verdict.cause})` : ''} by ${e.verdict.by || '?'}` : 'NO VERDICT yet'}`);
+    const o = S.outcomeCounts(eps);
+    lines.push(`flags acted on ${o.acted} of ${o.flags} (${Math.round(o.actedShare * 100)}%): dismissed ${o.dismissed}, answered ${o.answered}, open ${o.open}`);
     lines.push(`episodes ${eps.length}: false ${n('false')}, real ${n('real')}, unknown ${n('unknown')}, without a verdict ${none}${none ? ' (a lead records one with: release-watch.mjs verdict --real|--false --cause "<text>")' : ''}`);
   }
   lines.push(hold && !hold.clearedAt ? (S.isOwnHold(hold) ? `HOLD since ${hold.since}: ${hold.reason}` : `ignored hold file not written by the release-watch check${hold.reason ? ': ' + hold.reason : ''}`) : 'hold: none');
