@@ -12,6 +12,7 @@ import { sqliteAvailable } from '../scripts/lib/code-index/db.mjs';
 import { ensureAll } from '../scripts/lib/code-index/grammars.mjs';
 import { normPath, hashId } from '../scripts/lib/code-index/repos.mjs';
 import { answerText, armOf, eligibleGrep, eligibleShell, grepPaths, lookup, namesOfPattern, searchId } from '../hooks/lib/code-search-trial.mjs';
+import { attributeLines } from '../scripts/lib/feature-ledger-lib.mjs';
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'code-index.mjs');
 const elig = mkdtempSync(join(realTmpdir(), 'cst-elig-'));
@@ -82,6 +83,38 @@ test('a grep over command output is logged as filters_command_output, not served
   assert.equal(ps('npm test | Select-String FAIL').reason, 'filters_command_output');
 });
 
+test('counts and files without a match are logged with their own reason, not served', () => {
+  for (const [cmd, reason] of [
+    ['grep -L alpha src/a.js', 'files_without_match'], ['grep --files-without-match alpha -r src', 'files_without_match'],
+    ['rg --files-without-match alpha', 'files_without_match'], ['grep -c alpha src/a.js', 'count_only'], ['grep --count alpha src/a.js', 'count_only'],
+    ['grep -rnc alpha src', 'count_only'], ['rg -c alpha src', 'count_only'], ['rg --count-matches alpha', 'count_only'], ['cat src/a.js | grep -c alpha', 'count_only'],
+  ]) {
+    const got = sh(cmd);
+    assert.deepEqual([got.skip, got.reason, got.log, got.names], [true, reason, true, ['alpha']], `${cmd}: ${JSON.stringify(got)}`);
+  }
+  assert.deepEqual(sh('rg -L alpha src').names, ['alpha']); // rg -L follows links: a plain search
+  assert.equal(sh('npm test | grep -c FAIL').reason, 'filters_command_output');
+  assert.deepEqual(sh('grep -rn alpha src | grep -c beta').names, ['alpha']); // the search counts, the counting stage does not
+  const tool = eligibleGrep({ pattern: 'alpha', output_mode: 'count' }, elig);
+  assert.deepEqual([tool.skip, tool.reason, tool.log, tool.names], [true, 'count_only', true, ['alpha']]);
+});
+
+test('a search filtered to logs or config files is not eligible', () => {
+  for (const cmd of [
+    'grep -rn alpha . --include=*.log', "grep -rn alpha src --include='*.{json,yaml}'", 'grep -rn --include *.yml --include=*.toml alpha src',
+    "rg -g '*.log' alpha", "rg --glob='**/*.json' alpha", "rg --iglob '*.INI' alpha", 'rg -t json alpha', 'rg --type=log alpha',
+  ]) assert.deepEqual([sh(cmd).reason, sh(cmd).log], ['logs-config', false], cmd);
+  for (const cmd of ["grep -rn alpha src --include='*.js'", "grep -rn alpha src --include='*.{js,json}'", "rg -g '!*.log' alpha", 'rg -t js alpha', 'grep -rn alpha src --exclude=*.log']) {
+    assert.deepEqual(sh(cmd).names, ['alpha'], cmd);
+  }
+  for (const extra of [{ glob: '*.log' }, { glob: '*.{json,yaml}' }, { glob: '*.log, *.lock' }, { type: 'yaml' }]) {
+    assert.equal(eligibleGrep({ pattern: 'alpha', ...extra }, elig).reason, 'logs-config', JSON.stringify(extra));
+  }
+  for (const extra of [{ glob: '*.mjs' }, { glob: '*.log *.js' }, { glob: '!*.log' }, { type: 'js' }]) {
+    assert.deepEqual(eligibleGrep({ pattern: 'alpha', ...extra }, elig).names, ['alpha'], JSON.stringify(extra));
+  }
+});
+
 test('git grep, findstr and Select-String are logged, not served', () => {
   for (const [got, reason] of [
     [sh('git grep resolveScope'), 'form:git-grep'], [sh('findstr /s resolveScope *.js'), 'form:findstr'],
@@ -130,8 +163,10 @@ test('armOf: names in any order and repeated give the same half; both halves occ
 test('answerText: at most 3 places a name and 600 characters; empty with nothing to say', () => {
   assert.equal(answerText([]), '');
   assert.equal(answerText([{ name: 'x', places: [] }]), '');
+  const one = answerText([{ name: 'alpha', places: [{ path: 'a/b.js', line: 1, kind: '' }] }]);
+  for (const script of ['code-search-trial.mjs', 'bash-exit.mjs', null]) assert.deepEqual(attributeLines(script, one), [['code_search_trial', one.length]], String(script));
   const places = Array.from({ length: 5 }, (_, i) => ({ path: 'a/b.js', line: i + 1, kind: 'function' }));
-  assert.equal(answerText([{ name: 'alpha', places }]), '[code-index] alpha: a/b.js:1 (function), a/b.js:2 (function), a/b.js:3 (function)');
+  assert.equal(answerText([{ name: 'alpha', places }]), '[code-search] From the code index: alpha: a/b.js:1 (function), a/b.js:2 (function), a/b.js:3 (function)');
   const long = Array.from({ length: 5 }, (_, i) => ({ name: `name${i}`, places: places.map((p) => ({ ...p, path: 'p/'.repeat(30) + 'f.js' })) }));
   const text = answerText(long);
   assert.ok(text.length <= 600 && text.length > 400, String(text.length));
@@ -191,7 +226,7 @@ T('lookup: a fresh view answers with file and line, definitions first', async ()
   assert.equal(got.index_state, 'fresh', JSON.stringify(got));
   assert.deepEqual(got.hits[0].places[0], { path: 'src/users.js', line: 1, kind: 'function' });
   assert.ok(got.paths.includes('src/users.js') && got.paths_total === got.paths.length);
-  assert.match(answerText(got.hits), /^\[code-index\] fetchUserRecord: src\/users\.js:1 \(function\)/);
+  assert.match(answerText(got.hits), /^\[code-search\] From the code index: fetchUserRecord: src\/users\.js:1 \(function\)/);
 });
 
 T('lookup: no match for any name gives no hits and no text', async () => {

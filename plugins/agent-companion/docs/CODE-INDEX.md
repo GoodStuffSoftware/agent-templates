@@ -149,7 +149,7 @@ A search counts when every alternative of its pattern is a plain code name (`nam
 - a Grep tool call, without `multiline`;
 - `grep`, `egrep` or `rg` in Bash or PowerShell that searches files, or filters another search or a file's contents (`rg x | grep y`, `cat f | grep y`).
 
-A grep that only filters a command's output (`npm test | grep FAIL`) does not count. Nor do inverted searches, searches outside the repo or in logs, background commands and heredocs. The half is chosen per search: the same agent searching the same names always gets the same side. With several names, one the index knows is enough, and the added text lists only the names it found. Nothing is added when the index is stale or knows none of them. Rows: [TELEMETRY.md](TELEMETRY.md#code-search-trial-rows).
+A grep that only filters a command's output (`npm test | grep FAIL`) does not count. Nor do inverted searches, counts (`-c`), files without a match (`-L`), searches outside the repo, searches of logs or config files (by path, `--include`, `--glob` or type), background commands and heredocs. The half is chosen per search: the same agent searching the same names always gets the same side. With several names, one the index knows is enough, and the added text lists only the names it found. Nothing is added when the index is stale or knows none of them. A file changed since it was indexed, by any program, gives no line. The added text starts with `[code-search]`, and the usage report charges it to the trial, not to `code_index`. Rows: [TELEMETRY.md](TELEMETRY.md#code-search-trial-rows).
 
 ## Limits of the shell rewrite
 

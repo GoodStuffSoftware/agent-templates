@@ -21,6 +21,10 @@ const PATHS_MAX = 20;
 const REPEAT_MS = 30 * 60 * 1000;
 const REPEAT_KEEP = 20;
 const SNIPPET_CUT = 200; // search.mjs cuts a text line here: a cut line may have lost the name
+// The added text starts with this. The marker is the trial's own, so the feature ledger does not charge the text to code_index.
+const ANSWER_HEAD = '[code-search] From the code index: ';
+// rg --type names (and the Grep tool's `type`) that list only log and config files.
+const LOG_TYPES = new Set(['log', 'json', 'yaml', 'toml', 'config', 'lock']);
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]{2,}$/;
 const WIN = process.platform === 'win32';
 
@@ -71,6 +75,18 @@ function badPath(root, abs) {
   return CI_LOGS_CONFIG.test(rel) ? 'logs-config' : null;
 }
 
+/** `a.{json,yaml}` as its alternatives. */
+function braces(glob) {
+  const m = /\{([^{}]*)\}/.exec(glob);
+  return m ? m[1].split(',').flatMap((x) => braces(glob.slice(0, m.index) + x + glob.slice(m.index + m[0].length))) : [glob];
+}
+
+/** True when a search's file filter keeps only logs or config: every include glob, or every type. `!` globs only leave files out. */
+function logsOnly(globs, types) {
+  const wanted = globs.filter((g) => !g.startsWith('!')).flatMap(braces);
+  return (wanted.length > 0 && wanted.every((g) => CI_LOGS_CONFIG.test(g))) || (types.length > 0 && types.every((t) => LOG_TYPES.has(t)));
+}
+
 // ---------------------------------------------------------------- the Grep tool --
 
 const skip = (reason, extra = {}) => ({ skip: true, reason, log: false, ...extra });
@@ -82,6 +98,11 @@ export function eligibleGrep(input, root, { cwd = root } = {}) {
   const names = namesOfPattern(input?.pattern, 'tool');
   if (!names) return skip('regex');
   if (names.length > MAX_NAMES) return skip('names:too-many');
+  // the tool takes several globs, separated by spaces or by commas outside braces
+  const globs = String(input.glob ?? '').match(/(?:\{[^{}]*\}|[^\s,{}])+/g) ?? [];
+  if (logsOnly(globs, input.type ? [String(input.type)] : [])) return skip('logs-config');
+  // the tool's count mode answers with numbers, as grep -c does
+  if (input.output_mode === 'count') return skip('count_only', { log: true, form: 'grep_tool', list: names.length > 1, names, stages: [input.pattern], root });
   if (input.path) {
     const bad = badPath(root, resolve(toNative(String(cwd || root)), toNative(String(input.path))));
     if (bad) return skip(bad);
@@ -225,7 +246,7 @@ const RG_LONG_VALUE = new Set(['regexp', 'file', 'glob', 'iglob', 'type', 'type-
 /** Patterns, operands and the flags that matter of one grep / egrep / fgrep / rg (or git grep) argument list. */
 function parseGrep(name, args) {
   const rg = name === 'rg';
-  const g = { patterns: [], operands: [], flavor: rg ? 'rust' : name === 'egrep' ? 'extended' : name === 'fgrep' ? 'fixed' : 'basic', invert: false, patternFile: false, recursive: false, listing: false };
+  const g = { patterns: [], operands: [], flavor: rg ? 'rust' : name === 'egrep' ? 'extended' : name === 'fgrep' ? 'fixed' : 'basic', invert: false, patternFile: false, recursive: false, listing: false, countOnly: false, withoutMatch: false, globs: [], types: [] };
   const words = [];
   let named = false; let end = false;
   const short = rg ? RG_SHORT_VALUE : GREP_SHORT_VALUE;
@@ -233,9 +254,13 @@ function parseGrep(name, args) {
   const value = (key, v) => {
     if (key === 'e' || key === 'regexp') { g.patterns.push(v ?? ''); named = true; }
     else if (key === 'f' || key === 'file') { g.patternFile = true; named = true; }
+    else if (key === 'include' || (rg && (key === 'g' || key === 'glob' || key === 'iglob'))) g.globs.push(v ?? '');
+    else if (rg && (key === 't' || key === 'type')) g.types.push(v ?? '');
   };
   const flag = (key) => {
     if (key === 'v' || key === 'invert-match') g.invert = true;
+    else if (key === 'c' || key === 'count' || (rg && key === 'count-matches')) g.countOnly = true;
+    else if (key === 'files-without-match' || (!rg && key === 'L')) g.withoutMatch = true; // rg -L follows links
     else if (key === 'F' || key === 'fixed-strings') g.flavor = 'fixed';
     else if (!rg && (key === 'E' || key === 'extended-regexp' || key === 'P' || key === 'perl-regexp')) g.flavor = 'extended';
     else if (!rg && (key === 'G' || key === 'basic-regexp')) g.flavor = 'basic';
@@ -351,7 +376,7 @@ const ORIG_REWRITE = /^\s*node(?:\.exe)?\s+(?:"[^"]*code-index\.mjs"|\S*code-ind
  * - { form: 'simple'|'pipe'|'chain', list, names, stages, root, cwd } : at least one grep / rg over files, another search or a file's
  *   contents asks for plain names (`stages` holds those stages' text, `cwd` the folder the first of them ran in).
  * - { skip, reason, log: true, form, list, names, stages, root } : logged but never served: 'form:git-grep', 'form:findstr',
- *   'form:select-string', or 'filters_command_output' (a grep over what a command printed).
+ *   'form:select-string', 'filters_command_output' (a grep over what a command printed), 'count_only' or 'files_without_match'.
  * - { skip, reason, log: false } : nothing to log.
  * `tool` is 'Bash' or 'PowerShell' (their quoting differs); `background` is tool_input.run_in_background.
  */
@@ -381,7 +406,7 @@ export function eligibleShell(command, cwd, { tool = 'Bash', background = false 
     return null;
   };
 
-  const counted = []; const logged = []; const filtered = []; const reasons = [];
+  const counted = []; const logged = []; const filtered = []; const notPlain = []; const reasons = [];
   let dir = resolve(toNative(String(cwd || process.cwd())));
 
   for (const stages of parsed.statements) {
@@ -412,16 +437,23 @@ export function eligibleShell(command, cwd, { tool = 'Bash', background = false 
         const operands = [...g.operands.filter((o) => !(viaXargs && o.includes('{}'))), ...inputs];
         const names = g.invert || g.patternFile ? null : namesOfAll(g.patterns, g.flavor);
         const why = g.invert ? 'invert' : g.patternFile ? 'pattern-file' : 'regex';
+        // A count, or the files without a match, is not a search for places: logged with its own reason, never served.
+        const mode = g.withoutMatch ? 'files_without_match' : g.countOnly ? 'count_only' : null;
+        const take = () => {
+          if (!names) reasons.push(why);
+          else if (mode) notPlain.push({ names, text: stageText, reason: mode });
+          else counted.push({ names, text: stageText });
+        };
         const own = viaXargs || operands.length > 0 || (!piped && (name === 'rg' || g.recursive));
         if (own) {
-          const bad = check(dir, operands.length ? operands : ['.']) ?? (viaXargs ? badSource : null);
+          const bad = logsOnly(g.globs, g.types) ? 'logs-config' : check(dir, operands.length ? operands : ['.']) ?? (viaXargs ? badSource : null);
           if (bad) { reasons.push(bad); upstream = 'excluded'; badSource = bad; continue; }
           upstream = 'contents';
-          if (names) counted.push({ names, text: stageText }); else reasons.push(why);
+          take();
         } else if (!piped) {
           reasons.push('not-a-search');
         } else if (upstream === 'contents') {
-          if (names) counted.push({ names, text: stageText }); else reasons.push(why);
+          take();
         } else if (upstream !== 'excluded' && names && rootOf(dir)) {
           filtered.push({ names, text: stageText });
         }
@@ -482,6 +514,7 @@ export function eligibleShell(command, cwd, { tool = 'Bash', background = false 
     if (hit.names.length > MAX_NAMES) return skip('names:too-many');
     return { ...hit, cwd: first };
   }
+  if (notPlain.length) return skip(notPlain[0].reason, { log: true, ...shape(notPlain) });
   if (logged.length) return skip(`form:${logged[0].form}`, { log: true, ...shape(logged) });
   if (filtered.length) return skip('filters_command_output', { log: true, ...shape(filtered) });
   return skip(reasons[0] ?? 'no-search');
@@ -528,7 +561,7 @@ function placesOf(name, hits) {
   const places = []; const seen = new Set();
   for (const h of hits) {
     let line = null; let kind = '';
-    if (h.type === 'def' && String(h.name).toLowerCase().includes(want)) { line = h.start; kind = h.kind || ''; }
+    if (h.type === 'def' && String(h.name).toLowerCase() === want) { line = h.start; kind = h.kind || ''; }
     else if (h.type === 'text' && h.line && (String(h.snippet).toLowerCase().includes(want) || String(h.snippet).length >= SNIPPET_CUT)) line = h.line;
     if (!line || seen.has(`${h.path}:${line}`)) continue;
     seen.add(`${h.path}:${line}`);
@@ -540,7 +573,8 @@ function placesOf(name, hits) {
 /**
  * Ask the code index for the names, read only, in the repo at `root`. Never throws and never writes.
  * Returns { index_state, hits, paths, paths_total, lookup_ms }: index_state is 'fresh', 'stale' (head moved), 'dirty' (edits not yet
- * indexed), 'no_view', 'no_index', 'error' or 'timeout'; only 'fresh' carries hits ([{ name, places: [{ path, line, kind }] }], names
+ * indexed), 'stale_file' (every place found is in a file changed since it was indexed), 'no_view', 'no_index', 'error' or 'timeout';
+ * only 'fresh' carries hits ([{ name, places: [{ path, line, kind }] }], names
  * with no place left out) and paths (repo relative, the first 20; paths_total counts all).
  * `search` and `now` are test seams.
  */
@@ -562,15 +596,35 @@ export async function lookup(root, names, { deadlineMs = TRIAL_SOFT_MS, search, 
     if (existsSync(dirty) && statSync(dirty).size > 0) return done('dirty');
     const run = search ?? (await import('../../scripts/lib/code-index/search.mjs')).search;
     const hits = []; const paths = new Set();
+    // The dirty list holds only edit-tool writes. sed, a formatter, a checkout or an outside editor leave old line numbers in the
+    // index, so a place counts only while its file has the size and mtime it was indexed with.
+    const indexed = db.prepare('SELECT size, mtime_ms FROM view_file WHERE view_id = ? AND path = ?');
+    const checked = new Map(); let dropped = false;
+    const unchanged = (path) => {
+      if (!checked.has(path)) {
+        let same = false;
+        try {
+          const was = indexed.get(view.view_id, path); const st = statSync(join(root, path));
+          same = !!was && st.size === Number(was.size) && Math.floor(st.mtimeMs) === Number(was.mtime_ms);
+        } catch { /* gone */ }
+        checked.set(path, same);
+      }
+      return checked.get(path);
+    };
     for (const name of new Set(names)) {
       if (late()) return done('timeout');
       const res = run(db, name, { kind: 'any', scope: 'here', cwd: root, lessons: false, gitGrep: false }); // no synchronous git grep: the time limit could not stop it
       if (!res.ok) return done('error');
-      const places = placesOf(name, res.hits);
+      const places = [];
+      for (const p of placesOf(name, res.hits)) {
+        if (late()) return done('timeout');
+        if (unchanged(p.path)) places.push(p); else dropped = true;
+      }
       for (const p of places) paths.add(p.path);
       if (places.length) hits.push({ name, places });
     }
     if (late()) return done('timeout');
+    if (dropped && !hits.length) return done('stale_file');
     return done('fresh', hits, [...paths]);
   } catch {
     return done('error');
@@ -585,10 +639,10 @@ export function answerText(results) {
     for (const p of (r.places ?? []).slice(0, PLACES_PER_NAME)) {
       const place = `${p.path}:${p.line}${p.kind ? ` (${p.kind})` : ''}`;
       const next = part ? `${part}, ${place}` : `${r.name}: ${place}`;
-      if ((out ? `${out}; ` : '[code-index] ').length + next.length > ANSWER_MAX) break;
+      if ((out ? `${out}; ` : ANSWER_HEAD).length + next.length > ANSWER_MAX) break;
       part = next;
     }
-    if (part) out = out ? `${out}; ${part}` : `[code-index] ${part}`;
+    if (part) out = out ? `${out}; ${part}` : `${ANSWER_HEAD}${part}`;
   }
   return out;
 }
