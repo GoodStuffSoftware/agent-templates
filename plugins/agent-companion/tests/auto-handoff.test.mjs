@@ -8,6 +8,7 @@ import { writeFileSync, mkdirSync, existsSync, readFileSync, statSync, readdirSy
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { makeFixture, runHook } from './helpers.mjs';
+import { warnText } from '../hooks/lib/handoff-limit.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
 import { redact, briefOutputDir, autoHandoffPath, writeBanned, buildRecord, writeAutoHandoff, scanTranscript, filesSection, AUTO_HANDOFF_MAX_BYTES, NEXT_STEPS_HEADING } from '../hooks/lib/auto-handoff.mjs';
 
@@ -617,6 +618,27 @@ test('writeBanned: a brief that forbids writing under a folder, and one that doe
   for (const brief of ['Write your detail to /tmp/w/.claude/agent-companion/x-detail.md, not to chat.', 'Do not write to /tmp/w/.claude/settings.json.', 'Write nothing outside /tmp/w/.claude.', 'Read /tmp/w/.claude/CLAUDE.md, do not push.']) {
     assert.equal(writeBanned(brief, rec), false, brief);
   }
+});
+
+test('wording that only looks like a cue: no record folder from it, and no ban', () => {
+  const T = '/tmp/w/.claude/tasks/other-job';
+  for (const brief of [`Task: ${T}/a-detail.md`, `Notes: ${T}/a-detail.md`, `The report is ${T}/a-handoff.md`, `Another worker writes its notes to ${T}/a-detail.md.`,
+    `The last worker put its notes in ${T}/a-handoff.md.`, `Do not write to ${T}/a-detail.md.`]) {
+    assert.equal(briefOutputDir(brief), null, brief);
+  }
+  const rec = `${T}/x-auto-handoff.md`;
+  for (const brief of [`Do not forget to write your hand-off to ${T}/mine-handoff.md.`, `Do not write to chat but to ${T}.`, `Do not stop until you write to ${T}.`,
+    `If you cannot finish, write to ${T}.`, 'This is not a change to the plugin: write under /tmp/w/.claude']) {
+    assert.equal(writeBanned(brief, rec), false, brief);
+  }
+  for (const brief of ['Never write, edit or create anything under /tmp/w/.claude', 'You are not allowed to write to /tmp/w/.claude']) {
+    assert.equal(writeBanned(brief, rec), true, brief);
+  }
+});
+
+test('the warn line does not ask for a handoff file when the brief forbids the record folder', () => {
+  assert.match(warnText(100000, 110000, 150000, 'writer', null, false), /-handoff\.md/);
+  assert.doesNotMatch(warnText(100000, 110000, 150000, 'writer', null, true), /-handoff\.md/);
 });
 
 test('hooks: reading material stays untouched, and a brief that forbids ~/.claude is not asked to write there', () => {

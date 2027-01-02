@@ -186,7 +186,7 @@ if (IS_MAIN) try {
 
   const variant = (kinds.includes('size') || repeatNote) ? noticeVariant(getBrief(), p.agent_type) : 'writer';
   const info = { ctx: sig ? sig.ctx : undefined, hard: handoffOn ? hcfg.hard : 0, transcript: path, auto: autoPath, deliverable: (kinds.includes('size') || repeatNote) ? deliverable() : null, banned: autoOn && (kinds.includes('size') || repeatNote) && recordBanned(p, getBrief()) };
-  const warnLine = warn ? warnText(sig.ctx, threshold, handoffOn ? hcfg.hard : 0, noticeVariant(getBrief(), p.agent_type), handoffOn && hcfg.hard > 0 ? deliverable() : null) : ''; // the warning names the file to write now
+  const warnLine = warn ? warnText(sig.ctx, threshold, handoffOn ? hcfg.hard : 0, noticeVariant(getBrief(), p.agent_type), handoffOn && hcfg.hard > 0 ? deliverable() : null, autoOn && recordBanned(p, getBrief())) : ''; // the warning names the file to write now
   const text = [warnLine, kinds.length ? subagentNoticeText(kinds, threshold, variant, info) : '', repeatNote ? subagentNoticeText(['size'], threshold, variant, info) : '', nudge ? nudge.text : '', longRun ? longRun.text : '', allowance || '', nearLimit || '', kd.context, cg]
     .filter(Boolean).join('\n');
   if (!text) passthrough();

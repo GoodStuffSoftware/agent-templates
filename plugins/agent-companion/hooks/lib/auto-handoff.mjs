@@ -68,28 +68,33 @@ const OUTPUT_CUES = [
   /\b(?:write|writes|save|saves|put|puts|append|store|place|keep|leave)\b(?:\s+[\w<>'-]+){0,3}?\s+(?:hand-?off|detail|details|notes|report|findings|outputs?|review|plan|results?|files?|record|everything|it|them)(?:\s+file)?\s+(?:to|in|into|at|under|as)\s*:?$/i,
   /\b(?:write|save|put|append)\s+(?:to|into|under|in)$/i,
   /\b(?:go|goes|belong|belongs)\s+(?:to|in|into|under)$/i, // "files go in <folder>"
-  /\b(?:detail|details|hand-?off|outputs?|report|deliverables?|findings|notes|task|work|scratch|scratchpad)(?:\s+(?:file|path|folder|dir|directory))?(?:\s*\([^)\n]{0,40}\))?\s*(?::|=|\bis)\**$/i, // a label: "Detail file:", "Your task folder is"
+  /\b(?:detail|hand-?off|output|deliverable|scratch|scratchpad)(?:\s+(?:file|path|folder|dir|directory))?(?:\s*\([^)\n]{0,40}\))?\s*(?::|=|\bis)\**$/i, // a label: "Detail file:", "Hand-off:"
+  /\b(?:details|outputs|report|deliverables|findings|notes|task|work)\s+(?:file|path|folder|dir|directory)(?:\s*\([^)\n]{0,40}\))?\s*(?::|=|\bis)\**$/i, // these words alone often head reading material: "Task:", "Notes:"
 ];
+const SOMEONE_ELSE = /\b(?:another|other|sibling|last|first)\s+(?:worker|agent|task|job|leg|session)\b/i; // "another worker writes its notes to <path>"
+
 
 // Is the path at `at` named as a place the worker writes? An input word or a negation in its sentence says no.
 function outputMention(text, at, length) {
   const line = text.slice(text.lastIndexOf('\n', at - 1) + 1, at);
   const before = line.split(/[.!?;]\s+/).pop().replace(/[\s"'`(<[]+$/, '');
   const after = text.slice(at + length, at + length + 90);
-  if (INPUT_CUE.test(before) || NOT.test(before) || NOT_AFTER.test(after.slice(0, 60)) || INPUT_AFTER.test(after)) return false;
+  if (INPUT_CUE.test(before) || SOMEONE_ELSE.test(before) || NOT.test(before) || NOT_AFTER.test(after.slice(0, 60)) || INPUT_AFTER.test(after)) return false;
   return OUTPUT_CUES.some((re) => re.test(before)) || underOutputHeading(text, at);
 }
 
 // --- Where the brief forbids writing ------------------------------------------------------------------
 const PATHISH = /(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%|[A-Za-z]:(?=[\\/])|(?<![\w.~}%\\/-])(?:\/|\.claude\b))[^\s"'`<>|()[\]{},;]*/gi;
 const VERB = '(?:writ|sav|append|edit|modif|creat|chang|touch|put)\\w*';
+const VERBS = `${VERB}(?:\\s*(?:,\\s*(?:or\\s+|and\\s+)?|\\bor\\b\\s*|\\band\\b\\s*)${VERB})*`; // "write", "write, edit or create"
+// The negation must stand right before the verb, so "do not forget to write to <path>" is no ban.
 const BAN_BEFORE = [
-  new RegExp(`(?:\\b(?:never|not|no|nothing)\\b|n't\\b)[^,]{0,40}?\\b${VERB}[^,]{0,60}$`, 'i'), // "do not write under"
+  new RegExp(`(?:\\b(?:never|not|cannot)|n't)(?:\\s+(?:allowed|permitted)\\s+to|\\s+to)?(?:\\s+(?:ever|directly|also))?\\s+${VERBS}\\b[^,]{0,60}$`, 'i'), // "do not write under"
   new RegExp(`\\b${VERB}\\s+nothing\\b[^,]{0,40}$`, 'i'), // "write nothing under"
-  /\b(?:nothing|no\s+(?:files?|writes?|edits?|changes?))\s+(?:(?:is|may\s+be)\s+)?(?:written\s+)?(?:under|in|into|to|inside)\b[^,]{0,30}$/i,
+  /\b(?:nothing|no\s+(?:files?|writes?|edits?|changes?))\s+(?:(?:is|may\s+be|must\s+be)\s+)?(?:written\s+)?(?:under|in|into|to|inside)\b[^,]{0,30}$/i,
 ];
 const BAN_AFTER = /^[\s*\\/]*(?:(?:folder|directory|tree)\s+)?(?:is\s+(?:read[- ]only|off[- ]limits)|(?:must|may|should)\s+not\s+be\s+(?:written|changed|touched|edited))/i;
-const BUT_NOT_THERE = /\b(?:outside|except|other\s+than|besides)\b/i; // "write nothing outside <folder>" allows that folder
+const BUT_NOT_THERE = /\b(?:outside|except|other\s+than|besides|but|instead)\b/i; // "write nothing outside <folder>", "not to chat but to <folder>": that folder is allowed
 
 const norm = (p) => { const s = String(p).replace(/\\/g, '/').replace(/\/+$/, ''); return process.platform === 'win32' ? s.toLowerCase() : s; };
 

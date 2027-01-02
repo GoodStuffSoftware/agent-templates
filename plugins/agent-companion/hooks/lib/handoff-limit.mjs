@@ -73,7 +73,7 @@ export function warnThreshold(agentType) {
 // than it saves. With no hard limit the old text stands.
 export const WARN_CALLS_MAX = 8; // our own runs, 49 of 64 finishers past 140K needed 8 calls or fewer (2026-12); 8 is the cap, one call per 5K left below 40K
 export const warnCalls = (leftTokens) => (leftTokens >= 40000 ? WARN_CALLS_MAX : Math.max(2, Math.floor(leftTokens / 5000)));
-export function warnText(ctx, handoff, hard, variant = 'writer', deliverable = null) {
+export function warnText(ctx, handoff, hard, variant = 'writer', deliverable = null, banned = false) {
   if (hard > 0) {
     const left = Math.max(0, hard - ctx);
     const file = typeof deliverable === 'string' && deliverable && !/[\s`]/.test(deliverable) ? deliverable : null;
@@ -82,7 +82,7 @@ export function warnText(ctx, handoff, hard, variant = 'writer', deliverable = n
       : readonly ? 'write your findings file now with what you have and add to it from there'
         : 'write any file your brief names with what you have and add to it';
     const first = readonly ? write.charAt(0).toUpperCase() + write.slice(1) : `Commit and push now; ${write}`;
-    return `[agent-companion] Context at ${kTokens(ctx)}: about ${kTokens(left)} left, then calls are refused. ${first}. If about ${warnCalls(left)} more calls finish the work, finish; if not, note what is left in <task>-handoff.md now and go on. One call at a time, no whole-file prints.`;
+    return `[agent-companion] Context at ${kTokens(ctx)}: about ${kTokens(left)} left, then calls are refused. ${first}. If about ${warnCalls(left)} more calls finish the work, finish; if not, ${banned ? 'keep what is left for your final reply' : 'note what is left in <task>-handoff.md now'} and go on. One call at a time, no whole-file prints.`;
   }
   const lines = `handoff notice at ${kTokens(handoff)}${hard ? `, hard stop at ${kTokens(hard)}` : ''}`;
   if (variant === 'readonly') return `[agent-companion] Context at ${kTokens(ctx)} (${lines}): keep your findings so far in your detail file, so a handoff at any moment loses nothing.`;
