@@ -24,7 +24,7 @@ import { openSync, fstatSync, readSync, closeSync, existsSync } from 'node:fs';
 import { isAbsolute, resolve, join } from 'node:path';
 import { opt, telemetryDir } from './context.mjs';
 import { isHandoffPath as isHandoffPathShared, bashHandoffNames, createEvidence, plannedHandoff, HANDOFF_PATH_MAX as HANDOFF_PATH_MAX_SHARED } from './handoff-final.mjs';
-import { readStamp, writeStamp, HANDOFF_RETURN, HANDOFF_FIELDS, kTokens, nameablePath, EDIT_RECORD, EDIT_RECORD_REFRESHED, deliverableNote } from './subagent-context.mjs';
+import { readStamp, writeStamp, HANDOFF_RETURN, HANDOFF_FIELDS, kTokens, nameablePath, EDIT_RECORD, EDIT_RECORD_REFRESHED, deliverableNote, REPORT_IS_HANDOFF } from './subagent-context.mjs';
 import { shellHandoffCheck, samePath } from './handoff-append.mjs';
 
 export const HANDOFF_LOG = 'handoff-limit.jsonl';
@@ -170,6 +170,10 @@ export function denyText(ctx, hard, variant = 'writer', why = null, held = false
     :'Bash and PowerShell allow only plain git add/commit/push/status/diff/log (no pipe, redirect, backtick, $(...) or other command, and only the listed options)';
   const head = `[agent-companion] Context at ${kTokens(ctx)} is past the hard limit of ${kTokens(hard)}: this call is blocked, and so is every call except the handoff. `
     + (why ? `${rules}; this command was refused: ${why}. ` : '');
+  if (more && more.banned) {
+    const push = variant === 'readonly' ? '' : 'Push anything safe (plain git add, commit, push, status, diff and log). ';
+    return `${head}${push}${REPORT_IS_HANDOFF}${del ? ` Your deliverable is ${del}: Write or Edit works on it.` : ''} Everything else, including starting agents, stays blocked.`;
+  }
   // 0.31.67: the plugin already wrote the record: add next steps to it and return. 0.36.23: the tool is named (Edit on that file, after a Read).
   if (rec) {
     const readonly = variant === 'readonly';

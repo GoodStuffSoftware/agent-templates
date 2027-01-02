@@ -95,7 +95,7 @@ if (IS_MAIN) try {
   const { CEILING_DEFAULT_TOKENS, CEILING_REPEAT_DEFAULT_TOKENS, CEILING_LOG, ceilingCheck } = await import('./lib/context-ceiling.mjs');
   const { HANDOFF_LOG, handoffThreshold, warnThreshold, warnText, handoffConfig, handoffActive, noteFirst, repeatDue, hardCheck, handoffRow, denyText, noteDeny, clearDeny, streakPrefix } = await import('./lib/handoff-limit.mjs');
   const { readBrief } = await import('./lib/brief-read.mjs');
-  const { writeAutoHandoff, existingAutoHandoff } = await import('./lib/auto-handoff.mjs');
+  const { writeAutoHandoff, existingAutoHandoff, recordBanned } = await import('./lib/auto-handoff.mjs');
   const { payloadDeliverable } = await import('./lib/handoff-append.mjs');
   const { longRunCheck, logLongRun } = await import('./lib/long-run.mjs');
   const { allowanceNote, allowanceWatch } = await import('./lib/plan-allowance.mjs');
@@ -168,7 +168,7 @@ if (IS_MAIN) try {
     appendLog(HANDOFF_LOG, hard.row);
     if (hard.held) { try { (await import('./lib/release-watch-state.mjs')).noteHeld(p); } catch { /* advisory */ } }
     recordDenial('handoff-hard-limit', p, hard.held ? `${p.tool_name} while the release hold is on` : `${p.tool_name} at ${sig.ctx} tokens, limit ${hcfg.hard}`);
-    deny(streakPrefix(noteDeny(p.agent_id)) + denyText(sig ? sig.ctx : 0, hcfg.hard, noticeVariant(getBrief(), p.agent_type), hard.why, hard.held, autoAtHard, { deliverable: hard.held ? null : deliverable(), tool: p.tool_name, refreshed }));
+    deny(streakPrefix(noteDeny(p.agent_id)) + denyText(sig ? sig.ctx : 0, hcfg.hard, noticeVariant(getBrief(), p.agent_type), hard.why, hard.held, autoAtHard, { deliverable: hard.held ? null : deliverable(), tool: p.tool_name, refreshed, banned: autoOn && !hard.held && recordBanned(p, getBrief()) }));
   }
   if (handoffOn && sig && hcfg.hard > 0 && sig.ctx >= hcfg.hard) clearDeny(p.agent_id); // a call the limit let through ends the streak
   if (kd.deny) deny(kd.deny); // a knowledge guard or deny_first record (after the handoff limit, which never blocks the handoff itself)
@@ -185,7 +185,7 @@ if (IS_MAIN) try {
   const nearLimit = planOn && noticePct > 0 ? allowanceWatch(p, { noticePct }) : null;
 
   const variant = (kinds.includes('size') || repeatNote) ? noticeVariant(getBrief(), p.agent_type) : 'writer';
-  const info = { ctx: sig ? sig.ctx : undefined, hard: handoffOn ? hcfg.hard : 0, transcript: path, auto: autoPath, deliverable: (kinds.includes('size') || repeatNote) ? deliverable() : null };
+  const info = { ctx: sig ? sig.ctx : undefined, hard: handoffOn ? hcfg.hard : 0, transcript: path, auto: autoPath, deliverable: (kinds.includes('size') || repeatNote) ? deliverable() : null, banned: autoOn && (kinds.includes('size') || repeatNote) && recordBanned(p, getBrief()) };
   const warnLine = warn ? warnText(sig.ctx, threshold, handoffOn ? hcfg.hard : 0, noticeVariant(getBrief(), p.agent_type), handoffOn && hcfg.hard > 0 ? deliverable() : null) : ''; // the warning names the file to write now
   const text = [warnLine, kinds.length ? subagentNoticeText(kinds, threshold, variant, info) : '', repeatNote ? subagentNoticeText(['size'], threshold, variant, info) : '', nudge ? nudge.text : '', longRun ? longRun.text : '', allowance || '', nearLimit || '', kd.context, cg]
     .filter(Boolean).join('\n');

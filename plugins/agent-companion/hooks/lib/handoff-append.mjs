@@ -280,7 +280,7 @@ export function shellHandoffCheck(command, { record = null, deliverable = null }
 // Exactly one such file: it is the deliverable. Two or none: null. A placeholder such as <task>-detail.md is not an absolute path, so never one.
 const NAME = /(?:^|[^A-Za-z0-9])(?:detail|plan|review|findings|design)(?:[^A-Za-z0-9].*)?\.md$/i;
 const REPO_DOC = /^(?:readme|changelog|claude|agents|skill|decisions|backlog|todo|memory)\.md$/i;
-const ONLY_OUTPUT = [
+export const ONLY_OUTPUT = [
   /\b(?:only|one|single)\s+output(?:\s+file)?\s+is\s*:?\s*(?:(?:the|a)\s+(?:plan|review|detail|design)\s+file)?$/i, // "Your one output file is <path>"
   /\boutput\s+file\s+is\s*:?$/i,
   /\boutput\s+(?:exactly\s+)?one\s+file\s*[,:]?$/i, // "Output one file, <path>"
@@ -293,7 +293,7 @@ const LEAD = /^\s*(?:(?:\d{1,2}[.)]|[-*])\s+)?[\`"'*]*$/; // all that may stand 
 const ALIAS = /(?:^|[\s(,;])([A-Z][A-Za-z]{0,3})[ \t]*=[ \t]*[\`"']?((?:[A-Za-z]:[\\/]|\/)[^\s"'\`<>|*?()[\]{},;]+)/g; // "W = C:\x\y", then W\notes.md
 
 // Does the path at `at` open a line, or a list item, under an OUTPUT or DELIVERABLES heading?
-function underOutputHeading(text, at) {
+export function underOutputHeading(text, at) {
   const start = text.lastIndexOf('\n', at - 1) + 1;
   if (!LEAD.test(text.slice(start, at))) return false;
   const above = text.slice(Math.max(0, start - 4000), start).split('\n').slice(0, -1);
@@ -305,15 +305,15 @@ function underOutputHeading(text, at) {
   return false;
 }
 const PATH_G = /(?<![A-Za-z0-9_.~\\/-])(?:[A-Za-z]:[\\/]|\/)[^\s"'`<>|*?()[\]{},;]+/g;
-const INPUT_CUE = /\b(?:read|reads|reading|input|inputs|evidence|under review|to review|review of|build from|built from|based on|earlier|previous|prior|existing|reference|references|context|source|sources|see|per|from|given|attached|baseline|spec|follow|follows|following|according|implement|implements|implementing|using|use|uses|consult|check|compare|against|old|older|original|first)\b/i;
+export const INPUT_CUE = /\b(?:read|reads|reading|input|inputs|evidence|under review|to review|review of|build from|built from|based on|earlier|previous|prior|existing|reference|references|context|source|sources|see|per|from|given|attached|baseline|spec|follow|follows|following|according|implement|implements|implementing|using|use|uses|consult|check|compare|against|old|older|original|first)\b/i;
 // Words right after the path that make it an input: "<path> (the plan you work from)".
-const INPUT_AFTER = /^[^\n.!?]{0,60}?\b(?:(?:you|to)\s+(?:work|build|start|read|copy)\s+from|work(?:ing)?\s+from|is\s+(?:the|your)\s+input|your\s+input|for\s+reference|read\s+(?:it|this|that)\s+first)\b/i;
+export const INPUT_AFTER = /^[^\n.!?]{0,60}?\b(?:(?:you|to)\s+(?:work|build|start|read|copy)\s+from|work(?:ing)?\s+from|is\s+(?:the|your)\s+input|your\s+input|for\s+reference|read\s+(?:it|this|that)\s+first)\b/i;
 // Never a deliverable, whatever the brief says: commands, agents and hooks under .claude, and settings files.
 const FORBIDDEN = /[\\/]\.claude[\\/](?:commands|agents|hooks)[\\/]|[\\/]settings(?:\.local)?\.[A-Za-z0-9]+$/i;
-const NOT = /n't\b|\b(?:not|never)\b/i; // a negation in the sentence before the path: it is no instruction to write
-const NOT_AFTER = /^[\s()"'*]*(?:(?:is|are|was|were)\s+not\b|(?:isn|aren|wasn|weren)'t\b|not\s+(?:wanted|needed|required)\b|no need\b)/i; // "Write it to <path> is NOT wanted": a negation right after the path
+export const NOT = /n't\b|\b(?:not|never)\b/i; // a negation in the sentence before the path: it is no instruction to write
+export const NOT_AFTER = /^[\s()"'*]*(?:(?:is|are|was|were)\s+not\b|(?:isn|aren|wasn|weren)'t\b|not\s+(?:wanted|needed|required)\b|no need\b)/i; // "Write it to <path> is NOT wanted": a negation right after the path
 const NOUN = '(?:it|detail|details|detailed notes|plan|review|findings?|notes?|results?|report|output|analysis|answer|deliverable|write-?up|list)';
-const WRITE_CUES = [
+export const WRITE_CUES = [
   new RegExp(`\\b(?:write|writes|save|saves|put|puts|append|store|place)\\s+(?:(?:your|the|all|a|an|my|its|this|that|full|final|longer|detailed|short)\\s+)*${NOUN}(?:\\s+(?:file|document|doc))?(?:\\s+so far)?(?:\\s*,[^,]{0,40},)?\\s+(?:to|in|into|at)\\s*:?\\s*$`, 'i'),
   /\b(?:revise|rewrite)\s+the\s+(?:[\w-]+\s+){0,2}(?:design|plan|review)\s+in$/i, // "revise the design in <path>"
   new RegExp(`\\b${NOUN}\\s+(?:go|goes|belong|belongs)\\s+(?:to|in|into)\\s*:?\\s*$`, 'i'),

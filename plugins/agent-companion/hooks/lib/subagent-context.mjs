@@ -265,6 +265,8 @@ export const nameablePath = (s) => (typeof s === 'string' && s && s.length <= 40
 export const EDIT_RECORD = 'Read it, then Edit it to add';
 export const EDIT_RECORD_REFRESHED = 'Read it again (it was refreshed), then Edit it to add'; // only on the refusal where the plugin refreshed the record
 export const deliverableNote = (d) => `Findings go to ${d}; Write or Edit works on it.`;
+// The brief forbids writing where the record is kept (auto-handoff.mjs recordBanned): no ask to write it, the final reply is the handoff.
+export const REPORT_IS_HANDOFF = 'Your brief forbids writing where the handoff record is kept, so write no handoff record: put what is done, what is left and the exact next step in your final reply, starting "DONE: partial".';
 
 // Which handoff text a worker gets: 'writer' (commit, push, handoff file) or 'readonly' (write what you have to the detail or plan
 // file and return; never commit or push). Read-only: a reviewer, lookup, operate or other ROLE; a brief that marks itself the plan
@@ -315,6 +317,7 @@ export function subagentNoticeText(kinds, threshold, variant = 'writer', info = 
   // 0.31.67: the plugin has already written the record (brief, git state, edited files, test runs, last messages): the worker only adds next steps.
   const auto = typeof info.auto === 'string' && info.auto && !/[\r\n`]/.test(info.auto) ? info.auto : '';
   const del = nameablePath(info.deliverable);
+  if (info.banned) return `${lead}${variant === 'readonly' ? 'then stop reading. ' : 'commit and push WIP. '}${REPORT_IS_HANDOFF}${del ? ` Your deliverable is ${del}: Write or Edit works on it.` : ''}`;
   if (variant === 'readonly') {
     if (auto) return `${ctxHead}the record is at ${auto}; Read it, then Edit it to add at most 10 lines of ${del ? 'what is left' : 'findings and what is left'} under its heading${del ? `. ${deliverableNote(del)} Return` : ', and return'} "${HANDOFF_RETURN.replace('<path>', auto)}".`;
     return `${lead}write your findings so far to ${del ? `${del} (Write or Edit works on it)` : 'your detail file (or the plan file your brief names)'} and return them with what is left; you edit nothing in the repo, so there is nothing to hand off but the findings.`;

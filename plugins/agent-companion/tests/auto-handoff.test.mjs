@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { makeFixture, runHook } from './helpers.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
-import { redact, briefOutputDir, autoHandoffPath, buildRecord, writeAutoHandoff, scanTranscript, filesSection, AUTO_HANDOFF_MAX_BYTES, NEXT_STEPS_HEADING } from '../hooks/lib/auto-handoff.mjs';
+import { redact, briefOutputDir, autoHandoffPath, writeBanned, buildRecord, writeAutoHandoff, scanTranscript, filesSection, AUTO_HANDOFF_MAX_BYTES, NEXT_STEPS_HEADING } from '../hooks/lib/auto-handoff.mjs';
 
 const SID = 'sess-auto';
 const AGENT = 'worker-auto-test-1';
@@ -179,7 +179,7 @@ test('fail-open: missing transcript, a cwd that is not a git repo, an unwritable
     // an unwritable directory (a file where the directory should be): null, no throw
     const blocker = join(fx.dir, 'blocker');
     writeFileSync(blocker, 'x');
-    const bad = writeAutoHandoff(p, { transcript: '', sig: { ctx: 1 }, threshold: 1, hard: 2, brief: `see ${blocker.replace(/\\/g, '/')}/sub/widget-handoff.md` });
+    const bad = writeAutoHandoff(p, { transcript: '', sig: { ctx: 1 }, threshold: 1, hard: 2, brief: `write ${blocker.replace(/\\/g, '/')}/sub/widget-handoff.md` });
     assert.equal(bad, null);
     // no agent id: null
     assert.equal(writeAutoHandoff({ agent_type: 'x' }, { transcript: '', sig: null, brief: '' }), null);
@@ -594,4 +594,48 @@ test('trial: a here-string is not a heredoc and does not hide the rest of the co
   assert.ok(got.some((l) => l.startsWith('- /wk/after-here.txt')), got.join('|'));
   const real = lines([sh('cat <<eof > /wk/made.txt\nbody\neof\ncat /wk/after-doc.txt')]);
   assert.ok(real.some((l) => l.startsWith('- /wk/after-doc.txt')), real.join('|'));
+});
+
+// --- 0.36.30: only a folder the brief says to write in, and never against a brief that forbids it ------------------
+
+test('a path the brief only names as reading material is never the record folder; a named output path still is', () => {
+  const T = '/tmp/w/.claude/tasks/other-job/2027-01-01';
+  for (const brief of [`Read ${T}/notes-detail.md first.`, `Evidence: ${T}/scan-handoff.md`, `The mapping is in ${T}/map.md, possibly incomplete.`, `See ${T}/ for background.`]) {
+    assert.equal(briefOutputDir(brief), null, brief);
+  }
+  for (const brief of [`Write your hand-off to ${T}/mine-handoff.md.`, `Detail file: ${T}/mine-detail.md`, `Your task folder is ${T}.`]) {
+    assert.equal(briefOutputDir(brief), T, brief);
+  }
+  assert.equal(briefOutputDir(`Read /tmp/w/.claude/tasks/other-job/a-detail.md. Write your detail to /tmp/scratch/b-detail.md.`), '/tmp/scratch');
+});
+
+test('writeBanned: a brief that forbids writing under a folder, and one that does not', () => {
+  const rec = '/tmp/w/.claude/agent-companion/state/auto-handoff/x-auto-handoff.md';
+  for (const brief of ['Write nothing under /tmp/w/.claude.', 'Do not write under /tmp/w/.claude or /tmp/other.', 'Never edit files in /tmp/w/.claude/', '/tmp/w/.claude is read-only', 'write nothing under .claude']) {
+    assert.equal(writeBanned(brief, rec), true, brief);
+  }
+  for (const brief of ['Write your detail to /tmp/w/.claude/agent-companion/x-detail.md, not to chat.', 'Do not write to /tmp/w/.claude/settings.json.', 'Write nothing outside /tmp/w/.claude.', 'Read /tmp/w/.claude/CLAUDE.md, do not push.']) {
+    assert.equal(writeBanned(brief, rec), false, brief);
+  }
+});
+
+test('hooks: reading material stays untouched, and a brief that forbids ~/.claude is not asked to write there', () => {
+  const fx = makeFixture();
+  try {
+    const { lead, agentFile } = layout(fx);
+    const other = join(fx.dir, '.claude', 'tasks', 'other-job', '2027-01-01').replace(/\\/g, '/');
+    mkdirSync(other, { recursive: true });
+    writeFileSync(agentFile, user(`GOAL: build it. Write nothing under ~/.claude. Read ${other}/map-detail.md first.`) + say('a1', 118000, 'working'));
+    const t = ctxText(run(lead, fx.dir));
+    assert.match(t, /write no handoff record/);
+    assert.doesNotMatch(t, /Edit it to add|the record is at|write <task>-handoff/);
+    assert.deepEqual(readdirSync(other), []);
+    assert.equal(readdirSync(join(stateDir(), 'auto-handoff')).length, 1, 'the plugin keeps its own record in the default folder');
+    writeFileSync(agentFile, say('a2', 155000, 'more'), { flag: 'a' });
+    const d = reason(run(lead, fx.dir));
+    assert.match(d, /write no handoff record/);
+    assert.doesNotMatch(d, /Edit it to add|write a handoff file/);
+    const end = runHook('hooks/runaway-check.mjs', { ...pre(lead, fx.dir), hook_event_name: 'SubagentStop', agent_transcript_path: agentFile, last_assistant_message: 'still going' }, { env: ON });
+    assert.equal(end.json?.decision, undefined, 'the report stands as the handoff');
+  } finally { fx.cleanup(); }
 });
