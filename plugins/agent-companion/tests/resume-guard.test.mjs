@@ -224,6 +224,10 @@ test('hook: past 5m TTL with a large context -> fires, names the doctrine and an
     assert.ok(res.json.systemMessage.includes('5m cache TTL'), res.json.systemMessage);
     assert.ok(res.json.systemMessage.includes('fresh ladder worker'));
     assert.ok(res.json.systemMessage.includes('~155K tokens'), res.json.systemMessage);
+    // the agent that sends the message gets the same text, and no permission decision
+    assert.equal(res.json.hookSpecificOutput.hookEventName, 'PreToolUse');
+    assert.equal(res.json.hookSpecificOutput.additionalContext, res.json.systemMessage);
+    assert.equal('permissionDecision' in res.json.hookSpecificOutput, false);
   } finally {
     cleanup();
     rmSync(root, { recursive: true, force: true });

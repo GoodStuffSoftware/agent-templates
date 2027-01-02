@@ -28,11 +28,13 @@ import { resolveTarget, lastActivityOf, ttlFor, cacheTtlFromDefinition, TTL_MS, 
 
 // The hint, and NO permissionDecision: "allow" would also skip the permission
 // prompt for the SendMessage, which advice has no business deciding. Without
-// a decision the normal permission flow applies.
-function hint(systemMessage) {
+// a decision the normal permission flow applies. The text goes to the person
+// (systemMessage) and to the calling agent (additionalContext), which is the one
+// that chooses between resuming and spawning fresh.
+function hint(message) {
   process.stdout.write(JSON.stringify({
-    ...(systemMessage ? { systemMessage } : {}),
-    hookSpecificOutput: { hookEventName: 'PreToolUse' },
+    systemMessage: message,
+    hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: message },
   }));
   process.exit(0);
 }
@@ -83,8 +85,8 @@ try {
   // Count the fire in denials.jsonl like the other guards (outcome warn: advice, the call runs). The target name is not stored.
   try { recordDenial('resume-guard', p, `idle ${idleMin}m past ${ttl} TTL, ~${sizeK}K tokens`, 'warn', { rule: 'idle-past-ttl' }); } catch { /* telemetry never blocks */ }
   hint(
-    `agent-companion (resume guard): "${to}" has been idle ${idleMin}m, past its ${ttl} cache TTL — messaging it now ` +
-    `will likely rewrite its whole context (~${sizeK}K tokens, not read from cache). Doctrine: resume only while the ` +
+    `agent-companion (resume guard): "${to}" has been idle ${idleMin}m, past its ${ttl} cache TTL, so this message ` +
+    `likely rewrites its whole context (~${sizeK}K tokens, not read from cache). Doctrine: resume only while the ` +
     'cache is warm; otherwise spawn a fresh ladder worker briefed from a file handoff (its branch, report, or a ' +
     'written state file) instead of resuming it with SendMessage. Set resume_guard: false to turn this off.'
   );
