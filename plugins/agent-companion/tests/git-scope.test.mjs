@@ -1,6 +1,7 @@
 // The git rules of a worker stopped at its context limit (handoff-limit.mjs gitCheck, lib/git-scope.mjs): cd, git -C and the paths of
 // add and status stay in the worker's own tree, and no push goes to main, master, the default branch or the merge target.
 
+import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
