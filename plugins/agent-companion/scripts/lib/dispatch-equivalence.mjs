@@ -281,8 +281,11 @@ export function makeNormaliser(roots = []) {
 export const TICK_ID = 'posttooluse.advisory-b.tick';
 export const TICK_AGENT_ID = 'posttooluse.advisory-b.tick-agent';
 export const canonHandlerId = (id) => (id === TICK_AGENT_ID ? TICK_ID : id);
+// 0.36.32 added a row the frozen file does not have (the code search trial, off by default): dropped, and a run of it that prints
+// nothing is not a difference.
+export const TRIAL_ID = 'posttooluse.code-search-trial';
 export function foldRegistryRows(rows) {
-  return rows.filter((r) => r.id !== TICK_AGENT_ID).map((r) => {
+  return rows.filter((r) => r.id !== TICK_AGENT_ID && r.id !== TRIAL_ID).map((r) => {
     if (r.id !== TICK_ID) return r;
     const { matcher, ...rest } = r; // eslint-disable-line no-unused-vars
     return rest;
@@ -296,7 +299,7 @@ export function compareStep({ event, payload, oldResults, newTraces, norm, mode,
   const add = (handler, field, o, n) => diffs.push({ event, mode, handler, field, old: o, new: n });
   const toolName = payload && payload.tool_name;
   for (const nt of newTraces) if (nt.trace.error) { add('dispatch', 'trace', 'ok', nt.trace.error); return diffs; }
-  const newResults = newTraces.flatMap((nt) => nt.trace.results).map((r) => (r.id === TICK_AGENT_ID ? { ...r, id: TICK_ID } : r));
+  const newResults = newTraces.flatMap((nt) => nt.trace.results).filter((r) => !(r.id === TRIAL_ID && !String(r.stdout || '').trim() && !r.exit)).map((r) => (r.id === TICK_AGENT_ID ? { ...r, id: TICK_ID } : r));
   const byId = new Map(newResults.map((r) => [r.id, r]));
   // 1. per handler: the same set ran; same exit, stdout (normalised), blocking stderr
   const oldIds = new Set(oldResults.map((r) => r.id));

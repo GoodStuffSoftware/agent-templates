@@ -94,8 +94,18 @@ export function matchesMatcher(matcher, value, { event } = {}) {
   return false;
 }
 
-/** Does a registry row's matcher select this payload? Events without matcher support always match. */
+// A row's own `commandFilter` (a case-insensitive regex, not a Claude Code field): a call with a shell command that does not match
+// starts no thread for the row. A call with no command (the Grep tool) passes, and so does a filter that is not a valid regex.
+function commandSelects(row, payload) {
+  const filter = row?.commandFilter;
+  const command = payload?.tool_input?.command;
+  if (!filter || typeof command !== 'string') return true;
+  try { return new RegExp(filter, 'i').test(command); } catch { return true; }
+}
+
+/** Does a registry row select this payload: its commandFilter, and its matcher (events without matcher support always match). */
 export function rowMatches(row, event, payload) {
+  if (!commandSelects(row, payload)) return false;
   const field = matcherField(event);
   if (field === null) return true;
   const matcher = row ? row.matcher : undefined;

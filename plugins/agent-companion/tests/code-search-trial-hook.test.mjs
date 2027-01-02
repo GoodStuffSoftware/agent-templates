@@ -15,6 +15,8 @@ import { normPath, hashId } from '../scripts/lib/code-index/repos.mjs';
 import { search } from '../scripts/lib/code-index/search.mjs';
 import { armOf, lookup } from '../hooks/lib/code-search-trial.mjs';
 import { handle } from '../hooks/code-search-trial.mjs';
+import { rowMatches, selectHandlers } from '../hooks/lib/dispatch-match.mjs';
+import { grepContext } from '../hooks/subagent-context.mjs';
 
 const PLUGIN = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = join(PLUGIN, 'scripts', 'code-index.mjs');
@@ -221,6 +223,54 @@ T('the trial looks up without git grep; `code-index.mjs search` still finds the 
   assert.notEqual(tops[0], 'test/helpers/deep/quota-check.test.js', 'the fixture needs the git grep to put the declaring file first');
   const cli = spawnSync(process.execPath, [CLI, 'search', 'QUOTA'], { cwd: many, env: cliEnv, windowsHide: true, encoding: 'utf8' });
   assert.match(String(cli.stdout).split('\n').find((l) => /\.js/.test(l)) ?? '', /quota-check\.test\.js:3/, cli.stdout + cli.stderr);
+});
+
+// ---------------------------------------------------------------- wiring --
+
+const handlers = JSON.parse(readFileSync(join(PLUGIN, 'hooks', 'handlers.json'), 'utf8'));
+const trialRow = handlers.find((r) => r.id === 'posttooluse.code-search-trial');
+
+test('the option is declared and off by default', () => {
+  const spec = JSON.parse(readFileSync(join(PLUGIN, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig.code_search_trial;
+  assert.deepEqual([spec.type, spec.default], ['boolean', false]);
+});
+
+test('the dispatcher picks the row for a search and the Grep tool, never for a Bash call without a search', () => {
+  const picked = (tool_name, tool_input) => selectHandlers(handlers, 'PostToolUse', { tool_name, tool_input }).some((r) => r.id === trialRow.id);
+  for (const command of ['npm test', 'git status', 'ls -la', 'cargo build', 'rgb-tool x']) assert.equal(picked('Bash', { command }), false, command);
+  for (const command of ['grep -rn a .', 'RG foo', 'findstr x y', 'Get-Content a | Select-String b', 'cat a | sls b', 'git grep x']) assert.equal(picked('PowerShell', { command }), true, command);
+  assert.equal(picked('Grep', { pattern: 'abc' }), true);
+  assert.equal(picked('Read', { file_path: 'a' }), false);
+  assert.equal(rowMatches({ matcher: 'Bash', commandFilter: '(' }, 'PostToolUse', { tool_name: 'Bash', tool_input: { command: 'x' } }), true, 'a bad regex passes');
+});
+
+test("bash-exit's filter for failed searches is the row's commandFilter", () => {
+  const src = readFileSync(join(PLUGIN, 'hooks', 'bash-exit.mjs'), 'utf8');
+  assert.equal(/const FAILED_SEARCH = \/(.*)\/i;/.exec(src)[1], trialRow.commandFilter);
+});
+
+T('failure event through bash-exit: the served half gets the text, and the option off gets nothing', () => {
+  const p = bashCall(served('be'), `grep -rn ${NAME} nowhere`, { tool_response: undefined, error: 'Exit code 2', hook_event_name: 'PostToolUseFailure' });
+  const env = { ...ON, AGENT_COMPANION_STATE_DIR: state };
+  const before = readRows().length;
+  const on = runHook('hooks/bash-exit.mjs', p, { env, cwd: repo });
+  assert.equal(on.status, 0, on.stderr);
+  assert.equal(on.json?.hookSpecificOutput.hookEventName, 'PostToolUseFailure', on.stdout + on.stderr);
+  assert.deepEqual(readRows().slice(before).map((r) => [r.event, r.served]), [['failed', true]]);
+  const silent = runHook('hooks/bash-exit.mjs', p, { env: { ...env, CLAUDE_PLUGIN_OPTION_BASH_EXIT_TELEMETRY: 'false' }, cwd: repo });
+  assert.match(silent.json?.hookSpecificOutput.additionalContext ?? '', /code-index/, 'the trial does not depend on the exit log');
+  const off = runHook('hooks/bash-exit.mjs', p, { env: { ...env, CLAUDE_PLUGIN_OPTION_CODE_SEARCH_TRIAL: 'false' }, cwd: repo });
+  assert.deepEqual([off.status, off.stdout], [0, '']);
+});
+
+T('the Grep note steps aside for a search the trial counts, and only while the trial is on', async () => {
+  const p = grepCall('note-agent', NAME);
+  assert.equal(await grepContext(p), '');
+  const all = readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(all.at(-1).outcome, 'pass:trial');
+  const keep = process.env.CLAUDE_PLUGIN_OPTION_CODE_SEARCH_TRIAL;
+  process.env.CLAUDE_PLUGIN_OPTION_CODE_SEARCH_TRIAL = 'false';
+  try { assert.match(await grepContext(p), /Definitions of fetchUserRecord/); } finally { process.env.CLAUDE_PLUGIN_OPTION_CODE_SEARCH_TRIAL = keep; }
 });
 
 T('lookup: a moved head and pending dirty marks add nothing', async () => {

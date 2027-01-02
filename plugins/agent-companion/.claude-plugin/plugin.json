@@ -1578,6 +1578,12 @@
       "title": "Code index: narrow whole-file Reads",
       "description": "Only used while code_index is on. On: a whole-file Read of a large source file may be narrowed to the symbol the session was searching for. Off (default): Reads are untouched.",
       "default": false
+    },
+    "code_search_trial": {
+      "type": "boolean",
+      "title": "Code search trial",
+      "description": "Trial, off by default; acts only where code_index is on. On: when an agent searches for plain code names (Grep, or grep or rg in a shell), half of those searches get the index's file and line for each name it knows, added next to the normal result. The search itself never changes. Both halves are logged to telemetry/code-index.jsonl.",
+      "default": false
     }
   },
   "displayName": "Agent Companion",
