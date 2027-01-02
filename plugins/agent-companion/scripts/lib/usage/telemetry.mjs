@@ -38,6 +38,20 @@ export function readRows(file, unread = null) {
 
 const atMs = (r, key = 'at') => (typeof r[key] === 'string' ? Date.parse(r[key]) : NaN);
 
+// A PASS that a later PASS on the same branch replaced within the defect window, with no fix between them, is not counted: only the
+// latest one can be marked with a defect (recordPostPassDefect), so keeping both would read low.
+function latestPasses(passes) {
+  const next = new Map();
+  const out = [];
+  for (const p of [...passes].sort((a, b) => atMs(b) - atMs(a))) {
+    const later = next.get(p.branch);
+    next.set(p.branch, atMs(p));
+    if (later !== undefined && !p.defect && later - atMs(p) <= 7 * DAY_MS) continue;
+    out.push(p);
+  }
+  return out.reverse();
+}
+
 /**
  * All telemetry of a state root, read once: { spawns, denials, struggle, present } where each list is oldest first
  * and `present` says which files exist. Reviewer rows carry `review_verdict` folded from review-verdicts.jsonl.
@@ -67,10 +81,10 @@ export function readTelemetry(root, { unread = null } = {}) {
   for (const j of verdicts || []) {
     if (j.review_verdict !== 'PASS' || !nonEmpty(j.reviewed_branch) || !nonEmpty(j.review_of_tool_use_id)) continue;
     const writer = nonEmpty(j.reviewed_model) ? `${j.reviewed_model}/${nonEmpty(j.reviewed_effort) || '?'}` : '(unknown)';
-    passes.set(key(j), { at: j.at, sid: nonEmpty(j.session_id) || '(no session)', writer, defect: defects.has(key(j)) });
+    passes.set(key(j), { at: j.at, sid: nonEmpty(j.session_id) || '(no session)', writer, branch: j.reviewed_branch, defect: defects.has(key(j)) });
   }
   return {
-    passes: [...passes.values()],
+    passes: latestPasses([...passes.values()]),
     spawns: sortAt(folded, 'at'),
     denials: sortAt(denials || [], 'at'),
     struggle: sortAt(struggle || [], 'ts'),
@@ -130,11 +144,16 @@ export function telemetryRecords(tel, day, boundary, { first = null } = {}) {
     if (v && firstSeen.get(v) === atMs(r)) rec.firstSeenVersion = true;
     out.push(rec);
   }
-  // The PASS verdicts of the day 7 days back: recordPostPassDefect looks 7 days, so by the end of `day` their window has closed.
+  // PASS verdicts from the day one week before the report day: recordPostPassDefect looks 7 days, so by the end of `day` their
+  // window has closed. One per branch, the latest; a defect after any of that day's PASSes counts for it.
+  const byBranch = new Map();
   for (const p of tel.passes || []) {
     const at = atMs(p);
-    if (at >= a - 7 * DAY_MS && at < b - 7 * DAY_MS) out.push({ kind: 'reviewpass', sid: p.sid, writer: p.writer, defect: p.defect });
+    if (!(at >= a - 7 * DAY_MS && at < b - 7 * DAY_MS)) continue;
+    const prior = byBranch.get(p.branch);
+    byBranch.set(p.branch, { kind: 'reviewpass', sid: p.sid, writer: p.writer, defect: p.defect || !!(prior && prior.defect) });
   }
+  out.push(...byBranch.values());
   for (const r of tel.denials) if (inDay(r)) out.push({ kind: 'denial', sid: nonEmpty(r.session_id) || '(no session)', row: r });
   const sess = new Map();
   for (const r of tel.struggle) {

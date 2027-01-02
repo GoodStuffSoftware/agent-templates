@@ -666,7 +666,7 @@
     },
     {
       "id": "review.postPassDefect",
-      "title": "Defects found after a PASS review (upper bound)",
+      "title": "Defects found after a PASS review (upper bound; PASS verdicts from the day one week before the report day)",
       "metric": "review.postPassDefect",
       "compare": [
         "trailing-7"

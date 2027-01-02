@@ -19,7 +19,7 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 - **Added: release flags show their outcome.** The release watch status says how many flags were acted on, counting only those a lead judged real, with dismissed, answered and open ones shown apart.
 - **Added: prompt audits record what they found.** An audit can be recorded with the number of problems found and fixed.
 - **Added: resource queue grants note the load at grant time.** Each grant records how many heavy runs were already going and how much memory was free.
-- **Added: defects after a passed review are reported.** The usage report shows the share of passed reviews whose branch needed a fix within 7 days, split by the model and effort that wrote the change.
+- **Added: defects after a passed review are reported.** The usage report shows the share of passed reviews whose branch needed a fix within 7 days, using PASS verdicts from the day one week before the report day, split by the model and effort that wrote the change.
 
 ## 0.36.29 — 2027-01-01
 

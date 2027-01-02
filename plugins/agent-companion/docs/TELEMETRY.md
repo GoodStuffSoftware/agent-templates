@@ -328,8 +328,8 @@ an upper bound, not a verdict-quality judgement: it also fires for a re-review a
 the branch, and it misses briefs that name no branch.
 
 The usage report gives the rate as `review.postPassDefect`, beside the FIX share (`review.fixShare`): of the
-PASS verdicts naming a branch that were given 7 days before the report's day, the share with an outcome row,
-split by reviewed model and effort.
+PASS verdicts from the day one week before the report day that name a branch, one per branch (the latest),
+the share with an outcome row, split by reviewed model and effort. The one-week lag gives a defect time to show up.
 
 ### `subagent-starts.jsonl`: one record per subagent actually starting
 

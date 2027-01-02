@@ -351,14 +351,14 @@ export const WORKER_METRICS = [
     },
   },
   {
-    // Defects found after a PASS: of the PASS verdicts given 7 days before the day (telemetry.mjs), the share whose branch got a
-    // FIX or BLOCK within 7 days. An upper bound: a re-review after unrelated edits counts too. Detail: by reviewed writer.
+    // Defects found after a PASS: of the PASS verdicts from the day one week before the report day (telemetry.mjs; one per
+    // branch), the share whose branch got a FIX or BLOCK within 7 days. An upper bound: a re-review after unrelated edits counts too. Detail: by reviewed writer.
     id: 'review.postPassDefect', source: 'spawns', register: false, entity: 'day', label: 'M', unit: '% of PASS verdicts', direction: 'up-is-worse', pool: 'ratio',
     needs: ['RV'], recordKinds: ['reviewpass'], params: { defaults: {} },
     day: needsFacts,
     stat(recs) {
       const passes = recs.filter((r) => r.kind === 'reviewpass');
-      if (!passes.length) return { gap: true, why: 'no PASS verdict naming a branch 7 days earlier (telemetry/review-verdicts.jsonl)' };
+      if (!passes.length) return { gap: true, why: 'no PASS verdict naming a branch on the day one week before the report day (telemetry/review-verdicts.jsonl)' };
       const by = {};
       for (const p of passes) { const b = (by[p.writer] ||= { defects: 0, n: 0 }); b.n += 1; if (p.defect) b.defects += 1; }
       const n = passes.filter((p) => p.defect).length;

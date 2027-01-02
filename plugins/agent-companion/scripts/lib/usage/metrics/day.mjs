@@ -175,15 +175,18 @@ export const DAY_METRICS = [
       const d = dayOf(recs);
       if (!d || !d.hist || !d.hist.week) return historyGap();
       const w = d.hist.week;
-      if (w.partial) return { gap: true, why: 'the week figure is partial: the scan began after the week started' };
       const m = d.meter;
+      const own = m && m.account ? m.account : null;
+      if (own ? own.partial : w.partial) return { gap: true, why: 'the week figure is partial: the scan began after the week started' };
       if (!m) return { gap: true, why: 'unobservable: no plan-meter sample (statusline) on the day' };
+      if (m.unknownAccount) return { gap: true, why: 'unknown: the account the meter sample or the later use belongs to cannot be told' };
       if (m.otherWeek) return { gap: true, why: 'the meter sample belongs to another plan week than the day end' };
-      const local = w.pctSoFar - (m.pctAfterSample || 0);
+      const pctSoFar = own ? own.pctSoFar : w.pctSoFar;
+      const local = pctSoFar - (m.pctAfterSample || 0);
       const signed = local - m.pct;
       return {
         num: Math.abs(signed), den: 1, scale: 1, sample: 1,
-        detail: { localPct: r4(local), meterPct: m.pct, signedGapPoints: r4(signed), sampleAt: m.at, weekToDateAtDayEndPct: w.pctSoFar },
+        detail: { localPct: r4(local), meterPct: m.pct, signedGapPoints: r4(signed), sampleAt: m.at, weekToDateAtDayEndPct: pctSoFar, ...(own ? { account: own.label } : {}) },
       };
     },
   },

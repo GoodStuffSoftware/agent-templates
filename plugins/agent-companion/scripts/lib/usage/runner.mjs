@@ -51,7 +51,7 @@ import { makeRoutineSource } from './routines.mjs';
 import { sessionRecordRoot } from '../routine-model-drift.mjs';
 import { homeRoot, claudeDir } from '../../../hooks/lib/context.mjs';
 import { weeklyLimitAt } from '../../../hooks/lib/plan-allowance.mjs';
-import { accountHistory, configuredAccounts, accountsBudget } from '../../../hooks/lib/account.mjs';
+import { accountHistory, accountAt, configuredAccounts, accountsBudget } from '../../../hooks/lib/account.mjs';
 import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
@@ -203,7 +203,7 @@ export function readMeterSamples(root, unread = null) {
       const sd = j && j.rate_limits && j.rate_limits.seven_day;
       const tMs = Date.parse(j.ts);
       if (sd && Number.isFinite(sd.used_percentage) && Number.isFinite(tMs)) {
-        out.push({ tMs, pct: sd.used_percentage, resetsAtMs: Number.isFinite(sd.resets_at) ? sd.resets_at * 1000 : NaN });
+        out.push({ tMs, pct: sd.used_percentage, resetsAtMs: Number.isFinite(sd.resets_at) ? sd.resets_at * 1000 : NaN, ...(typeof j.acct === 'string' && j.acct ? { acct: j.acct.toLowerCase() } : {}) });
       }
     } catch { /* torn line */ }
   }
@@ -342,19 +342,38 @@ export function makeHooks({
       const m = inDay[inDay.length - 1];
       if (m) {
         const nextHour = Math.floor(m.tMs / 3600000) * 3600000 + 3600000;
+        // With more than one budgeted account the plan meter covers one of them: compare against that account's week and limit,
+        // and count only its use after the sample. An account that cannot be told makes the figure unknown.
+        const many = !!(hist && Array.isArray(hist.weeks) && hist.weeks.length > 1);
+        if (many && !switches) switches = accountHistory();
+        const who = many ? m.acct || accountAt(switches, m.tMs) : null;
+        const own = who ? hist.weeks.find((w) => w.id === who) : null;
+        let unknownAccount = many && !own;
         let after = 0;
-        for (const row of f.facts.rows || []) { const t = Date.parse(row.hour); if (Number.isFinite(t) && t >= nextHour) after += rowUnits(row); }
-        const limit = hist && hist.limitUnits > 0 ? hist.limitUnits : 0;
-        const weekStart = hist && hist.week ? Date.parse(hist.week.start) : NaN;
+        for (const row of f.facts.rows || []) {
+          const t = Date.parse(row.hour);
+          if (!Number.isFinite(t) || t < nextHour) continue;
+          if (many) {
+            const a = accountAt(switches, t);
+            if (a === null) { if (rowUnits(row) > 0) unknownAccount = true; continue; }
+            if (a !== who) continue;
+          }
+          after += rowUnits(row);
+        }
+        const limit = own ? own.limitUnits : hist && hist.limitUnits > 0 ? hist.limitUnits : 0;
+        const weekStart = own ? Date.parse(own.start) : hist && hist.week ? Date.parse(hist.week.start) : NaN;
         const otherWeek = !Number.isFinite(weekStart) || !Number.isFinite(m.resetsAtMs) || Math.abs(m.resetsAtMs - (weekStart + 7 * DAY_MS)) > 3600000;
         meter = {
           pct: m.pct, at: new Date(m.tMs).toISOString(), resetsAt: Number.isFinite(m.resetsAtMs) ? new Date(m.resetsAtMs).toISOString() : null,
-          pctAfterSample: limit > 0 ? (after / limit) * 100 : 0, otherWeek,
+          pctAfterSample: limit > 0 ? (after / limit) * 100 : 0, otherWeek: unknownAccount ? false : otherWeek,
+          ...(unknownAccount ? { unknownAccount: true } : {}),
+          ...(own && !unknownAccount ? { account: { label: own.label || own.id, pctSoFar: own.pctSoFar, partial: !!own.partial } } : {}),
         };
       }
     }
     return [{ day, hist, meter, hours, spawns: (f.facts.spawns || []).length, autoCompactions: autoCompactionsOf(day, range) }];
   };
+  let switches = null; // the account switch history, read once per run
   // Automatic compactions the hook recorded in the day; null unless the record reaches back to the day's start (a gap, not a
   // zero: a part-day count over the whole day's session-hours would read low).
   let compactionRows = null;
@@ -473,6 +492,7 @@ function reasonOf(prior, parts) {
   const out = [];
   if (a.runner !== parts.runner) out.push(`runner version ${a.runner} -> ${parts.runner}`);
   if (a.limitUnits !== parts.limitUnits) out.push(`weekly limit ${a.limitUnits} -> ${parts.limitUnits}`);
+  if (a.dayBudget !== parts.dayBudget) out.push('account budget for the day changed');
   const ac = a.config || {}; const bc = parts.config;
   for (const k of ['environment', 'windows', 'exclusions', 'thresholds']) if (ac[k] !== bc[k]) out.push(`config ${k} changed`);
   const as = ac.scenarios || {};
@@ -1041,7 +1061,9 @@ function runAnalysisUnsafe(opts, t0, clock) {
     const facts = {};
     for (const d of depDays(day, boundary, wstates)) { const h = store.hash(d); if (h) facts[d] = h; }
     const hist = historyRecord(root, day, unread);
+    const dayBudget = accountsBudget(configuredAccounts(), dayStartMs(day, boundary) + DAY_MS - 1);
     const parts = {
+      ...(dayBudget !== null ? { dayBudget } : {}),
       runner: RUNNER_VERSION, limitUnits: limit, config: cparts, windows: wparts, facts, attrs,
       history: hist ? h12({ ...(hist.dayLimitUnits > 0 ? { d: hist.dayLimitUnits } : {}), w: hist.week, p: hist.pct && hist.pct.total, l: hist.limit, ...(hist.weeks ? { a: hist.weeks } : {}), ...(hist.unattributed ? { u: hist.unattributed } : {}) }) : null,
     };
