@@ -25,6 +25,7 @@ test('a grant with no wait writes one row with every field', async () => {
     assert.deepEqual(rows[0], {
       ts: rows[0].ts, id: a.id, kind: 'run', label: 'first', project: 'proj-a', requested: { box: 4, pool: 1 }, ramMb: 2000,
       waitedMs: 0, waitedBy: {}, limiting: [], backfilled: false, overCapacity: false, held: { box: 0, ramMb: 0 },
+      overlapRuns: 0, freeRamMb: Math.round(w.free / (1024 * 1024)),
     });
     assert.equal(typeof rows[0].ts, 'number');
     const b = await w.acq({ box: 2, label: 'second' });
