@@ -166,7 +166,7 @@ export async function finishSpawn({
   // when the route is not haiku.
   const haikuLeakNote = (fit && !fit.statedRung && !autofilled && !pinned && !(decls.REASON && String(decls.REASON.rest || '').replace(/[\s*_`]/g, '')) && !decls.WARRANT
     && /^haiku\b/i.test(routeLabel) && model && spawnAlias !== 'haiku')
-    ? `agent-companion: TYPE ${declaredType || 'this spawn'} routes to ${routeLabel} (Haiku trial, review 2026-10-19) but this spawn asks for ${model}. ` +
+    ? `agent-companion: TYPE ${declaredType || 'this spawn'} routes to ${routeLabel} (Haiku trial, settled 2026-11-07) but this spawn asks for ${model}. ` +
       'That counts as a trial leak (the haiku_fit_leak scout signal reports these). Add a one-line `REASON: <why Haiku cannot do this>` to the brief, or spawn the Haiku rung.'
     : null;
   // A pinned spawn is the operator's own tier choice: no weight or parity note.

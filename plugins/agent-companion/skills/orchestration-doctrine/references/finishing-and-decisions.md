@@ -21,7 +21,7 @@ Post-release watch: when a scheduled watch notifier is running (see the README, 
 3. Continue at once.
 4. Surface the count and the pivotal ones at the next operator contact.
 
-Legitimate stalls: credentials or approvals only the operator can supply, irreversible or destructive acts outside standing authorization, real-money spends, outward-facing sends, and a scope fork where the wrong branch doubles the work. Finish all decision-independent work first, then stop with the question framed and a recommendation. Workers log the decision line in their final report; the lead records it.
+Legitimate stalls: credentials or approvals only the operator can supply, irreversible or destructive acts outside standing authorization, real-money spends, outward-facing sends, a default that is unsafe, and a scope fork where the wrong branch doubles the work. Finish all decision-independent work first, then stop with the question framed and a recommendation. Workers log the decision line in their final report; the lead records it.
 
 An interactive question is only for that list. Everything else is decided from data and logged; an answer already in the decision log is reused.
 

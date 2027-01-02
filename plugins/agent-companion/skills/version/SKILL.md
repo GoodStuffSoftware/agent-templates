@@ -27,8 +27,8 @@ plugin runs from ONE install per machine. Any project- or local-scope record is
 not judged for staleness; the script reports it as "should not exist (user scope
 only)".
 
-They update separately. On 2026-10-02 the desktop copy was 0.29.22 while the CLI
-copy was 0.29.24, so desktop sessions kept the old routing and nothing said so.
+They update separately, so one can lag behind and keep the old routing without
+saying so.
 
 ## Run it
 

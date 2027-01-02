@@ -480,7 +480,7 @@
       "weight": 1,
       "kind": "mechanical",
       "consequence": "routine",
-      "summary": "legacy bimodal type (excludes multi-hop research, that is the research type); prefer lookup for a single fact or list, survey for multi-source reading. Its Haiku trial row and register decision are reviewed 2026-10-19",
+      "summary": "legacy bimodal type (excludes multi-hop research, that is the research type); prefer lookup for a single fact or list, survey for multi-source reading. haiku/medium was adopted 2026-10-19 and settled 2026-11-07",
       "provenance": "OFFICIAL choosing-a-model: Haiku for subagent tasks. COMMUNITY consensus: haiku, cost-driven.",
       "override": {
         "model": "haiku",
@@ -503,7 +503,7 @@
       "kind": "mechanical",
       "consequence": "routine",
       "summary": "a single fact or list: where is X, does Z exist; about 12 requests or fewer, no judgement",
-      "provenance": "Operator decision 2026-10-13 (granularity review): explore was bimodal. Own route, grid weight 1 (haiku/medium), no trial override. explore stays a real type until its 2026-10-19 review."
+      "provenance": "Operator decision 2026-10-13 (granularity review): explore was bimodal. Own route, grid weight 1 (haiku/medium), no trial override. explore stays a real type; its haiku/medium row was settled 2026-11-07."
     },
     "survey": {
       "weight": 3,

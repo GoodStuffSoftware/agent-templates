@@ -5,13 +5,13 @@ description: Read, compare and extend the daily usage analysis. Use for "analyze
 
 # usage-analysis: yesterday against the baseline, and your own scenarios
 
-The analysis turns the facts the daily checkup scans into per-day results and a dated report: units by day and week, and each scenario's comparison against a baseline (prior day, trailing 7, same weekday, a named window). It runs inside the calibration scout at 04:10 local, after the fixed 08:00Z day close (04:00 EDT, 03:00 EST from 2026-11-01). It makes **zero model calls and costs zero tokens**. Only the opt-in rater (`environment.llm.enabled`, off by default, ships in 0.31.19) would spend any. Full reference: `docs/USAGE-ANALYSIS.md`.
+The analysis turns the facts the daily checkup scans into per-day results and a dated report: units by day and week, and each scenario's comparison against a baseline (prior day, trailing 7, same weekday, a named window). It runs inside the calibration scout at 04:10 local, after the fixed 08:00Z day close (04:00 EDT, 03:00 EST). It makes **zero model calls and costs zero tokens**. Only the opt-in rater (`environment.llm.enabled`, off by default) would spend any. Full reference: `docs/USAGE-ANALYSIS.md`.
 
 ```bash
 AC="$(ls -d "$HOME"/.claude/plugins/marketplaces/*/plugins/agent-companion 2>/dev/null | head -1)"
 ```
 
-## Commands that exist today
+## Commands
 
 | Ask | Run |
 |---|---|

@@ -51,7 +51,7 @@ test('the skill runs version.mjs from its own base directory and reports in 3 to
   assert.doesNotMatch(src, /not verified|untested/i);
   assert.match(src, /names an rpm path that version\.mjs does not list/);
   assert.match(src, /predates the\s+copy's removal/);
-  assert.match(src, /On 2026-10-02 the desktop copy was 0\.29\.22/);
+  assert.match(src, /one can lag behind and keep the old routing/);
 });
 
 test('the path the skill documents resolves: <skill dir>/../../scripts/version.mjs exists and runs', () => {
