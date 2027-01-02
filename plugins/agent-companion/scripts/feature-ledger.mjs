@@ -7,7 +7,7 @@
 import { homedir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { stateDir, telemetryDir } from '../hooks/lib/context.mjs';
+import { stateDir, telemetryDir, holdoutSettings } from '../hooks/lib/context.mjs';
 import { renderHtml } from './lib/feature-ledger-html.mjs';
 import { budgetDir } from './ci-budget.mjs';
 import { scanTranscripts, collectTelemetry, priorHistory, buildLedger, writeLedger } from './lib/feature-ledger-lib.mjs';
@@ -81,7 +81,7 @@ async function main() {
   const telemetry = await collectTelemetry(telemetryDir(), args.since, args.until, { grantsDir: budgetDir(), unread: telemetryUnread });
   if (telemetryUnread.length) process.stderr.write(`feature-ledger: telemetry ${unreadNote(telemetryUnread)}\n`);
   const adhoc = args.custom || !!args.projectPrefix; // a filtered or custom-window run never enters history
-  const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: adhoc ? {} : priorHistory(dir, args.since), projectPrefix: args.projectPrefix, windowKind: args.custom ? 'custom' : 'default', unread: telemetryUnread });
+  const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: adhoc ? {} : priorHistory(dir, args.since), projectPrefix: args.projectPrefix, windowKind: args.custom ? 'custom' : 'default', unread: telemetryUnread, holdoutNow: holdoutSettings() });
   const file = writeLedger(dir, ledger);
   if (!adhoc) { if (ledger.totals.incomplete) noteLedgerIncomplete(dir, ledger.totals.unread_note, ledger.totals.unread_files); else clearLedgerIncomplete(dir); } // the weekly run prints nothing anyone reads: the scout shows this note
   let htmlFile = null;
