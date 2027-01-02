@@ -12,7 +12,8 @@ import { isAbsolute, resolve, basename, dirname, join } from 'node:path';
 import { firstUserText } from './brief-match.mjs';
 import { briefDeclarations, declarationValue, BRIEF_ROLES } from './brief-directives.mjs';
 import { resolveAgentTranscript } from './runaway.mjs';
-import { lastAssistantMeta, classifyModel } from './context.mjs';
+import { classifyModel } from './context.mjs';
+import { modelMeta } from './payload-model.mjs';
 
 export const OPUS_CODE_EDIT_ROLES = ['operate', 'other'];
 export const OPUS_CODE_EDIT_REASON = 'Code edits go to a Sonnet writer: report what needs changing, or ask the lead to spawn ac-sonnet-high for the edit.';
@@ -46,10 +47,11 @@ export function inGitRepo(abs) {
   return false;
 }
 
-// Did the subagent run on Opus? Its own transcript's last assistant turn, else its agent type (an ac-opus-* rung).
+// Did the subagent run on Opus? The payload's model, else its own transcript's last assistant turn, else its agent type
+// (an ac-opus-* rung).
 export function subagentOnOpus(p, transcriptPath) {
   try {
-    const m = lastAssistantMeta(transcriptPath)?.model;
+    const m = modelMeta(p, transcriptPath)?.model;
     if (m) return classifyModel(m).alias === 'opus';
   } catch { /* fall through to the agent type */ }
   return /(^|:)ac-opus-/i.test(String(p?.agent_type || ''));

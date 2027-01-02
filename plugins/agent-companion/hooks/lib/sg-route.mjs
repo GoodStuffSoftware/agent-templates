@@ -4,9 +4,10 @@
 // the locals it declares or reassigns that later phases read.
 
 import {
-  callerIsSubagent, callerTranscriptPath, canonicalTaskType, classifyModel, isPremium, lastAssistantMeta,
+  callerIsSubagent, callerTranscriptPath, canonicalTaskType, classifyModel, isPremium,
   modelTiers, opt, resolveRoute, taskTypeDef,
 } from './context.mjs';
+import { modelMeta, payloadModel } from './payload-model.mjs';
 import { leadEffortLive } from './lead-effort-live.mjs';
 import { callerSpawnRow, isParityType, writerFromCaller } from './self-review.mjs';
 
@@ -34,23 +35,24 @@ export function resolveSpawnRoute({
   //
   // The CALLER's own transcript, read once here so WRITER inference, the
   // non-ladder advisory and the spawn-telemetry row below share one answer.
-  // `p.effort?.level` wins when the harness supplies it directly; the
-  // transcript tail-read is the fallback for payload shapes that don't. The
-  // model is the caller's PREVIOUS turn's (null on its first turn).
+  // The payload's own `model` and `effort` win when the harness supplies them
+  // (lib/payload-model.mjs: then no transcript is read); the transcript
+  // tail-read is the fallback, and its model is the caller's PREVIOUS turn's
+  // (null on its first turn).
   const callerTranscript = callerTranscriptPath(p);
-  const callerMeta = callerTranscript ? lastAssistantMeta(callerTranscript, { deep: !subagentCaller }) : null;
+  const callerMeta = modelMeta(p, callerTranscript, { deep: !subagentCaller });
   const callerModel = (callerMeta && callerMeta.model) || null;
   const callerEffort = p.effort?.level || (callerMeta && callerMeta.effort) || null;
   const leadLive = leadEffortLive({ sid, subagentCaller, callerEffort, isCanary }); // telemetry fields; text goes out via allowWith
   let writerInferred = null;     // the caller-derived writer, while it is the one in use
   let writerInferProblem = null; // why inference was tried and yielded no writer
   // What the calling subagent was seen running, for inference: its model only
-  // from its OWN transcript (callerTranscriptPath falls back to the lead's
+  // from the payload or its OWN transcript (callerTranscriptPath falls back to the lead's
   // transcript when the subagent's cannot be found, and the lead's model says
   // nothing about the subagent's), its effort from the payload or that record.
   const callerOwnTranscript = subagentCaller && !!callerTranscript && callerTranscript !== p.transcript_path;
   const callerObserved = {
-    model: callerOwnTranscript ? callerModel : null,
+    model: payloadModel(p) || (callerOwnTranscript ? callerModel : null),
     effort: p.effort?.level || (callerOwnTranscript && callerMeta && callerMeta.effort) || null,
   };
   if (!decls.WRITER && typeIsParity && subagentCaller) {

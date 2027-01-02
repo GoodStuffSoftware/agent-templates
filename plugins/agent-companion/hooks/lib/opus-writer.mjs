@@ -36,9 +36,10 @@
 
 import {
   appendLog, agentDefinition, briefNeedsDroppedTools, callerIsSubagent, callerTranscriptPath,
-  canonicalTaskType, classifyModel, effortSupported, isLadderAgentName, ladderVariants, lastAssistantMeta,
+  canonicalTaskType, classifyModel, effortSupported, isLadderAgentName, ladderVariants,
   opt, readJson, rungFor, sessionLoadedAt, stateFile, ignoredActive,
 } from './context.mjs';
+import { modelMeta, payloadModel } from './payload-model.mjs';
 import { BRIEF_ROLES, briefDeclarations, briefMarksPlanLeg, declarationValue } from './brief-directives.mjs';
 import { SCOPE_WRITER_TYPES } from './scope-rule.mjs';
 import { ladderRewriteTarget, pinInfo } from './sg-helpers.mjs';
@@ -70,14 +71,16 @@ export function planLegSpawn(type, role, brief = '') {
   return !!type && !!legsOf(type) && !writerBasis(role, type, briefMarksPlanLeg(brief));
 }
 
-// The caller's own last turn ran on Opus. A subagent whose own transcript cannot be found falls back to the
-// lead's, which says nothing about the subagent's model: unknown.
+// The caller runs on Opus: the payload's model, else its own last turn. A subagent whose own transcript cannot be
+// found falls back to the lead's, which says nothing about the subagent's model: unknown.
 function callerOnOpus(p) {
   try {
-    const path = callerTranscriptPath(p);
-    if (!path) return false;
-    if (callerIsSubagent(p) && path === p.transcript_path) return false;
-    const m = lastAssistantMeta(path)?.model;
+    let path = null;
+    if (!payloadModel(p)) {
+      path = callerTranscriptPath(p);
+      if (!path || (callerIsSubagent(p) && path === p.transcript_path)) return false;
+    }
+    const m = modelMeta(p, path)?.model;
     return !!m && classifyModel(m).alias === 'opus';
   } catch { return false; }
 }
