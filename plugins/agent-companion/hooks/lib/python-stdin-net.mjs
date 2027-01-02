@@ -37,7 +37,7 @@ export function pythonStdinNet(payload, mergedStdout) {
     // string: the correction was lost and the program that hangs is still inside.
     const unchanged = upd.includes(orig) || upd.includes(orig.replace(/'/g, `'\\''`));
     if (!unchanged && !pythonStdinCheck(upd, { mode: 'deny' })) return null;
-    try { recordDenial('python-stdin', payload, `python reading its program from stdin (the rewrite did not happen): ${orig}`, 'deny'); } catch { /* telemetry never blocks */ }
+    try { recordDenial('python-stdin', payload, `python reading its program from stdin (the rewrite did not happen): ${orig}`, 'deny', { rule: 'rewrite-failed' }); } catch { /* telemetry never blocks */ }
     return {
       reply: JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: PY_MSG } }),
     };

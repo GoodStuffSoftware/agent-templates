@@ -369,9 +369,32 @@ Written by `hooks/coordinator-gate.mjs` (option `coordinator_message_gate`, 0.31
 | `agent_type` | string \| absent | the payload's `agent_type`; absent on a main-thread call, which carries none |
 | `agent_id` | string \| absent | the payload's `agent_id`, present only on a row written for a subagent's own call (0.31.35), so a test probe's rows can be told apart from a lead's |
 | `tool_name` | string \| null | the tool the call was for (`Agent`, `Bash`, …) |
+| `tool_use_id` | string \| null | the hook input's `tool_use_id`, which ties the row to the call in the transcript; null when the CLI build sends none |
+| `rule` | string | which rule of the guard matched; the guard name when it has only one. See the table below |
+| `tip_merged` | boolean \| null \| absent | `push-delete` rows only. True: every deleted branch's tip was already in the remote's default branch (a false catch). False: at least one was not. Null: not known (`--prune`, `--mirror`, a variable, a tag, the default branch itself, or a ref this clone does not have). Read from local tracking refs, without a fetch |
 | `guard` | string | `delegation`, `fit`, `warrant`, `premium-cap`, `foreground`, `inherit` (`inherit_guard: block`), `review-recursion` (a reviewer spawning a reviewer, `review_recursion_guard`), `type-required` (a ladder-rung spawn with no `TYPE:`, `WEIGHT:` or `KIND:` line, `type_line_required`), or `python-stdin` (a Bash call that would start Python reading its program from a NUL stdin, `python_stdin_guard`; `outcome: "warn"` in warn mode, `"rewrite"` when an empty heredoc on `python3 -` was corrected to `python3 -c ''` instead of refused; `detail` is the command text, cut with the rest at 300 chars), `push-delete` (a Bash or PowerShell `git push` that deletes remote refs without `# guard-ack: destructive-git`; `detail` is the command text), `opus-code-edit` (0.31.61: an Opus subagent declaring `ROLE: operate` or `other` tried to Write or Edit a code file in a git repo; `opus_writer_policy`; `detail` is the path), or `worker-wait` (a subagent's repeat sleep, poll or watch loop within `worker_wait_repeat_window_minutes` of its previous match, `worker_wait_guard: deny-repeat`; `detail` names the match kind and the window, not the command), `kill-by-name` (a Bash or PowerShell call that kills processes by image name: `taskkill` without `/PID` or with `/IM`, `pkill`, `killall`, `Stop-Process -Name`, and the like, `kill_by_name_guard`; `outcome: "warn"` in warn mode; `detail` is the command text, cut at 300 chars), `plugin-uninstall` (`claude plugin uninstall`, `remove` or `rm` in any wrapper; no switch; `detail` is the command text), `routing-autofix` (0.31.35, `project_route_guard`; also carries `subagent_type`, `declared_type`, `from_model`, `to_model`; `outcome` `autofix` when a project agent pinned to Opus was silently rewritten to the table's model for its `TYPE:`, `warn` in warn mode, `untyped` when the brief had no usable `TYPE:` and was left alone; `detail` names the agent, the type and the models), `gh-watch` (0.36.16, `gh_watch_guard`: a second `gh run watch` or `gh pr checks --watch` on a target another call is already watching, or two watches of one target in one command; `detail` names which, never the command), `poll-guard` (0.31.61: the advisory poll-guard fired on a subagent wait loop; `outcome: "warn"`), `resume-guard` (0.31.61: the resume guard fired; `outcome: "warn"`), or `env-dump` (a bulk environment dump or the printing of a secret-named variable, `env_dump_guard`; `outcome: "warn"` in warn mode; `detail` is the kind and the program word only, such as `secret: echo`: not the command, no inline literal and never an environment value) |
 | `outcome` | string | `deny`, `autofix`, `untyped` or `note` for the guards named above, or `warn` for a `delegation_guard: warn` firing (the guard matched and did not stop the call). A consumer counting blocked calls filters on `deny`; any row proves the guard still fires |
 | `detail` | string | short reason, truncated to 300 chars. A `delegation` row ends with the scope and what the call's env said for `CLAUDE_CODE_SESSION_ATTENDED` (`scope attended, attended 1`) |
+
+The `rule` values of guards with more than one:
+
+| `guard` | `rule` |
+|---|---|
+| `push-delete` | `--delete`, `-d`, `--prune`, `--mirror`, `empty-source`, `empty-variable-source` |
+| `kill-by-name` | the killing form, such as `taskkill`, `pkill` or `Stop-Process -Name` |
+| `env-dump` | `dump`, `secret` |
+| `gh-watch` | `same-command`, `claimed-target` |
+| `busy-loop` | `loop-` and the kind |
+| `poll-guard` | `monitor-loop-` and the loop kind, or the advice kind |
+| `worker-wait` | `repeat-wait` |
+| `python-stdin` | `python-stdin`, `rewrite-failed` |
+| `main-checkout` | the signal that marked the checkout |
+| `opus-code-edit` | `role-` and the declared role |
+| `scope-tripwire` | `lookup` or `writer` |
+| `handoff-hard-limit` | `context-limit`, `release-hold` |
+| `resume-guard` | `idle-past-ttl`, `release-hold` |
+| `review-round` | `second-subagent-review`, `fix-round-review`, `lead-second-review` |
+| `routing-autofix` | `project-pin` |
 
 **A consumer must not treat a zero count here as good news.** A guard that
 has silently stopped matching (after a harness rename, say) produces

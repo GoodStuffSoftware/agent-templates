@@ -349,7 +349,7 @@ if (IS_MAIN) try {
       if (tailRewritesWait(p, { isPs, prev, nowMs: now })) {
         const windowMinutes = windowMinutesOpt();
         gateRow(p, { event: 'worker-wait-rewritten', tool: p.tool_name, command_chars: input.command.length });
-        recordDenial('worker-wait', p, 'repeat wait within ' + windowMinutes + ' min, run in the background', 'rewrite');
+        recordDenial('worker-wait', p, 'repeat wait within ' + windowMinutes + ' min, run in the background', 'rewrite', { rule: 'repeat-wait' });
         bgRewrite = true;
         input = { ...input, run_in_background: true };
         gateText = WAIT_REWRITE_NOTE;
@@ -381,12 +381,12 @@ if (IS_MAIN) try {
         const reason = wd.kind === 'timer' || wd.nullSource ? timerDenyReason(pluginRoot) : wd.kind === 'follow' ? followDenyReason(pluginRoot, { tool: p.tool_name }) : loopDenyReason(wd.kind, pluginRoot, { tool: p.tool_name, worker: callerIsSubagent(p) });
         if (bmode === 'warn') {
           gateRow(p, { event: 'busy-loop-warned', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + logKind });
-          recordDenial('busy-loop', p, detail, 'warn');
+          recordDenial('busy-loop', p, detail, 'warn', { rule: 'loop-' + logKind });
           gateText = [gateText, reason].filter(Boolean).join('\n\n');
           busyNote = reason;
         } else {
           gateRow(p, { event: 'busy-loop-denied', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + logKind });
-          recordDenial('busy-loop', p, detail);
+          recordDenial('busy-loop', p, detail, 'deny', { rule: 'loop-' + logKind });
           writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
         }
       }

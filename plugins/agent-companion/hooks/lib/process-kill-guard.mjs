@@ -612,7 +612,7 @@ export function processGuard(payload, opts = {}) {
   const shell = payload?.tool_name === 'PowerShell' ? 'powershell' : 'bash';
   const mode = String(opts.mode ?? 'deny').toLowerCase();
   const r = processGuardHits(command, shell);
-  if (r.uninstall) return { kind: 'plugin-uninstall', message: UNINSTALL_MSG, mode: 'deny', detail: String(command) };
-  if (r.kill && mode !== 'off') return { kind: 'kill-by-name', message: KILL_MSG, mode: mode === 'warn' ? 'warn' : 'deny', detail: `${r.kill}: ${String(command)}` };
+  if (r.uninstall) return { kind: 'plugin-uninstall', rule: 'plugin-uninstall', message: UNINSTALL_MSG, mode: 'deny', detail: String(command) };
+  if (r.kill && mode !== 'off') return { kind: 'kill-by-name', rule: r.kill, message: KILL_MSG, mode: mode === 'warn' ? 'warn' : 'deny', detail: `${r.kill}: ${String(command)}` };
   return null;
 }

@@ -46,52 +46,70 @@ export const PUSH_DELETE_MSG = 'Remote delete refused: this `git push` deletes r
 
 const base = (w) => String(w).replace(/\\/g, '/').split('/').pop().replace(/\.exe$/i, '').toLowerCase();
 
-/** The deleting form in one segment's words ('empty-source :x' | '--delete' | ...), or null. */
-export function pushDeleteInWords(rawWords, depth = 0) {
+// The words of one segment without shell keywords, assignments and prefix commands.
+function bareWords(rawWords) {
   let w = rawWords.slice();
   for (;;) {
     while (w.length && (SHELL_KEYWORDS.has(w[0]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]))) w = w.slice(1);
     if (w.length && PREFIX_CMDS.has(base(w[0]))) { w = w.slice(1); while (w.length && w[0].startsWith('-')) w = w.slice(1); continue; }
-    break;
+    return w;
   }
-  if (!w.length) return null;
-  const cmd = base(w[0]);
-  if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(cmd) && depth < 2) {
-    const i = w.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a));
-    return i >= 0 && w[i + 1] !== undefined ? pushDeleteHits(w[i + 1], depth + 1) : null;
-  }
-  if (cmd !== 'git') return null;
+}
+
+// The arguments of a `git push`: the first deleting option (`flag`, or null), the positional words (remote, refspecs) and the
+// `-C` folders. Null for anything else, and for a dry run.
+function parsePush(w) {
+  if (!w.length || base(w[0]) !== 'git') return null;
+  const dirs = [];
   let i = 1;
-  while (i < w.length && w[i].startsWith('-')) i += GIT_VALUE_OPTS.has(w[i]) ? 2 : 1;
+  while (i < w.length && w[i].startsWith('-')) {
+    if (w[i] === '-C') dirs.push(w[i + 1]);
+    if (w[i] === '--git-dir') dirs.push(null);
+    i += GIT_VALUE_OPTS.has(w[i]) ? 2 : 1;
+  }
   if (w[i] !== 'push') return null;
   const args = w.slice(i + 1);
   const end = args.indexOf('--');
   const optArgs = end < 0 ? args : args.slice(0, end);
   if (optArgs.includes('--dry-run') || optArgs.some((a) => /^-[A-Za-z0-9]*n/.test(a) && !a.startsWith('--'))) return null; // changes nothing
   const positional = [];
+  let flag = null;
   let opts = true;
   for (let j = 0; j < args.length; j += 1) {
     const a = args[j];
     if (opts && a === '--') { opts = false; continue; }
     if (opts && a.startsWith('--')) {
-      if (a === '--delete') return '--delete';
-      if (a === '--prune') return '--prune';
-      if (a === '--mirror') return '--mirror';
+      if (a === '--delete' || a === '--prune' || a === '--mirror') flag ??= a;
       if (PUSH_VALUE_OPTS.has(a)) j += 1;
       continue;
     }
     if (opts && /^-[A-Za-z0-9]/.test(a)) {
       const letters = a.slice(1);
       for (let k = 0; k < letters.length; k += 1) {
-        if (letters[k] === 'd') return '-d';
+        if (letters[k] === 'd') flag ??= '-d';
         if (letters[k] === 'o') { if (k === letters.length - 1) j += 1; break; } // -o takes a value
       }
       continue;
     }
     positional.push(a);
   }
+  return { dirs, flag, positional };
+}
+
+/** The deleting form in one segment's words ('empty-source :x' | '--delete' | ...), or null. */
+export function pushDeleteInWords(rawWords, depth = 0) {
+  const w = bareWords(rawWords);
+  if (!w.length) return null;
+  const cmd = base(w[0]);
+  if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(cmd) && depth < 2) {
+    const i = w.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a));
+    return i >= 0 && w[i + 1] !== undefined ? pushDeleteHits(w[i + 1], depth + 1) : null;
+  }
+  const push = parsePush(w);
+  if (!push) return null;
+  if (push.flag) return push.flag;
   // positional[0] is the remote; the rest are refspecs.
-  const empty = positional.slice(1).find((r) => /^\+?:./.test(r));
+  const empty = push.positional.slice(1).find((r) => /^\+?:./.test(r));
   return empty ? `empty-source ${empty}` : null;
 }
 
@@ -139,10 +157,10 @@ function refUpdatedAt(git, dir, ref) {
 }
 
 // Local git only: the hook must never reach the network.
-function gitRunner() {
+function gitRunner(deadlineMs = DEADLINE_MS) {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' };
   for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE']) delete env[k];
-  const until = Date.now() + DEADLINE_MS;
+  const until = Date.now() + deadlineMs;
   return (cwd, args) => {
     if (Date.now() > until) throw new Error('out of time');
     return spawnSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true, timeout: GIT_MS, killSignal: 'SIGKILL' });
@@ -198,6 +216,47 @@ export function deletesOnlyMerged(command, cwd, { now = Date.now() } = {}) {
   } catch { return false; }
 }
 
+// For a refused delete's telemetry row: were the deleted branches' tips already in the remote's default branch? true: every one
+// (the refusal cost nothing but a retry), false: at least one was not (commits would have been lost), null: not known. Read from
+// this clone's tracking refs as they are, no fetch and no freshness test. Never throws.
+const TIP_MS = 2000; // after deletesOnlyMerged's own deadline, and still inside the 10 s row timeout
+export function deletedTipMerged(command, cwd) {
+  try {
+    if (!cwd) return null;
+    let dir = cwd;
+    for (const seg of scanCommand(String(command)).segments) {
+      const w = bareWords(wordsOf(seg.text));
+      if (w[0] === 'cd') { if (!w[1] || /[$`]|^-$/.test(w[1])) return null; dir = resolve(dir, nativePath(unquote(w[1]))); continue; }
+      const push = parsePush(w);
+      if (!push) { if (pushDeleteInWords(w)) return null; continue; } // a wrapped shell: not followed
+      const [remote, ...refs] = push.positional.filter((a) => !/[<>]/.test(a));
+      const names = push.flag === '--delete' || push.flag === '-d' ? refs
+        : refs.filter((r) => /^\+?:./.test(r)).map((r) => r.replace(/^\+?:/, ''));
+      if (!push.flag && !names.length) continue;
+      if (push.flag === '--prune' || push.flag === '--mirror' || !names.length) return null;
+      for (const d of push.dirs) { if (!d || /[$`]/.test(d)) return null; dir = resolve(dir, nativePath(unquote(d))); }
+      if ([remote, ...names].some((a) => /[$`*]/.test(a))) return null;
+      const git = gitRunner(TIP_MS);
+      const prefix = `refs/remotes/${remote}/`;
+      const head = git(dir, ['symbolic-ref', '-q', `${prefix}HEAD`]);
+      if (head.status !== 0) return null;
+      const headRef = head.stdout.trim();
+      let unknown = false;
+      for (const name of names) {
+        const short = name.replace(/^refs\/heads\//, '');
+        if (short.startsWith('refs/') || prefix + short === headRef) { unknown = true; continue; } // a tag, or the default itself
+        const tip = git(dir, ['rev-parse', '--verify', '-q', `${prefix}${short}^{commit}`]);
+        if (tip.status !== 0) { unknown = true; continue; }
+        const anc = git(dir, ['merge-base', '--is-ancestor', tip.stdout.trim(), headRef]).status;
+        if (anc === 1) return false;
+        if (anc !== 0) unknown = true;
+      }
+      return unknown ? null : true;
+    }
+    return null;
+  } catch { return null; }
+}
+
 // `M=; git push origin $M:refs/heads/x`: the variable is emptied in the same command, so the source is empty.
 function emptyVariableSource(command) {
   for (const m of command.matchAll(/(?:^|[;&|\n])\s*([A-Za-z_]\w*)=(?:""|'')?(?=\s*(?:$|[;&|\n]))/g)) {
@@ -210,7 +269,7 @@ function emptyVariableSource(command) {
   return null;
 }
 
-/** Hook entry: { kind: 'push-delete', message, mode: 'deny', detail } or null. */
+/** Hook entry: { kind: 'push-delete', message, mode: 'deny', detail, rule, tipMerged } or null. */
 export function pushDeleteGuard(payload, { env = process.env, guardInstalled = commandGuardInstalled, now } = {}) {
   const command = payload?.tool_input?.command;
   if (typeof command !== 'string' || PUSH_DELETE_ACK.test(command)) return null;
@@ -218,5 +277,6 @@ export function pushDeleteGuard(payload, { env = process.env, guardInstalled = c
   if (!hit) return null;
   if (CLEANUP_GRAMMAR.test(command.trim()) && guardInstalled(env)) return null;
   if ((hit === '--delete' || hit === '-d') && deletesOnlyMerged(command, payload?.cwd, { now })) return null;
-  return { kind: 'push-delete', message: PUSH_DELETE_MSG, mode: 'deny', detail: `${hit}: ${command}` };
+  const rule = hit.startsWith('empty-source from empty ') ? 'empty-variable-source' : hit.split(' ')[0];
+  return { kind: 'push-delete', message: PUSH_DELETE_MSG, mode: 'deny', detail: `${hit}: ${command}`, rule, tipMerged: deletedTipMerged(command, payload?.cwd) };
 }
