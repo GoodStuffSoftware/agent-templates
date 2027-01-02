@@ -223,7 +223,7 @@ function terminates(line, h) {
  * heredoc aware: a heredoc body is data (apostrophes, quotes and parentheses in it do
  * not count), so a commit message in `"$(cat <<'EOF' ... EOF)"` never leaks out as commands.
  */
-function skipDollarParen(s, i) {
+export function skipDollarParen(s, i) {
   let depth = 0;
   const pend = [];
   for (let j = i + 2; j < s.length; j += 1) {
@@ -264,8 +264,10 @@ function skipDollarParen(s, i) {
  * the structure flags 'heredoc' and 'group' (parentheses or braces) that make an
  * in-place rewrite unsafe. Quotes, backslashes, comments, $(...) and backticks
  * are skipped as text; heredoc bodies are cut out.
+ * `shell` 'powershell' reads it as PowerShell instead (scanPs).
  */
-export function scanCommand(command) {
+export function scanCommand(command, shell = 'bash') {
+  if (shell === 'powershell') return { segments: scanPs(String(command ?? '')), flags: new Set(), heredocs: [] };
   const s = String(command ?? '');
   const segs = [];
   const flags = new Set();
@@ -347,8 +349,100 @@ export function scanCommand(command) {
 const REDIRECT_ONLY = /^\d*(?:>>?|<|&>>?|>&|<&)$/;
 const REDIRECT_JOINED = /^(?:\d*(?:>>?|<|>&|<&)\S+|&>>?\S+)$/;
 
-/** The unquoted words of a segment, redirections removed. */
-export function wordsOf(text) {
+// PowerShell accepts the curly quotes as quotes. Same length, so offsets still index the original.
+const psQuotes = (s) => s.replace(/[\u2018\u2019\u201A\u201B]/g, "'").replace(/[\u201C\u201D\u201E]/g, '"');
+
+// The segments of a PowerShell command, for the guards that look for a command in it. A backslash is an ordinary character and the
+// backtick is the escape. `;`, `|`, `&`, line breaks, parentheses and script-block braces separate; $(...) runs also inside "..." and
+// @"..."@; '...' , @'...'@ and comments are data; after --% the rest of the line belongs to the same command.
+function scanPs(command) {
+  const s = psQuotes(command);
+  const segs = [];
+  // Reads code from `i`; `close` ')' returns at the matching parenthesis. Returns the index it stopped at.
+  const read = (i, close, depth) => {
+    let start = i;
+    let braces = 0;
+    const cut = (end, next = end + 1) => { const text = command.slice(start, end); if (text.trim()) segs.push({ start, end, text }); start = next; };
+    const sub = (at) => (depth < 20 ? read(at + 2, ')', depth + 1) : s.length); // at: the `$` of `$(`
+    // The text from `from` to the terminator is data, except $(...) when it expands.
+    const data = (from, isEnd, expands) => {
+      let j = from;
+      for (; j < s.length && !isEnd(j); j += 1) {
+        if (expands && s[j] === '`') j += 1;
+        else if (expands && s[j] === '$' && s[j + 1] === '(') j = sub(j);
+      }
+      return j;
+    };
+    for (; i < s.length; i += 1) {
+      const c = s[i];
+      const n = s[i + 1];
+      const opens = i === start || /[\s;&|(){},=]/.test(s[i - 1]);
+      const here = c === '@' && (n === "'" || n === '"') ? /^[ \t]*\r?\n/.exec(s.slice(i + 2)) : null;
+      if (c === '`') i += 1;
+      else if (here) i = data(i + 2 + here[0].length, (j) => s[j] === n && s[j + 1] === '@' && (s[j - 1] === '\n' || s[j - 1] === '\r'), n === '"') + 1;
+      else if (c === "'") { const e = s.indexOf("'", i + 1); i = e < 0 ? s.length : e; }
+      else if (c === '"') i = data(i + 1, (j) => s[j] === '"', true);
+      else if (c === '<' && n === '#') { const e = s.indexOf('#>', i + 2); i = e < 0 ? s.length : e + 1; }
+      else if (c === '#' && (opens || s[i - 1] === "'" || s[i - 1] === '"')) {
+        cut(i);
+        while (i + 1 < s.length && s[i + 1] !== '\n' && s[i + 1] !== '\r') i += 1;
+        start = i + 1;
+      } else if (c === '-' && n === '-' && s[i + 2] === '%' && opens) {
+        while (i + 1 < s.length && !/[\r\n|]/.test(s[i + 1])) i += 1;
+      } else if (c === '$' && n === '{') { const e = s.indexOf('}', i + 2); i = e < 0 ? s.length : e; }
+      else if (c === ';' || c === '|' || c === '&' || c === '\n' || c === '\r') cut(i);
+      else if (c === '(') { cut(i); i = depth < 20 ? read(i + 1, ')', depth + 1) : s.length; start = i + 1; }
+      else if (c === ')') { if (close) break; cut(i); }
+      else if (c === '{') { braces += 1; cut(i); }
+      else if (c === '}' && braces) { braces -= 1; cut(i); }
+    }
+    cut(Math.min(i, s.length));
+    return i;
+  };
+  read(0, '', 0);
+  return segs;
+}
+
+// The words of a PowerShell segment: a word that starts with a quote ends at the closing quote (a doubled quote is one literal quote),
+// a quote inside a bare word joins it, and after --% only blanks and double quotes count.
+function psWords(text) {
+  const s = psQuotes(String(text));
+  const out = [];
+  let w = '';
+  let has = false;
+  let quote = '';
+  let led = false; // this word started with a quote
+  let raw = false; // after --%
+  const end = () => { if (has) { out.push(w); if (w === '--%') raw = true; } w = ''; has = false; led = false; };
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s[i];
+    if (quote) {
+      if (c === '`' && quote === '"') { w += s[i + 1] ?? ''; i += 1; }
+      else if (c !== quote) w += c;
+      else if (s[i + 1] === quote) { w += c; i += 1; }
+      else { quote = ''; if (led) end(); }
+      continue;
+    }
+    if (/\s/.test(c)) end();
+    else if (!raw && c === '<' && s[i + 1] === '#') { end(); const e = s.indexOf('#>', i + 2); i = e < 0 ? s.length : e + 1; }
+    else if (raw) { if (c !== '"') { w += c; has = true; } }
+    else if (c === '`') { const x = s[i + 1]; i += 1; if (x === '\r' || x === '\n' || x === undefined) end(); else { w += x; has = true; } }
+    else if (c === "'" || c === '"') {
+      if (w === '.' && !out.length) end(); // .'git' is the dot operator and then a string
+      led = !has; quote = c; has = true;
+    } else { w += c; has = true; }
+  }
+  end();
+  return out;
+}
+
+/**
+ * The unquoted words of a segment, redirections removed. `exact` reads bash's backslashes as bash does (the push-delete
+ * guard): a backslash-newline is a line continuation, and inside "..." a backslash escapes only `\`, `"`, `$`, a backtick or
+ * a newline. Without it every backslash outside '...' is dropped, which the other guards rely on.
+ */
+export function wordsOf(text, shell = 'bash', { exact = false } = {}) {
+  if (shell === 'powershell') return dropRedirects(psWords(text));
   const s = String(text);
   const out = [];
   let w = '';
@@ -359,16 +453,22 @@ export function wordsOf(text) {
     const c = s[i];
     if (quote === "'") { if (c === "'") quote = ''; else w += c; continue; }
     if (quote === '"') {
-      if (c === '\\' && i + 1 < s.length) { w += s[i + 1]; i += 1; continue; }
+      if (exact && c === '\\' && s[i + 1] === '\n') { i += 1; continue; }
+      if (c === '\\' && i + 1 < s.length && (!exact || '\\"$`'.includes(s[i + 1]))) { w += s[i + 1]; i += 1; continue; }
       if (c === '"') quote = ''; else w += c;
       continue;
     }
     if (c === "'" || c === '"') { quote = c; has = true; continue; }
+    if (exact && c === '\\' && s[i + 1] === '\n') { i += 1; continue; }
     if (c === '\\' && i + 1 < s.length) { w += s[i + 1]; has = true; i += 1; continue; }
     if (/\s/.test(c)) { end(); continue; }
     w += c; has = true;
   }
   end();
+  return dropRedirects(out);
+}
+
+function dropRedirects(out) {
   const words = [];
   for (let i = 0; i < out.length; i += 1) {
     if (REDIRECT_ONLY.test(out[i])) { i += 1; continue; }
