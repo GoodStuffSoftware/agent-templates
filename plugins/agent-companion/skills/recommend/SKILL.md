@@ -35,7 +35,7 @@ Config v9 (updated 2027-01-01). **Premium** = the spawn brief needs a `WARRANT:`
 
 | Task type | Route | Premium | What it is |
 |---|---|---|---|
-| `explore` | `haiku/medium` (routing trial) | no | legacy bimodal type (excludes multi-hop research, that is the research type); prefer lookup for a single fact or list, survey for multi-source reading. Its Haiku trial row and register decision are reviewed 2026-10-19 |
+| `explore` | `haiku/medium` (routing trial) | no | legacy bimodal type (excludes multi-hop research, that is the research type); prefer lookup for a single fact or list, survey for multi-source reading. haiku/medium was adopted 2026-10-19 and settled 2026-11-07 |
 | `research` | `sonnet/medium` | no | multi-source investigation: read, cross-reference and synthesise across files or sources; more than locate-and-report |
 | `lookup` | `haiku/medium` | no | a single fact or list: where is X, does Z exist; about 12 requests or fewer, no judgement |
 | `survey` | `sonnet/medium` | no | multi-source read and synthesis, roughly 25-60 requests, one summary back; promote to sonnet/high on a snag |
@@ -114,8 +114,8 @@ State the recommendation and the rationale it printed. Then:
   finding on Fable is that its edge is *procedural discipline*, not
   intelligence: stating a hypothesis before editing, labelling claims
   VERIFIED / REASONED / ASSUMED. A brief that carries that checklist on `opus`
-  closes most of the gap. Fable also prefers whole-file rewrites and over-infers
-  beyond explicit limits, a poor fit for scoped work even when warranted.
+  closes most of the gap. Anthropic's Fable 5.1 notes also say it prefers whole-file rewrites, a poor
+  fit for scoped work even when warranted (sources in `docs/ROUTING.md`).
 - **Pair the reviewer it printed.** At least the writer's model and effort
   (effort may exceed, must not drop); a critical change raises it to
   opus/xhigh whatever the writer (F1), and a fable writer's reviewer is capped

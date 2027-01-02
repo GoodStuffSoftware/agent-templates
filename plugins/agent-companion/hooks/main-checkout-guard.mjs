@@ -21,7 +21,7 @@ try {
   const { checkMainCheckout, DEFAULT_NOTICE_PATTERN } = await import('./lib/main-checkout-guard.mjs');
   const r = checkMainCheckout(p, { noticePattern: opt('main_checkout_notice_pattern', DEFAULT_NOTICE_PATTERN) || DEFAULT_NOTICE_PATTERN });
   if (r.action === 'deny') {
-    try { recordDenial('main-checkout', p, `${r.row.signal}: ${r.row.what}`); } catch { /* telemetry never blocks */ }
+    try { recordDenial('main-checkout', p, `${r.row.signal}: ${r.row.what}`, 'deny', { rule: r.row.signal }); } catch { /* telemetry never blocks */ }
     deny(r.reason);
   }
 } catch { /* fail open */ }

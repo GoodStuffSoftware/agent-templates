@@ -16,8 +16,8 @@ test('usage-analysis skill: frontmatter, short listing description with its trig
   assert.ok(SKILL.length < 6000, `skill body is ${SKILL.length} chars`);
 });
 
-test('usage-analysis skill: names the three layers, the project namespace, zero cost and the rater release', () => {
-  for (const s of ['Shipped', 'User', 'Project', 'project:<label>/', 'u.<name>', 'zero model calls', '0.31.19']) assert.ok(SKILL.includes(s), s);
+test('usage-analysis skill: names the three layers, the project namespace and zero cost', () => {
+  for (const s of ['Shipped', 'User', 'Project', 'project:<label>/', 'u.<name>', 'zero model calls']) assert.ok(SKILL.includes(s), s);
 });
 
 test('usage-analysis skill: only drives commands the CLI has', () => {

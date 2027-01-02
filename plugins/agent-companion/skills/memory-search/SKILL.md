@@ -153,4 +153,5 @@ recollection of an earlier conversation, not a primary source**: it can be
 incomplete, or simply wrong about its own history. Read it, verify anything
 that looks relevant against the real files or commits, and only then propose
 it as a memory through the normal memory-writing path: never copy a digest
-entry straight into a memory file.
+entry straight into a memory file. An "always X" or "never Y" rule found there
+goes through the `remember` skill instead.

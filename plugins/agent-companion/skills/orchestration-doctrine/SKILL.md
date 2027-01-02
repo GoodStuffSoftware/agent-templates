@@ -22,7 +22,7 @@ If a hook and this file disagree, the hook is what runs: fix this file. If a hoo
 ## 1. What to delegate, what the lead keeps
 
 - The lead plans, interprets, decides and briefs. Reads, searches, shell, tests and self-contained edits go to workers.
-- Explore before planning; plan anything over two files. A short read allowance is a ceiling for unavoidable reads, not a budget; "quick" is not exempt.
+- A short read allowance is a ceiling for unavoidable reads, not a budget; "quick" is not exempt.
 - Never quietly absorb a blocked worker's job into the lead: respawn with a tighter brief, escalate, or restart.
 - Bookkeeping (state files, notes, decision logs) goes in one batch to a scribe worker at each phase boundary.
 - State requirements, constraints and acceptance criteria in a brief, not your conclusion. Precedent is evidence to doubt. For a forbidden reflex, name the replacement.
@@ -52,7 +52,7 @@ One release branch for a body of work. Legs push only there, each briefed `REVIE
 - Run to the end state, then report. "Deployed" means the live version changed and you checked; "merged" means the sha is on the target; "pushed" means the remote ref matches local HEAD.
 - Backgrounding a job and ending the turn is a stall. Stay on it or read its log when the time passes.
 - A decision the operator would normally settle while away: take the best reversible default, log it (choice, alternatives, why, how to reverse), keep working.
-- Stop only for a credential or approval only the operator can supply, an irreversible or destructive act outside standing authorization, real-money spend, an outward-facing send, or a default that is unsafe.
+- Stop only for a credential or approval only the operator can supply, an irreversible or destructive act outside standing authorization, real-money spend, an outward-facing send, a default that is unsafe, or a scope fork where the wrong branch doubles the work.
 - Read the code before asking a question; answer it yourself before listing it. Detail: `references/finishing-and-decisions.md`.
 
 ## 7. Liveness and recovery

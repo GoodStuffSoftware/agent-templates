@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { makeFixture, runHook, decisionOf } from './helpers.mjs';
+import { makeFixture, runHook, decisionOf, readJsonl } from './helpers.mjs';
 import { OPUS_CODE_EDIT_REASON, isExemptFile, briefJudgedRole } from '../hooks/lib/opus-code-edit.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
@@ -56,6 +56,8 @@ test('opus-code-edit: an Opus helper with ROLE: operate or other is denied a sou
         assert.match(OPUS_CODE_EDIT_REASON, /Sonnet writer/);
       }
     }
+    const rows = readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl'));
+    assert.deepEqual([...new Set(rows.map((x) => x.rule))], ['role-operate', 'role-other']);
   } finally { fx.cleanup(); }
 });
 

@@ -529,5 +529,5 @@ export function envDumpGuard(payload, opts = {}) {
   const shell = payload?.tool_name === 'PowerShell' ? 'powershell' : 'bash';
   const r = envDumpHits(command, shell);
   if (!r.env) return null;
-  return { kind: 'env-dump', message: ENV_MSG, mode: mode === 'warn' ? 'warn' : 'deny', detail: r.env };
+  return { kind: 'env-dump', rule: r.env.split(':')[0], message: ENV_MSG, mode: mode === 'warn' ? 'warn' : 'deny', detail: r.env };
 }

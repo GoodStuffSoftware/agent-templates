@@ -327,6 +327,11 @@ The decision register's `readSpawnRows()` reads this file once per evaluation an
 an upper bound, not a verdict-quality judgement: it also fires for a re-review after unrelated edits to
 the branch, and it misses briefs that name no branch.
 
+The usage report gives the rate as `review.postPassDefect`, beside the FIX share (`review.fixShare`): of the
+PASS verdicts from the day one week before the report day that name a branch, one per branch (the latest),
+the share with an outcome row, split by reviewed model and effort. The one-week lag gives a defect time to show up. With no such PASS
+verdict the figure is a gap.
+
 ### `subagent-starts.jsonl`: one record per subagent actually starting
 
 | field | type | meaning |
@@ -369,9 +374,35 @@ Written by `hooks/coordinator-gate.mjs` (option `coordinator_message_gate`, 0.31
 | `agent_type` | string \| absent | the payload's `agent_type`; absent on a main-thread call, which carries none |
 | `agent_id` | string \| absent | the payload's `agent_id`, present only on a row written for a subagent's own call (0.31.35), so a test probe's rows can be told apart from a lead's |
 | `tool_name` | string \| null | the tool the call was for (`Agent`, `Bash`, …) |
+| `tool_use_id` | string \| null | the hook input's `tool_use_id`, which ties the row to the call in the transcript; null when the CLI build sends none |
+| `rule` | string | which rule of the guard matched; the guard name when it has only one. See the table below |
+| `tip_merged` | boolean \| null \| absent | `push-delete` rows only. True: every deleted branch's tip was already in the remote's default branch (a false catch). False: at least one was not. Null: not known (`--prune`, `--mirror`, a variable, a tag, the default branch itself, a ref this clone does not have, more than one deleting push in the command, `--git-dir`, `--work-tree`, `GIT_DIR=`, `GIT_WORK_TREE=` or `pushd`, or no time left after the merged-branch check). Read from local tracking refs, without a fetch |
+| `monitor_hash` | string \| null \| absent | `poll-guard` rows only. The first 16 hex characters of the SHA-1 of the Monitor command, never the command itself; null on a `ScheduleWakeup` row and on a Monitor call with no command. A later row with the same hash and another `tool_use_id` means the warned loop was armed again. Only calls the guard flags write a row, so a re-arm it did not flag does not show |
 | `guard` | string | `delegation`, `fit`, `warrant`, `premium-cap`, `foreground`, `inherit` (`inherit_guard: block`), `review-recursion` (a reviewer spawning a reviewer, `review_recursion_guard`), `type-required` (a ladder-rung spawn with no `TYPE:`, `WEIGHT:` or `KIND:` line, `type_line_required`), or `python-stdin` (a Bash call that would start Python reading its program from a NUL stdin, `python_stdin_guard`; `outcome: "warn"` in warn mode, `"rewrite"` when an empty heredoc on `python3 -` was corrected to `python3 -c ''` instead of refused; `detail` is the command text, cut with the rest at 300 chars), `push-delete` (a Bash or PowerShell `git push` that deletes remote refs without `# guard-ack: destructive-git`; `detail` is the command text), `opus-code-edit` (0.31.61: an Opus subagent declaring `ROLE: operate` or `other` tried to Write or Edit a code file in a git repo; `opus_writer_policy`; `detail` is the path), or `worker-wait` (a subagent's repeat sleep, poll or watch loop within `worker_wait_repeat_window_minutes` of its previous match, `worker_wait_guard: deny-repeat`; `detail` names the match kind and the window, not the command), `kill-by-name` (a Bash or PowerShell call that kills processes by image name: `taskkill` without `/PID` or with `/IM`, `pkill`, `killall`, `Stop-Process -Name`, and the like, `kill_by_name_guard`; `outcome: "warn"` in warn mode; `detail` is the command text, cut at 300 chars), `plugin-uninstall` (`claude plugin uninstall`, `remove` or `rm` in any wrapper; no switch; `detail` is the command text), `routing-autofix` (0.31.35, `project_route_guard`; also carries `subagent_type`, `declared_type`, `from_model`, `to_model`; `outcome` `autofix` when a project agent pinned to Opus was silently rewritten to the table's model for its `TYPE:`, `warn` in warn mode, `untyped` when the brief had no usable `TYPE:` and was left alone; `detail` names the agent, the type and the models), `gh-watch` (0.36.16, `gh_watch_guard`: a second `gh run watch` or `gh pr checks --watch` on a target another call is already watching, or two watches of one target in one command; `detail` names which, never the command), `poll-guard` (0.31.61: the advisory poll-guard fired on a subagent wait loop; `outcome: "warn"`), `resume-guard` (0.31.61: the resume guard fired; `outcome: "warn"`), or `env-dump` (a bulk environment dump or the printing of a secret-named variable, `env_dump_guard`; `outcome: "warn"` in warn mode; `detail` is the kind and the program word only, such as `secret: echo`: not the command, no inline literal and never an environment value) |
 | `outcome` | string | `deny`, `autofix`, `untyped` or `note` for the guards named above, or `warn` for a `delegation_guard: warn` firing (the guard matched and did not stop the call). A consumer counting blocked calls filters on `deny`; any row proves the guard still fires |
 | `detail` | string | short reason, truncated to 300 chars. A `delegation` row ends with the scope and what the call's env said for `CLAUDE_CODE_SESSION_ATTENDED` (`scope attended, attended 1`) |
+
+Rows written before 0.36.30 have no `tool_use_id`, `rule`, `tip_merged` or `monitor_hash`.
+
+The `rule` values of guards with more than one:
+
+| `guard` | `rule` |
+|---|---|
+| `push-delete` | `--delete`, `-d`, `--prune`, `--mirror`, `empty-source`, `empty-variable-source` |
+| `kill-by-name` | the killing form, such as `taskkill`, `pkill` or `Stop-Process -Name` |
+| `env-dump` | `dump`, `secret` |
+| `gh-watch` | `same-command`, `claimed-target` |
+| `busy-loop` | `loop-` and the kind |
+| `poll-guard` | `monitor-loop-` and the loop kind, or the advice kind |
+| `worker-wait` | `repeat-wait` |
+| `python-stdin` | `python-stdin`, `rewrite-failed` |
+| `main-checkout` | the signal that marked the checkout |
+| `opus-code-edit` | `role-` and the declared role |
+| `scope-tripwire` | `lookup` or `writer` |
+| `handoff-hard-limit` | `context-limit`, `release-hold` |
+| `resume-guard` | `idle-past-ttl`, `release-hold` |
+| `review-round` | `second-subagent-review`, `fix-round-review`, `lead-second-review` |
+| `routing-autofix` | `project-pin` |
 
 **A consumer must not treat a zero count here as good news.** A guard that
 has silently stopped matching (after a harness rename, say) produces
@@ -879,6 +910,43 @@ Written by `scripts/lib/api-task.mjs` (`api-task.mjs sweep` and `run`): one row 
 
 Two sibling paths under `state/api-task/`: `claims/<task>@<slotMs>` (JSON `{t, pid}`, written before a run so a slot never runs twice; removed when the run was refused or failed having spent nothing) and `results/<task>@<slotMs>.txt` (the run's final text). The spend of a run is not written here: it is booked turn by turn in the api-credits ledger under category `workers`.
 
+### `release-watch-checks.jsonl` (in `state/`, not `telemetry/`): flag outcomes (0.36.30)
+
+The release watch's own log. Each flag episode has one outcome, taken from its latest verdict:
+
+| `outcome` | meaning |
+|---|---|
+| `acted` | a lead judged the flag real. Only these count as acted on |
+| `dismissed` | a lead judged it false |
+| `answered` | the operator replied to it or cleared its hold and nobody judged it |
+| `open` | no verdict yet, a reopened dismissal included |
+
+The `verdict`, `dismiss` and `reopen` rows carry `outcome`. Older rows have none; `release-watch.mjs status` works it out from the verdict, so they count the same way. `status` prints how many flags were acted on, and `status --json` has `outcomes`: `{flags, acted, dismissed, answered, open, actedShare}`, where `actedShare` is `acted / flags` to three decimals, or null with no flags.
+
+### `prompt-audits.json` (in `state/`, not `telemetry/`): audit run counts (0.36.30)
+
+Written by `scout-ack.mjs prompt-audited <set>... [--found N] [--fixed N]`. Beside the last audit of each set (`sets`), `runs` keeps the newest 200 runs:
+
+| field | type | meaning |
+|---|---|---|
+| `at` | ISO 8601 string | when the run was recorded |
+| `sets` | array | the set ids recorded |
+| `found` | number or null | problems found in the whole run; null when not given |
+| `fixed` | number or null | problems fixed; null when not given |
+
+A record written before 0.36.30 has no `runs`.
+
+### Resource queue grant rows (`grants.jsonl` in the queue's ledger directory, 0.36.30)
+
+The queue's grant rows gained two fields. The others are listed in [resource-queue.md](resource-queue.md#the-grants-log).
+
+| field | type | meaning |
+|---|---|---|
+| `overlapRuns` | number or null | heavy runs already running at the grant |
+| `freeRamMb` | number or null | free memory at the grant, MB |
+
+Null means the value could not be read. Rows written before 0.36.30 have neither field.
+
 ### `scope-tripwire.jsonl`: the new-file tripwire
 
 Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the brief does not name reaches a threshold: a row for the note and for each deny. Nothing for files under the threshold, for the lead, or for a brief the tripwire does not judge. Toggles: `scope_tripwire`, `scope_tripwire_lookup_deny`, `scope_tripwire_writer_note`, `scope_tripwire_writer_deny`, `scope_tripwire_mode`.
@@ -1062,12 +1130,13 @@ Written by `scripts/daily-checkup.mjs` (the scout starts it in the background; s
 |---|---|
 | `v`, `day`, `from`, `to` | schema version, the day's start date, its UTC bounds |
 | `computedAt`, `dataThrough` | when the line was written, and the newest request it saw (a line written before `to` is partial) |
-| `limitUnits`, `targetPct` | the `weekly_limit_units` and `daily_pace_target_pct` used |
+| `limitUnits`, `targetPct` | one account's weekly limit, and `daily_pace_target_pct`. The limit is the mean of the `claude_accounts` budgets in force at the end of the day (the shared budget when they are equal), else as `weekly_limit_units` says. The day figure is divided by it unless `dayLimitUnits` is present |
+| `dayLimitUnits` | the divisor of the day figure when `claude_accounts` budgets differ: each account's units are measured over its own limit, and units no listed account owns over `limitUnits`. Present only when it differs from `limitUnits` |
 | `units`, `pct` | main, subagent and total: plan units and percent of the weekly limit |
 | `vsTargetPct` | total percent minus the target |
 | `weeks` | Only with option `claude_accounts` set: one entry per account (`id`, `label`, `start`, `units`, `limitUnits`, `pctSoFar`, `elapsedPct`, `paceAtResetPct`, `partial`, and `dayUnits`, the day's own units for that account), each message counted for the account active when it was sent (an hour a switch falls in is split by minute; `fine`, below). |
-| `unattributed` | Only with `weeks`, and only when above 0: `{ units, pct, from }`, the units (since the earliest account week start `from`) in hours no switch history covers or on an account the option does not list, and `pct` of the single-account weekly limit. They are in no account's week. |
-| `week` | `start` (the Friday 16:00Z reset), `units`, `pctSoFar` at the end of the day, `elapsedPct` of the week, `paceAtResetPct` (so far over the elapsed share), `partial` (the scan began after the week did) |
+| `unattributed` | Only with `weeks`, and only when above 0: `{ units, pct, from }`, the units (since the earliest account week start `from`) in hours no switch history covers or on an account the option does not list, and `pct` of `limitUnits`. They are in no account's week. |
+| `week` | `start` (the Friday 16:00Z reset), `units`, `pctSoFar` at the end of the day, `elapsedPct` of the week, `paceAtResetPct` (so far over the elapsed share), `partial` (the scan began after the week did). With `claude_accounts` budgets set, `units` covers every account and the percentages are of all their limits added up, recorded as `week.limitUnits` when that differs from `limitUnits` |
 | `spawns` | `total`, and `byType`, `byRole`, `byRung`: per class `n` (subagent files whose first prompt is in the day), `units` (consumed in the day) and `unitsPerSpawn`. Type and role come from the prompt's `TYPE:`/`ROLE:` lines (`none` when absent), the rung from the agent type (`sonnet/high`, `opus/medium`, `haiku`, else the type name) |
 | `subagent` | `compactions`, `compactionsPer100Spawns`, `unitsOver150k` and `shareOver150kPct` (of subagent units, requests with more than 150K context: a fixed line, kept so the series stays comparable), and since 0.31.24 `ceilingTokens`, `unitsOverCeiling` and `shareOverCeilingPct` (the same share over the active context ceiling, option `subagent_ceiling_tokens`, default 0 = off since 0.31.39; an option that is not positive measures against 175000). `ceilingTokens` is the line the day was counted against; it and the share are `null` when the day's hours were counted against more than one ceiling (the option changed) or come from a state written before 0.31.24 |
 | `ceilingNudges` | rows of `telemetry/context-ceiling.jsonl` in the day (0 when the log is missing) |

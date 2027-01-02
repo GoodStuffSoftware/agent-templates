@@ -28,11 +28,13 @@ import { resolveTarget, lastActivityOf, ttlFor, cacheTtlFromDefinition, TTL_MS, 
 
 // The hint, and NO permissionDecision: "allow" would also skip the permission
 // prompt for the SendMessage, which advice has no business deciding. Without
-// a decision the normal permission flow applies.
-function hint(systemMessage) {
+// a decision the normal permission flow applies. The text goes to the person
+// (systemMessage) and to the calling agent (additionalContext), which is the one
+// that chooses between resuming and spawning fresh.
+function hint(message) {
   process.stdout.write(JSON.stringify({
-    ...(systemMessage ? { systemMessage } : {}),
-    hookSpecificOutput: { hookEventName: 'PreToolUse' },
+    systemMessage: message,
+    hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: message },
   }));
   process.exit(0);
 }
@@ -65,7 +67,7 @@ try {
   }
   const idleMs = Date.now() - last.ts;
   // Post-release hold: a message that restarts an idle worker is a new spawn; the 2-min cut-off is a heuristic: a worker silent for longer inside one long Bash call is treated as idle (refused here, and denied at its next tool call anyway), and one idle for less can be resumed but has every tool call denied, so it can only hand off. a running worker can still be told to hand off.
-  if (held && idleMs > 120000) { try { recordDenial('resume-guard', p, 'release hold'); } catch { /* telemetry */ } deny(holdDenyMessage('resuming a worker', p) || held); }
+  if (held && idleMs > 120000) { try { recordDenial('resume-guard', p, 'release hold', 'deny', { rule: 'release-hold' }); } catch { /* telemetry */ } deny(holdDenyMessage('resuming a worker', p) || held); }
   if (!(idleMs > TTL_MS[ttl])) passthrough(); // still warm (or clock skew): nothing to say
   // Still running (its own record says so, and the last activity is not older than a dead worker's would be): never warn.
   if (target.finished === false && idleMs <= RUNNING_MAX_MS) passthrough();
@@ -81,10 +83,10 @@ try {
   const idleMin = Math.round(idleMs / 60000);
   const sizeK = Math.round(last.contextTokens / 1000);
   // Count the fire in denials.jsonl like the other guards (outcome warn: advice, the call runs). The target name is not stored.
-  try { recordDenial('resume-guard', p, `idle ${idleMin}m past ${ttl} TTL, ~${sizeK}K tokens`, 'warn'); } catch { /* telemetry never blocks */ }
+  try { recordDenial('resume-guard', p, `idle ${idleMin}m past ${ttl} TTL, ~${sizeK}K tokens`, 'warn', { rule: 'idle-past-ttl' }); } catch { /* telemetry never blocks */ }
   hint(
-    `agent-companion (resume guard): "${to}" has been idle ${idleMin}m, past its ${ttl} cache TTL — messaging it now ` +
-    `will likely rewrite its whole context (~${sizeK}K tokens, not read from cache). Doctrine: resume only while the ` +
+    `agent-companion (resume guard): "${to}" has been idle ${idleMin}m, past its ${ttl} cache TTL, so this message ` +
+    `likely rewrites its whole context (~${sizeK}K tokens, not read from cache). Doctrine: resume only while the ` +
     'cache is warm; otherwise spawn a fresh ladder worker briefed from a file handoff (its branch, report, or a ' +
     'written state file) instead of resuming it with SendMessage. Set resume_guard: false to turn this off.'
   );

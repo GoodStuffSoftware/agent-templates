@@ -352,10 +352,10 @@ test('brief: the name holds detail, plan or review as a whole word, not only at 
   assert.equal(BD('Report: C:/work/out/REVIEW-s45.md; keep the rest.'), 'C:/work/out/REVIEW-s45.md');
   assert.equal(BD('Write the findings to C:/work/out/REVIEW-charts.md'), 'C:/work/out/REVIEW-charts.md');
   assert.equal(BD('Write the plan to /srv/w/x-plan-2026-12-16.md', 'linux'), '/srv/w/x-plan-2026-12-16.md');
-  assert.equal(BD('Write the notes to C:/work/out/preview.md'), null);
-  assert.equal(BD('Write the notes to C:/work/out/plans.md'), null);
-  assert.equal(BD('Write the notes to C:/work/out/replan-x.md'), null);
-  assert.equal(BD('Write the notes to C:/work/out/notes.md'), null);
+  assert.equal(BD('Report: C:/work/out/preview.md'), null);
+  assert.equal(BD('Report: C:/work/out/plans.md'), null);
+  assert.equal(BD('Report: C:/work/out/replan-x.md'), null);
+  assert.equal(BD('Report: C:/work/out/notes.md'), null);
 });
 
 test('brief: an input plan plus a deliverable gives only the deliverable', () => {
@@ -366,12 +366,16 @@ test('brief: an input plan plus a deliverable gives only the deliverable', () =>
   assert.equal(BD('Evidence: C:/work/in/a-detail.md. Write the detail to C:/work/out/a2-detail.md'), 'C:/work/out/a2-detail.md');
 });
 
-test('brief: only inputs, a placeholder, or the same file as input and output: null', () => {
+test('brief: a direct order to write wins over the same file listed as reading', () => {
+  assert.equal(BD('Read C:/work/o/x-review.md, then write the findings to C:/work/o/x-review.md'), 'C:/work/o/x-review.md');
+  assert.equal(BD('Write the findings to C:/work/o/x-review.md. Later, read C:/work/o/x-review.md and extend it.'), 'C:/work/o/x-review.md');
+});
+
+test('brief: only inputs or a placeholder: null', () => {
   assert.equal(BD('Read C:/work/in/old-plan.md and summarise.'), null);
   assert.equal(BD('Write the findings to <task>-detail.md next to the brief.'), null);
   assert.equal(BD('Write your notes to ' + LT + 'task>-detail.md'), null);
-  assert.equal(BD('Read C:/work/o/x-review.md, then write the findings to C:/work/o/x-review.md'), null);
-  assert.equal(BD('Write the findings to C:/work/o/x-review.md. Later, read C:/work/o/x-review.md and extend it.'), null);
+  assert.equal(BD('Read C:/work/o/x-review.md, then check it.'), null);
   assert.equal(BD('Do not write the plan to C:/work/o/x-plan.md.'), null);
   assert.equal(BD(''), null);
   assert.equal(BD(null), null);

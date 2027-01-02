@@ -149,7 +149,7 @@ Each named task type is a preset over (weight, kind, consequence) and resolves t
 
 | Task type | Weight | Kind | Consequence | Resolves to | What it is |
 |---|---|---|---|---|---|
-| `explore` | 1 | `mechanical` | `routine` | `haiku/medium` _(trial override)_ | legacy bimodal type (excludes multi-hop research, that is the research type); prefer lookup for a single fact or list, survey for multi-source reading. Its Haiku trial row and register decision are reviewed 2026-10-19 |
+| `explore` | 1 | `mechanical` | `routine` | `haiku/medium` _(trial override)_ | legacy bimodal type (excludes multi-hop research, that is the research type); prefer lookup for a single fact or list, survey for multi-source reading. haiku/medium was adopted 2026-10-19 and settled 2026-11-07 |
 | `research` | 3 | `bounded` | `routine` | `sonnet/medium` | multi-source investigation: read, cross-reference and synthesise across files or sources; more than locate-and-report |
 | `lookup` | 1 | `mechanical` | `routine` | `haiku/medium` | a single fact or list: where is X, does Z exist; about 12 requests or fewer, no judgement |
 | `survey` | 3 | `bounded` | `routine` | `sonnet/medium` | multi-source read and synthesis, roughly 25-60 requests, one summary back; promote to sonnet/high on a snag |
@@ -183,7 +183,7 @@ Two-leg routes (0.31.54): a task type with `legs` is split into a read-only PLAN
 
 - **`explore`**: OFFICIAL choosing-a-model: Haiku for subagent tasks. COMMUNITY consensus: haiku, cost-driven.
 - **`research`**: Operator decision 2026-10-13: research was an alias of explore and so landed on the Haiku trial row; leads overrode it to Sonnet, counted as a trial leak. Own route, grid weight 3 (sonnet/medium), no trial override.
-- **`lookup`**: Operator decision 2026-10-13 (granularity review): explore was bimodal. Own route, grid weight 1 (haiku/medium), no trial override. explore stays a real type until its 2026-10-19 review.
+- **`lookup`**: Operator decision 2026-10-13 (granularity review): explore was bimodal. Own route, grid weight 1 (haiku/medium), no trial override. explore stays a real type; its haiku/medium row was settled 2026-11-07.
 - **`survey`**: Operator decision 2026-10-13 (granularity review). Own route, grid weight 3 (sonnet/medium), no trial override.
 - **`bounded-feature-small`**: Operator decision 2026-10-13 (granularity review). Own route, grid weight 3 (sonnet/medium), no trial override; a separate type so small and ordinary work can be measured apart.
 - **`mechanical-edit`**: COMMUNITY (Wavect): avoid Fable for tiny fixes, CRUD, renaming, formatting, boilerplate.

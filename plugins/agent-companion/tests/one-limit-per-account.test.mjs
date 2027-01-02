@@ -212,25 +212,25 @@ test('two accounts with different figures: each against its own limit; the check
     const hours = {
       [T('2026-11-26T10:00:00Z') / 3600000]: [100, 0, 0, 0, 0], // A, main thread
       [T('2026-11-26T14:00:00Z') / 3600000]: [0, 200, 0, 0, 0], // B, workers
-      [T('2026-11-26T23:00:00Z') / 3600000]: [286, 0, 0, 0, 0], // an account the option does not list: the single-account limit (2860)
+      [T('2026-11-26T23:00:00Z') / 3600000]: [286, 0, 0, 0, 0], // an account the option does not list: one account budget, the mean of the configured ones (1000)
     };
     const state = { hours, days: {}, scanFromMs: T('2026-11-01T00:00:00Z'), dataThroughMs: DAY_NOW + DAY };
     const opts = { ...checkupOptions(), computedAt: DAY_NOW + DAY, accounts, history };
-    assert.equal(opts.limit, 2860, 'with a list the single-account limit is the unlisted figure');
+    assert.equal(opts.limit, 1000, 'with a budget in the list, the single-account limit is the configured one, not the shipped 2860');
     const rec = buildDayRecord(state, DAY_NOW, opts);
-    // 100/1000 + 200/2000 + 286/2860 = 0.3 of a week
-    assert.equal(rec.pct.total, 30);
-    assert.equal(rec.pct.main, r2(((100 + 286) / 586) * 30 * 1), 'one ratio for the whole day, so the parts add up');
+    // 100/1000 + 200/2000 + 286/1000 = 0.486 of a week
+    assert.equal(rec.pct.total, 48.6);
+    assert.equal(rec.pct.main, r2(((100 + 286) / 586) * 48.6), 'one ratio for the whole day, so the parts add up');
     assert.equal(r2(rec.pct.main + rec.pct.subagent), rec.pct.total);
-    assert.equal(rec.vsTargetPct, r2(30 - rec.targetPct));
-    assert.match(formatLine(rec, 'h.jsonl'), /: 30% of the weekly limit against the 14% target/);
+    assert.equal(rec.vsTargetPct, r2(48.6 - rec.targetPct));
+    assert.match(formatLine(rec, 'h.jsonl'), /: 48.6% of the weekly limit against the 14% target/);
     const [a, b] = rec.weeks;
     assert.deepEqual([a.limitUnits, b.limitUnits], [1000, 2000], 'the week lines beside it use each limit');
-    assert.equal(rec.limitUnits, 2860);
-    // the single-limit figure would have been 586 / 2860 = 20.49%
-    assert.ok(Math.abs(rec.pct.total - (586 / 2860) * 100) > 5);
+    assert.equal(rec.limitUnits, 1000);
+    // the single-limit figure would have been 586 / 1000 = 58.6%
+    assert.ok(Math.abs(rec.pct.total - (586 / 1000) * 100) > 5);
     // the usage report reads the same ratio from the record
-    assert.ok(rec.dayLimitUnits > 0 && Math.abs((586 / rec.dayLimitUnits) * 100 - 30) < 1e-9);
+    assert.ok(rec.dayLimitUnits > 0 && Math.abs((586 / rec.dayLimitUnits) * 100 - 48.6) < 1e-9);
   } finally { s.cleanup(); }
 });
 

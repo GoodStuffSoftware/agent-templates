@@ -6,8 +6,10 @@
 // Written by hooks/subagent-context.mjs, once per agent, when the context first crosses the worker's hand-off threshold (and refreshed
 // once at the first hard-stop deny; the worker's own lines under "Next steps (worker adds)" are kept on a refresh).
 //
-// Where: the directory the brief names for outputs (the directory of the first `*-handoff.md` / `*-detail.md` path in the brief, else of
-// the first path under a `.claude/tasks` folder; never a bare `tasks` folder, which may be a source tree), else <state>/auto-handoff. File: <task or agent type>-<agent id, 8 chars>-auto-handoff.md.
+// Where: the directory the brief names for OUTPUTS (the directory of the first `*-handoff.md` / `*-detail.md` path it says to write, else of
+// the first `.claude/tasks` path it says to write; a path it only names as reading material never counts, nor a bare `tasks` folder, which may be
+// a source tree), else <state>/auto-handoff. A folder the brief forbids writing under is skipped, and when the record would still sit under one the
+// worker is not asked to write it (recordBanned). File: <task or agent type>-<agent id, 8 chars>-auto-handoff.md.
 // The hook cannot know the agent's spawn name, so the stem is the one the brief itself names for its handoff file (`<stem>-handoff.md`),
 // else the bare agent type. The file name contains "handoff", so a hard-stopped worker may still Write or Edit it.
 //
@@ -26,7 +28,8 @@ import { openSync, readSync, closeSync, fstatSync, statSync, mkdirSync, writeFil
 import { spawnSync } from 'node:child_process';
 import { dirname, join, isAbsolute, basename } from 'node:path';
 import { homedir } from 'node:os';
-import { stateDir, opt } from './context.mjs';
+import { stateDir, claudeDir, opt } from './context.mjs';
+import { INPUT_CUE, INPUT_AFTER, NOT, NOT_AFTER, WRITE_CUES, ONLY_OUTPUT, underOutputHeading, ORDER, joinedOrderOk } from './handoff-append.mjs';
 import { safe } from './runaway.mjs';
 import { redact } from './redact.mjs';
 
@@ -58,17 +61,101 @@ const trimPath = (p) => p.replace(/[.:;!)]+$/, '').replace(/^~(?=[\\/])/, homedi
 // tree can have a `tasks` folder too, and the record (brief and git state) must never be written into one.
 const CLAUDE_TASKS_RE = /[\\/]\.claude[\\/]tasks[\\/]/i;
 
+// Words right before a path that say the worker writes there, on top of the ones the deliverable rules use (handoff-append.mjs).
+const OUTPUT_CUES = [
+  ...WRITE_CUES,
+  ...ONLY_OUTPUT,
+  /\b(?:write|writes|save|saves|put|puts|append|store|place|keep|leave)\b(?:\s+[\w<>'-]+){0,3}?\s+(?:hand-?off|detail|details|notes|report|findings|outputs?|review|plan|results?|files?|record|everything|it|them)(?:\s+file)?\s+(?:to|in|into|at|under|as)\s*:?$/i,
+  /\b(?:write|save|put|append)\s+(?:to|into|under|in)$/i,
+  /\b(?:go|goes|belong|belongs)\s+(?:to|in|into|under)$/i, // "files go in <folder>"
+  /\b(?:detail|hand-?off|output|deliverable|scratch|scratchpad)(?:\s+(?:file|path|folder|dir|directory))?(?:\s*\([^)\n]{0,40}\))?\s*(?::|=|\bis)\**$/i, // a label: "Detail file:", "Hand-off:"
+  /\b(?:details|outputs|report|deliverables|findings|notes|task|work)\s+(?:file|path|folder|dir|directory)(?:\s*\([^)\n]{0,40}\))?\s*(?::|=|\bis)\**$/i, // these words alone often head reading material: "Task:", "Notes:"
+];
+const SOMEONE_ELSE = /\b(?:another|other|sibling|last|first|previous|failed|earlier|prior)\s+(?:worker|agent|task|job|leg|session)\b|\b(?:its|their|his|her)\b|\b(?:worker|agent|task|job|leg|session|reviewer|lead|run)['’]s\b/i; // "another worker writes its notes to <path>"
+
+// A cue with a verb counts only as an order to this worker (imperative or "you"): "the audit put its results in <path>" describes. A label
+// that reads "... is" counts only with "your": "the failed worker's hand-off is <path>" does not.
+const CUE_VERB = /\b(?:write|writes|save|saves|put|puts|append|store|place|keep|leave|create|produce|revise|rewrite)\b/i;
+const ORDERED_VERB = new RegExp(`${ORDER}(?:(?:now|always|[a-z]+ly)\\s+)?(?:write|save|put|append|store|place|keep|leave|create|produce|revise|rewrite)\\b`, 'gi');
+const IS_LABEL = /(?:\bis|\bwill be)\s*\**\s*(?:the\s+)?(?:(?:plan|detail|review)\s+)?(?:file)?$/i;
+function cueCounts(re, before) {
+  const hit = re.exec(before);
+  if (!hit) return false;
+  if (ONLY_OUTPUT.includes(re)) return true;
+  if (IS_LABEL.test(hit[0])) return /\byour\b/i.test(before);
+  if (!CUE_VERB.test(hit[0])) return true;
+  return [...before.matchAll(ORDERED_VERB)].some((m) => joinedOrderOk(before, m[0]));
+}
+
+
+// Is the path at `at` named as a place the worker writes? An input word or a negation in its sentence says no.
+function outputMention(text, at, length) {
+  const line = text.slice(text.lastIndexOf('\n', at - 1) + 1, at);
+  const before = line.split(/[.!?;]\s+/).pop().replace(/[\s"'`(<[]+$/, '');
+  const after = text.slice(at + length, at + length + 90);
+  if (INPUT_CUE.test(before) || SOMEONE_ELSE.test(before) || NOT.test(before) || NOT_AFTER.test(after.slice(0, 60)) || INPUT_AFTER.test(after)) return false;
+  return OUTPUT_CUES.some((re) => cueCounts(re, before)) || underOutputHeading(text, at);
+}
+
+// --- Where the brief forbids writing ------------------------------------------------------------------
+const PATHISH = /(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%|[A-Za-z]:(?=[\\/])|(?<![\w.~}%\\/-])(?:\/|\.claude\b))[^\s"'`<>|()[\]{},;]*/gi;
+const VERB = '(?:writ|sav|append|edit|modif|creat|chang|touch|put)\\w*';
+const VERBS = `${VERB}(?:\\s*(?:,\\s*(?:or\\s+|and\\s+)?|\\bor\\b\\s*|\\band\\b\\s*)${VERB})*`; // "write", "write, edit or create"
+// The negation must stand right before the verb, so "do not forget to write to <path>" is no ban.
+const BAN_BEFORE = [
+  new RegExp(`(?:\\b(?:never|not|cannot)|n't)(?:\\s+(?:allowed|permitted)\\s+to|\\s+to)?(?:\\s+(?:ever|directly|also))?\\s+${VERBS}\\b[^,]{0,60}$`, 'i'), // "do not write under"
+  new RegExp(`\\b${VERB}\\s+nothing\\b[^,]{0,40}$`, 'i'), // "write nothing under"
+  /\b(?:nothing|no\s+(?:files?|writes?|edits?|changes?))\s+(?:(?:is|may\s+be|must\s+be)\s+)?(?:written\s+)?(?:under|in|into|to|inside)\b[^,]{0,30}$/i,
+];
+const BAN_AFTER = /^[\s*\\/]*(?:(?:folder|directory|tree)\s+)?(?:is\s+(?:read[- ]only|off[- ]limits)|(?:must|may|should)\s+not\s+be\s+(?:written|changed|touched|edited))/i;
+const BUT_NOT_THERE = /\b(?:outside|except|other\s+than|besides|but|instead)\b/i; // "write nothing outside <folder>", "not to chat but to <folder>": that folder is allowed
+
+const norm = (p) => { const s = String(p).replace(/\\/g, '/').replace(/\/+$/, ''); return process.platform === 'win32' ? s.toLowerCase() : s; };
+
+// Is `file` under a folder the brief says not to write in?
+export function writeBanned(brief, file) {
+  try {
+    const target = `${norm(file)}/`;
+    const claudeHome = /^\.claude$|^(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)[\\/]\.claude$/i;
+    for (const sentence of String(brief || '').slice(0, 200000).split(/\n|(?<=[.!?;])\s/)) {
+      let seen = ''; // the sentence so far, with each earlier path as "P"
+      let last = 0;
+      for (const m of sentence.matchAll(PATHISH)) {
+        const raw = m[0].replace(/[.:!?*\\/]+$/, '');
+        seen += sentence.slice(last, m.index);
+        last = m.index + m[0].length;
+        const before = seen.replace(/(?:\bP\s*(?:,|\bor\b|\band\b|\bnor\b)\s*)+$/i, '').replace(/[\s"'`(<[*]+$/, ' ');
+        seen += 'P';
+        if (!raw) continue;
+        // "outside", "but" and the like excuse the folder only between the ban verb and the path: an earlier "but" does not.
+        const ban = BAN_BEFORE.map((re) => re.exec(before)).find(Boolean);
+        if (ban ? BUT_NOT_THERE.test(ban[0]) : !BAN_AFTER.test(sentence.slice(last)) || BUT_NOT_THERE.test(before.slice(-30))) continue;
+        const full = raw.replace(/^(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)(?=[\\/]|$)/i, homedir());
+        const roots = claudeHome.test(raw) ? [join(homedir(), '.claude'), claudeDir()] : [full];
+        if (roots.some((r) => target.startsWith(`${norm(r)}/`))) return true;
+        if (/^\.claude/i.test(raw) && target.includes(`/${norm(raw)}/`)) return true;
+      }
+    }
+    return false;
+  } catch { return false; }
+}
+
 // The directory the brief names for outputs, or null. Priority: a `*-handoff.md`, `*-detail.md` or `*-verdict.md` path (its directory),
-// then a path under a `.claude/tasks` folder. Must be absolute, with no `..`.
+// then a path under a `.claude/tasks` folder; either way only a path the brief says to write, in a folder it does not forbid. Must be absolute, with no `..`.
 export function briefOutputDir(brief) {
   try {
-    const text = String(brief || '');
+    const text = String(brief || '').slice(0, 200000);
     let second = null;
     for (const m of text.matchAll(PATH_RE)) {
       const p = trimPath(m[0]);
       if (!isAbsolute(p) || /(^|[\\/])\.\.([\\/]|$)/.test(p)) continue;
-      if (/-(?:handoff|detail|verdict)\.md$/i.test(p)) return dirname(p);
-      if (!second && CLAUDE_TASKS_RE.test(p)) second = /\.[A-Za-z0-9]{1,5}$/.test(basename(p)) ? dirname(p) : p.replace(/[\\/]+$/, '');
+      const named = /-(?:handoff|detail|verdict)\.md$/i.test(p);
+      if (!named && (second || !CLAUDE_TASKS_RE.test(p))) continue;
+      if (!outputMention(text, m.index, trimPath(m[0]).length)) continue;
+      const dir = named || /\.[A-Za-z0-9]{1,5}$/.test(basename(p)) ? dirname(p) : p.replace(/[\\/]+$/, '');
+      if (writeBanned(text, join(dir, 'x'))) continue;
+      if (named) return dir;
+      second = dir;
     }
     return second;
   } catch { return null; }
@@ -93,6 +180,12 @@ export function autoHandoffPath(p, brief) {
     const stem = safe(briefStem(brief) || type).slice(0, 60);
     return join(dir, `${stem}-${safe(p.agent_id).slice(0, 8)}-auto-handoff.md`);
   } catch { return null; }
+}
+
+// True when the record would sit under a folder the brief forbids writing in: the plugin may keep it, but the worker is not asked to write it.
+export function recordBanned(p, brief) {
+  const f = autoHandoffPath(p, brief);
+  return !!f && writeBanned(brief, f);
 }
 
 // The path when the record exists on disk, else null (the repeat notices and the lead notice use this).

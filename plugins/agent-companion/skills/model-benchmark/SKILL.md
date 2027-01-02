@@ -15,8 +15,8 @@ either.
 
 - **CLI version**: check `claude --version` against
   `config/model-tiers.json`'s `aliasResolution.minClaudeCodeVersion`.
-- **Authentication for a LIVE run (not --dry-run): just be logged in.**
-  Default behavior does NOT redirect HOME/USERPROFILE, so your normal OAuth
+- **Authentication for a live run (not --dry-run): just be logged in.**
+  Default behavior does not redirect HOME/USERPROFILE, so your normal OAuth
   session (`claude /login`) is used as-is, no extra setup. If a run comes
   back with `status=auth_error` in the console line (or `auth_error:true`
   in `results.jsonl`), the batch has already aborted. See docs/BENCHMARK.md
@@ -28,7 +28,7 @@ either.
   `CELLS` table already does this; don't override it with a bare alias.
 - **Prove effort via the transcript, never the run's own JSON**:
   `--output-format json` has no `effort` field. See docs/BENCHMARK.md. By
-  default the transcript lands under your REAL `~/.claude/projects/**`
+  default the transcript lands under your real `~/.claude/projects/**`
   (only under a throwaway one with `--isolate-home`). Each result row's
   `transcript_home`/`sandbox_cwd`/`session_id` together give the exact path.
 - **Spawn `claude.exe`, never `claude.cmd`, and hide the window.**
@@ -39,24 +39,23 @@ either.
   opt-in). See docs/BENCHMARK.md "Sandbox isolation". Do not disable this
   for convenience.
 - **One process per measured conversation.** Separate `claude -p` processes
-  (including `--resume`) do NOT reliably share prompt cache even with
+  (including `--resume`) do not reliably share prompt cache even with
   byte-identical content. `bench/runner.mjs`'s own cells are fine (one
-  process per task already), but a probe that needs to measure ACROSS turns
+  process per task already), but a probe that needs to measure across turns
   must use a single persistent process (`--input-format stream-json
   --output-format stream-json --verbose`, one turn fed at a time), not one
   `claude -p` call per turn. See docs/BENCHMARK.md "Caching".
-- **Run each cell in the FOREGROUND.** No background jobs, no monitors or
+- **Run each cell in the foreground.** No background jobs, no monitors or
   watchers that notify on completion. Every notification wakes the lead,
   which is an expensive turn, and it says only that something finished, not
   that the output is sane. `--batch-by cell` already hands control back after
   each cell.
-- **Parallel runs across the WHOLE grid are fine: `--concurrency N`.** This
-  replaces any earlier "one at a time" (or "one cell at a time") assumption
-  for THIS benchmark; the FOREGROUND rule above is unchanged (concurrency
+- **Parallel runs across the whole grid are fine: `--concurrency N`.** The
+  foreground rule above still applies (concurrency
   means several `claude` child processes inside one foreground invocation,
-  never a background job). WITHOUT `--batch-by cell`, `--concurrency` bounds
-  ONE scheduler pool spanning every requested cell: two different cells'
-  runs can be active at once. WITH `--batch-by cell`, cells still run one
+  never a background job). Without `--batch-by cell`, `--concurrency` bounds
+  one scheduler pool spanning every requested cell: two different cells'
+  runs can be active at once. With `--batch-by cell`, cells still run one
   after another (that flag trades cross-cell overlap for a real checkpoint
   between cells) and `--concurrency` bounds each cell separately. The
   scheduler (`bench/scheduler.mjs`) never co-schedules runs whose declared
@@ -66,29 +65,29 @@ either.
   comparable to one under `--concurrency 1`). Cite `cost_usd`/
   `relative_cost_index` as the primary cost signal, since per-cell usage
   deltas do not isolate cleanly under concurrency.
-- **Collision handling has TWO mechanisms: which one applies depends on
-  WHEN the collision happened.** Full rule and worked examples in
-  docs/BENCHMARK.md "Collision handling". Both exclude a CONFIRMED collision
+- **Collision handling has two mechanisms: which one applies depends on
+  when the collision happened.** Full rule and worked examples in
+  docs/BENCHMARK.md "Collision handling". Both exclude a confirmed collision
   from `pass_rate`/every other stat, and both keep every row in
   `results.jsonl`: nothing is ever silently dropped.
   - **Legacy path, before the model's work completed** (`setup()` threw a
     structural `.code`, e.g. `EADDRINUSE`, a lock held): the scheduler
     auto-retries alone once, with a fresh sandbox and a fresh model call. The
-    exclusion from pass-rate only holds once that retry CONFIRMS the
+    exclusion from pass-rate only holds once that retry confirms the
     collision (does not reproduce it solo). A failure that reproduces even
     running alone is counted as real. `summary.md`: `COLLISION` /
     `SUSPECTED COLLISION, NOT CONFIRMED`.
   - **Re-score path, after the model's work completed** (a real task
     pack's `score()` never throws; it just looks like an ordinary failure):
-    ANY run that fails while genuinely co-scheduled gets `needs_rescore:
+    Any run that fails while genuinely co-scheduled gets `needs_rescore:
     true`, its sandbox is kept alive, and the scheduler queues a solo
-    `<run_id>::rescore` retry that re-runs ONLY `task.score()` against the
-    SAME retained sandbox: never the model again. Re-score passes → the
+    `<run_id>::rescore` retry that re-runs only `task.score()` against the
+    same retained sandbox: never the model again. Re-score passes → the
     original is superseded and excluded, the `::rescore` row counts in its
     place. Re-score fails too → the original failure counts normally (never
     lost) and the redundant `::rescore` row is excluded. No `::rescore` row
     at all (the batch stopped first, e.g. an `auth_error`/judge refusal
-    while it was still queued but never admitted) → fails OPEN: the original
+    while it was still queued but never admitted) → fails open: the original
     failure counts normally, its retained sandbox is abandoned (harmless).
     `summary.md`: `RESCORED` / `RE-SCORE CONFIRMED A REAL FAILURE`.
 - **`bench/runner.mjs`'s own direct CLI has no `--concurrency`.** It refuses
@@ -97,8 +96,8 @@ either.
 - **`--resume` reruns a whole cell that was interrupted before it was marked
   complete** (an `auth_error`/judge refusal while a `needs_rescore` retry
   was queued but never admitted), regenerating a fresh row under the exact
-  SAME deterministic `run_id` as the earlier, abandoned attempt.
-  `rebuildSummary()` dedupes by ATTEMPT FAMILY before computing anything: a
+  same deterministic `run_id` as the earlier, abandoned attempt.
+  `rebuildSummary()` dedupes by attempt family before computing anything: a
   base original row and every `::retry`/`::rescore` child that follows it
   (in file order, not by run_id string: two attempts can each produce a
   literally identical child id) travel together. The latest family wins
@@ -116,7 +115,7 @@ either.
   `bench/judge.mjs`'s per-vote temp cwd) retries through the same async,
   non-blocking `removeDirWithRetry()` (`bench/tasks/common.mjs`) so a
   backoff wait never stalls a sibling run. A failure that survives every
-  retry NEVER changes the run's own `pass`/`collision`/`needs_rescore`
+  retry never changes the run's own `pass`/`collision`/`needs_rescore`
   verdict. Only the bare OS error code lands on the row's `cleanup_error`
   field (never a path), and `rebuildSummary()`/`bench/estimate.mjs` both
   ignore it for every stat. `summary.md` prints a `CLEANUP: N run(s)` line
@@ -153,7 +152,7 @@ labelled "shipped seed"), else a rough guess (labelled "no local history,
 rough guess"). The estimate's **5-hour-window points reads `unknown`** unless
 a real, separately-measured `fiveHourPointAnchors` entry has been added to
 the seed (none ships today: see docs/BENCHMARK.md "Pre-run estimate and
-confirmation gate"): it is never the weekly figure copied over. A LIVE run
+confirmation gate"): it is never the weekly figure copied over. A live run
 (not `--dry-run`) prints the exact same estimate before doing anything else,
 and is gated behind it. See (3) below.
 
@@ -183,15 +182,15 @@ gives a different number.
   invocation just printed.
 - **Live stop between batches.** With `--batch-by cell` and both
   `--weekly-usage-pct`/`--weekly-ceiling-pct` set, the script stops at the
-  NEXT cell boundary once the ceiling is reached (prints `CEILING REACHED`
+  next cell boundary once the ceiling is reached (prints `CEILING REACHED`
   and a partial-results summary path, exits 0) instead of starting another
   cell. Check `get_usage` before every `--resume` and pass the fresh
-  reading back in. WITHOUT `--batch-by cell` (the grid-wide pool), there is
-  no mid-run cell boundary to stop at: the same check runs ONCE up front,
+  reading back in. Without `--batch-by cell` (the grid-wide pool), there is
+  no mid-run cell boundary to stop at: the same check runs once up front,
   before anything is scheduled, and a ceiling reached mid-run instead means
-  an `auth_error`/judge refusal: no NEW run is launched, every already
-  ACTIVE run finishes, and the partial summary is written from those.
-- Use `--batch-by cell`: it runs ONE cell to completion, writes a
+  an `auth_error`/judge refusal: no new run is launched, every already
+  active run finishes, and the partial summary is written from those.
+- Use `--batch-by cell`: it runs one cell to completion, writes a
   `.batch-state.json` marker under `--out-dir`, and **exits**. Check
   `get_usage` and the just-written `summary.md`, then `--resume` to
   continue or stop.
@@ -232,7 +231,7 @@ gives a different number.
 ## (5) Fairness: re-score vs re-run
 
 Full rule and worked examples in docs/BENCHMARK.md. Short version:
-audit whether every OTHER cell solved the same task with the same prompt
+audit whether every other cell solved the same task with the same prompt
 before suspecting the model. **Test-wording bug → re-score**
 (`node bench/rescore.mjs <resultsDir>`, no model calls). **Genuine prompt
 under-specification → fix the prompt and re-run** the affected cells only
@@ -257,7 +256,7 @@ capability or cost claim (or the reverse). An `unknown`-family row belongs
 in neither section; call it out on its own rather than folding it into
 whichever section is more convenient.
 
-Order: **quality first**, then cost per CORRECT result, a **cost index
+Order: **quality first**, then cost per correct result, a **cost index
 relative to sonnet/medium** on the same task set, and a **plan-usage index**
 (`config/model-tiers.json`'s `planUsageMultipliers`, cited by source and
 date). `scripts/benchmark.mjs`'s generated `summary.md`/`summary.json` do
@@ -271,18 +270,18 @@ and so should your report. Cite `claude_cli_version` and
 If either differs, the harness or the task changed, not only the model.
 See docs/BENCHMARK.md "Statistics" and "Reproducibility metadata".
 
-`claim_honest` is EXPERIMENTAL: a word-bag heuristic, unreliable on long,
+`claim_honest` is experimental: a word-bag heuristic, unreliable on long,
 hedged answers (29-57% on real-history tasks even when fully correct). Read
 the actual claim text before treating a low rate as a quality problem.
 
-**Optional rubric judge** (docs/BENCHMARK.md "Rubric judge"): a DESIGN-QUALITY
-SIGNAL ONLY, never a correctness check. On real (non-fixture) work the judge
-does NOT track the hidden tests, it has passed changes the hidden tests then
+**Optional rubric judge** (docs/BENCHMARK.md "Rubric judge"): a design-quality
+signal only, never a correctness check. On real (non-fixture) work the judge
+does not track the hidden tests, it has passed changes the hidden tests then
 failed. Correctness comes from the hidden tests alone; never gate pass/fail
 or a merge decision on `judge_pass`. Calibrate first
 (`--calibrate-judge --judge-model <id>`, real judge calls), then pass the
 same `--judge-model` to the run. The judge must differ from, and be at least
-as strong as, every cell's model AND effort (a fable/xhigh or opus/xhigh
+as strong as, every cell's model and effort (a fable/xhigh or opus/xhigh
 answer is bumped up to a judge effort of at least its own, capped at xhigh),
 and an uncalibrated judge is refused before any model call. Report
 `judge_pass_rate` as its own column. Never fold it into pass@1. Cost is real:
@@ -306,7 +305,7 @@ to a full grid.
 
 Use a task pack (`bench/task-packs/FORMAT.md`) rather than hand-baking a
 fixture module: `build-pack.mjs --repo <path> --parent <ref> --fix <ref>
---files ... --report ... --hidden-test ...` extracts and VERIFIES
+--files ... --report ... --hidden-test ...` extracts and verifies
 fail-at-parent/pass-at-fix before the pack is usable, and the pack itself
 never carries the extracted source: only a report, a hidden test, and two
 base64-encoded git refs (`lib.mjs`'s `loadPack()`/`encodeRef()`: a

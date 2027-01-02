@@ -8,15 +8,19 @@ import assert from 'node:assert/strict';
 import { writeFileSync, appendFileSync, mkdirSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
+import { tempRepo } from './git-repo.mjs';
 import { telemetryDir, stateDir } from '../hooks/lib/context.mjs';
-import { gitOnly, gitCheck, refusal, isHandoffPath, handoffReturnPath, finalIsComplete, handoffFileWritten, limitRowFor, nearLimit } from '../hooks/lib/handoff-limit.mjs';
+import { denyText, gitOnly, gitCheck, refusal, isHandoffPath, handoffReturnPath, finalIsComplete, handoffFileWritten, limitRowFor, nearLimit } from '../hooks/lib/handoff-limit.mjs';
 
 const SID = 'sess-handoff';
 const AGENT = 'worker-handoff-test-1';
 const ON = { CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_HARD_TOKENS: '150000', CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_NOTICE_REPEAT_TOKENS: '15000', CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_NOTICE_TOKENS: '110000', CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_NOTICE_HIGH_TOKENS: '110000' }; // the high-rung line pinned to 110K: the older tests use ac-sonnet-high with one line
 // The shipped 0.31.65 defaults (warn 110K; handoff 110K lower rungs, 130K higher rungs; hard 150K): the options unset.
 const DEFAULTS = { CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_HARD_TOKENS: '150000' };
+
+const REPO = tempRepo(); // the worker's own tree
 
 const turn = (id, ctx) => `${JSON.stringify({
   type: 'assistant', requestId: id,
@@ -38,7 +42,7 @@ function layout(fx) {
 }
 
 const pre = (lead, tool = 'Bash', input = { command: 'ls' }, extra = {}) => ({
-  hook_event_name: 'PreToolUse', session_id: SID, transcript_path: lead, cwd: 'x', permission_mode: 'default',
+  hook_event_name: 'PreToolUse', session_id: SID, transcript_path: lead, cwd: REPO, permission_mode: 'default',
   agent_id: AGENT, agent_type: 'ac-sonnet-high', tool_name: tool, tool_input: input, tool_use_id: 'toolu_1', ...extra,
 });
 const run = (lead, tool, input, env = ON, extra = {}) => runHook('hooks/subagent-context.mjs', pre(lead, tool, input, extra), { env });
@@ -111,7 +115,7 @@ test('above the hard limit: only the handoff goes through; everything else, an A
       ['Read', { file_path: '/work/task-handoff.md' }],
       ['Bash', { command: 'git add -A' }], ['Bash', { command: 'git commit -m "wip: a; b && c"' }], ['Bash', { command: 'git push origin feat/x' }],
       ['Bash', { command: 'git status' }], ['Bash', { command: 'git diff --stat' }], ['Bash', { command: 'git log --oneline -3' }],
-      ['Bash', { command: 'git add -A && git commit -m "wip" && git push' }], ['Bash', { command: 'cd /work && git status' }], ['PowerShell', { command: 'git push' }],
+      ['Bash', { command: 'git add -A && git commit -m "wip" && git push' }], ['Bash', { command: `cd "${REPO}" && git status` }], ['PowerShell', { command: 'git push' }],
       ['Bash', { command: 'git commit -m "$(cat <<\'EOF\'\nwip: a message\n\nsecond paragraph\nEOF\n)"' }],
     ];
     for (const [tool, input] of yes) {
@@ -120,6 +124,8 @@ test('above the hard limit: only the handoff goes through; everything else, an A
     }
     const d = rows().filter((x) => x.action === 'deny');
     assert.equal(d.length, no.length + 1, 'every deny is one row');
+    const refusals = readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl'));
+    assert.deepEqual([...new Set(refusals.map((x) => `${x.guard} ${x.rule}`))], ['handoff-hard-limit context-limit']);
     assert.deepEqual([d[0].limit, d[0].tokens, d[0].tool, d[0].agent_id], ['hard', 155000, 'Bash', AGENT]);
   } finally { fx.cleanup(); }
 });
@@ -298,8 +304,8 @@ test('SubagentStop: no block for a finished run, a handoff return, a handoff fil
 
 // --- the helpers -----------------------------------------------------------------------------------------
 test('unit: gitOnly, isHandoffPath, handoffReturnPath, finalIsComplete', () => {
-  for (const c of ['git add .', 'git commit -m "x"', 'git push -u origin b', 'git status', 'git diff HEAD~1', 'git log -5', 'git -C /w status', 'git --no-pager log', 'cd /w; git add -A; git commit -m "x"']) assert.equal(gitOnly(c), true, c);
-  for (const c of ['', 'git', 'git reset --hard', 'git stash', 'git fetch', 'git rebase main', 'git status | cat', 'git status &', 'git status 2>&1', 'echo $(git status)', 'git commit -m `x`', 'FOO=1 git status', 'git commit -m "unterminated', 'rm -rf x', 'git status; curl x']) assert.equal(gitOnly(c), false, c);
+  for (const c of ['git add .', 'git commit -m "x"', 'git push -u origin b', 'git status', 'git diff HEAD~1', 'git log -5', `git -C "${REPO}" status`, 'git --no-pager log', `cd "${REPO}"; git add -A; git commit -m "x"`]) assert.equal(gitOnly(c, REPO), true, c);
+  for (const c of ['', 'git', 'git reset --hard', 'git stash', 'git fetch', 'git rebase main', 'git status | cat', 'git status &', 'git status 2>&1', 'echo $(git status)', 'git commit -m `x`', 'FOO=1 git status', 'git commit -m "unterminated', 'rm -rf x', 'git status; curl x']) assert.equal(gitOnly(c, REPO), false, c);
   assert.equal(isHandoffPath('/a/b/task-handoff.md'), true);
   assert.equal(isHandoffPath('C:\\a\\HANDOFF.md'), true);
   assert.equal(isHandoffPath('/a/handoff/app.js'), false, 'the file name counts, not the folder');
@@ -365,11 +371,12 @@ test('gitCheck: the three commit-message shapes pass, every heredoc escape is re
 test('gitCheck: git options are default-deny per verb', () => {
   const ok = [
     'git add a.js b.js', 'git add -A', 'git add --all', 'git add -u', 'git add .', 'git add -- a.js',
-    'git commit -a -m "x"', 'git push', 'git push -u origin feat/x', 'git push --set-upstream origin HEAD', 'git push origin HEAD:feat/x', 'git push origin main', 'git push origin',
+    'git commit -a -m "x"', 'git push', 'git push -u origin feat/x', 'git push --set-upstream origin HEAD', 'git push origin HEAD:feat/x', 'git push origin',
     'git status -s', 'git status --short -b', 'git status --branch --porcelain', 'git diff', 'git diff --stat --cached', 'git diff --staged --name-only', 'git diff --name-status HEAD~1 -- src/a.js',
-    'git diff main..HEAD', 'git log --oneline -n 5', 'git log -5', 'git log --stat main..HEAD', 'git -C /w log --oneline', 'git --no-pager diff HEAD',
+    'git diff main..HEAD', 'git log --oneline -n 5', 'git log -5', 'git log --stat main..HEAD', `git -C "${REPO}" log --oneline`, 'git --no-pager diff HEAD',
   ];
-  for (const c of ok) assert.equal(gitCheck(c), null, c);
+  for (const c of ok) assert.equal(gitCheck(c, 'bash', REPO), null, c);
+  assert.match(String(gitCheck('git push origin main', 'bash', REPO)), /git push to main is not allowed/);
   const bad = [
     'git push --force origin main', 'git push -f', 'git push --force-with-lease', 'git push --force-if-includes', 'git push --forc origin main', 'git push origin +main', 'git push origin +HEAD:main',
     'git push origin :feat/x', 'git push --delete origin feat/x', 'git push -d origin feat/x', 'git push origin --delete feat/x', 'git push --mirror', 'git push --receive-pack=cmd /w/other main',
@@ -380,7 +387,7 @@ test('gitCheck: git options are default-deny per verb', () => {
     'git add -f x', 'git add --force x', 'git add -N x', 'git add -p', 'git add -i', 'git add -f', 'git add --intent-to-add x', 'git add \\-f',
     'git add a ; git reset --hard', 'git checkout .', 'git reset', 'git stash', 'git', 'git status | cat', 'git status &', 'git status 2>&1', 'git status; rm -rf x', 'git add {-f,x}', 'git status # c', 'ls',
   ];
-  for (const c of bad) assert.notEqual(gitCheck(c), null, c);
+  for (const c of bad) assert.notEqual(gitCheck(c, 'bash', REPO), null, c);
 });
 
 test('past the hard limit a refused Bash command says why; 5 refused calls in a row add the stop line; a call let through resets it', () => {
@@ -780,8 +787,8 @@ test('gitCheck(command, powershell): any curly quote U+2018..U+201E is refused w
 
 test('gitCheck(command, powershell): ASCII-only commands that pass today still pass', () => {
   for (const c of ['git status', 'git add -A && git commit -m "wip"', "git commit -m 'wip: the fix'", 'git diff --stat', 'git log -5', 'git push', 'git add src/a.js; git status']) {
-    assert.equal(gitCheck(c, 'powershell'), null, c);
-    assert.equal(gitCheck(c, 'powershell'), gitCheck(c), c);
+    assert.equal(gitCheck(c, 'powershell', REPO), null, c);
+    assert.equal(gitCheck(c, 'powershell', REPO), gitCheck(c, 'bash', REPO), c);
   }
   assert.equal(gitCheck('git status', 'powershell'), gitCheck('git status', 'bash'));
 });
@@ -813,5 +820,32 @@ test('gitCheck(command, powershell): tab, CR and LF still pass; the record and d
   for (const name of ['Write', 'Edit', 'MultiEdit', 'Read']) {
     const input = { file_path: rec, content: `caf${Q(0x00E9)} ${Q(0x2018)}x${Q(0x2019)}${Q(0x00A0)}`, new_string: `${Q(0x3000)}`, old_string: 'a' };
     assert.equal(refusal({ tool_name: name, tool_input: input }), null, name);
+  }
+});
+
+const AUTO = { ...ON, CLAUDE_PLUGIN_OPTION_SUBAGENT_AUTO_HANDOFF: 'true' };
+test('a slow git: the refusal goes out without writing the record, inside the 5 s handler timeout', () => {
+  const fx = makeFixture();
+  try {
+    const { lead, agentFile } = layout(fx);
+    writeFileSync(agentFile, user('go') + turn('r1', 155000));
+    const preload = join(fx.dir, 'slow-git.mjs');
+    // Each git call takes 800 ms longer (the delay is in this test's preload, not in the code under test).
+    writeFileSync(preload, "import cp from 'node:child_process';\nimport { syncBuiltinESMExports } from 'node:module';\nconst real = cp.spawnSync;\ncp.spawnSync = (cmd, ...rest) => { if (cmd === 'git') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800); return real(cmd, ...rest); };\nsyncBuiltinESMExports();\n");
+    const slow = { ...AUTO, AC_GIT_SCOPE_TIMEOUT_MS: '3500', NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` };
+    const r = run(lead, 'Bash', { command: 'git push origin main' }, slow);
+    assert.equal(denied(r), true, r.stdout + r.stderr);
+    assert.doesNotMatch(reason(r), /The record is at/);
+    // with git answering at its usual speed the same call writes and names the record
+    const next = run(lead, 'Bash', { command: 'git push origin main' }, AUTO);
+    assert.match(reason(next), /The record is at/);
+  } finally { fx.cleanup(); }
+});
+
+test('under a ban the refusal offers no record, held or not', () => {
+  for (const held of [false, true]) {
+    const t = denyText(160000, 150000, 'writer', 'no', held, '/tmp/w/x-auto-handoff.md', { banned: true, tool: 'Bash', deliverable: null });
+    assert.match(t, /write no handoff record/);
+    assert.doesNotMatch(t, /the record is at|appends to or reads of|write a handoff file|x-auto-handoff/i);
   }
 });

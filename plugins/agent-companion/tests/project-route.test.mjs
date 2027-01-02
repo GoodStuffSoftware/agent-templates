@@ -66,6 +66,7 @@ test('autofix (default): an opus project agent on a TYPE the table routes to son
       assert.doesNotMatch(r.all, /Project routing|routing table|PREMIUM/);
       assert.equal(r.route.length, 1);
       assert.equal(r.route[0].outcome, 'autofix');
+      assert.equal(r.route[0].rule, 'project-pin');
       assert.equal(r.route[0].subagent_type, 'proj-architect');
       assert.equal(r.route[0].declared_type, type);
       assert.equal(r.route[0].from_model, 'opus');

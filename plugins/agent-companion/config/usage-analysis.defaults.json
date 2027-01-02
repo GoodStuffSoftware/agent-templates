@@ -665,6 +665,19 @@
       "cadence": "daily"
     },
     {
+      "id": "review.postPassDefect",
+      "title": "Defects found after a PASS review (upper bound; PASS verdicts from the day one week before the report day)",
+      "metric": "review.postPassDefect",
+      "compare": [
+        "trailing-7"
+      ],
+      "threshold": {
+        "direction": "up-is-worse"
+      },
+      "severity": "info",
+      "cadence": "daily"
+    },
+    {
       "id": "review.size",
       "title": "Reviewer requests and units",
       "metric": "review.size",

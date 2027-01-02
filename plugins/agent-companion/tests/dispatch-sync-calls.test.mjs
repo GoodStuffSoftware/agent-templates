@@ -147,7 +147,16 @@ const ALLOWED = [
     key: 'scripts/git-brief.mjs::runFetch', why: 'cap (inside the hook deadline) plus a 2 s backstop; the fetch is a node runner that kills the git tree itself',
     check: () => assert.ok(HOOK_DEADLINE_MS + 2000 < 5000, 'the fetch backstop stays inside the 5 s row timeout'),
   },
+  {
+    key: 'hooks/lib/git-scope.mjs::git', why: 'the caller passes the smaller of GIT_MS and what is left of TOTAL_MS, shared by all calls for one command',
+    check: () => assert.ok(constant('lib/git-scope.mjs', 'TOTAL_MS') < 5000, 'the stopped-worker git checks stay inside the 5 s row timeout'),
+  },
+  {
+    key: 'hooks/lib/push-delete-guard.mjs::gitRunner', why: 'only poll-guard runs the guard; other hooks import the module for its message through designed-denies',
+    check: () => assert.ok(constant('lib/push-delete-guard.mjs', 'SHARED_MS') < timeoutMs(registry().find((r) => r.id === 'pretooluse.poll-guard')), 'the guard stays inside the poll-guard row timeout'),
+  },
 ];
+const constant = (file, name) => Number(new RegExp(`const ${name} = (\\d+)`).exec(readFileSync(join(HOOKS, file), 'utf8'))?.[1]);
 const allowedKey = (s) => ALLOWED.find((a) => s.key === a.key || (s.key.startsWith(a.key + '::')));
 
 // The sanctioned wrappers: they pass the caller's options through, so the callers' calls are the ones that count.

@@ -42,7 +42,7 @@ node "$AC/scripts/detect.mjs"
 
 Returns `{ changed, signals[], baseline }`. Each signal names its own `dispatch`.
 
-**If `changed` is false: stop. Emit nothing.** Do not summarise, do not confirm,
+**If `changed` is false: emit nothing.** Step 2b still runs on the scheduled scout. Do not summarise, do not confirm,
 do not report that you checked. Silence is the success case.
 
 ## Step 2: dispatch
@@ -63,7 +63,7 @@ Only for signals that fired:
 | `routine_model_drift` | a scheduled run's model or effort differs from its task's `model:` line or folder pin, or a task has no `model:` line (the app then uses the composer's last-selected model). Report task and values; suggest adding a `model:` alias line to the task's SKILL.md frontmatter; never edit scheduled tasks |
 | `model_tier_data_changed` | informational: the model an alias resolves to moved in `config/model-tiers.json`. Report alias, old id, new id. It also feeds the decision register's `signal` triggers |
 | `standing_rules_overflow` | report the audience, the dropped rule ids, the block length and the cap; for session start the operator runs `node scripts/rules.mjs budget`; for dropped spawn-brief or prompt rules they narrow its `when` trigger or shorten it; or they raise `standing_rules_max_chars`. Never edit their rules file |
-| `prompt_audit_due` | report the set and why it is due (new release, 30 days, new model family, or never audited); the operator runs Claude Code's own `/doctor prompt-audit <path>` (not a command of this plugin; needs Claude Code 2.1.283 or later) on the files named, then `scout-ack.mjs prompt-audited <set>` records it. The scout only reports; never run the audit or edit a text from it |
+| `prompt_audit_due` | report the set and why it is due (new release, 30 days, new model family, or never audited); the operator runs Claude Code's own `/doctor prompt-audit <path>` (not a command of this plugin; needs Claude Code 2.1.283 or later) on the files named, then `scout-ack.mjs prompt-audited <set> --found <n> --fixed <n>` records it, with the problems found and fixed. The scout only reports; never run the audit or edit a text from it |
 | `session_churn` | routing review (from `session-churn.jsonl`; refresh with `transcript-harvest.mjs --churn`). With dispatch `manual-check`: the file is missing or older than 2 days, so the refresh step is not running; report it |
 | `spawn_activity` with `spend-deep-dive` | spend attribution |
 | `harness_version_unreadable` | report to the operator; do not guess |
@@ -177,7 +177,7 @@ surfaces here rather than as a reader trusting an old table.
 ### routing review
 
 Fetch the current model lineup and pricing. Compare against the routing table in
-the orchestration doctrine. Check specifically:
+`config/model-tiers.json`. Check specifically:
 
 - models present in the lineup with **no row** in the table (this is how a
   premium tier went unbudgeted for months)
@@ -185,7 +185,7 @@ the orchestration doctrine. Check specifically:
   maths as much as one getting dearer)
 - effort levels and thinking semantics that changed meaning
 
-Open a PR against the doctrine on any divergence. Do not silently correct it.
+Open a PR against `config/model-tiers.json` on any divergence. Do not silently correct it.
 The diff is the record.
 
 ### spend attribution

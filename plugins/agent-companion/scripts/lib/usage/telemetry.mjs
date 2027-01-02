@@ -3,6 +3,7 @@
 // Sources, all below the state root and all read only:
 //   telemetry/spawns.jsonl           one row per Agent call (the spawn guard writes it)
 //   telemetry/review-verdicts.jsonl  reviewer verdicts, folded into the reviewer rows by session and tool_use_id
+//   telemetry/review-outcomes.jsonl  PASS verdicts later followed by a FIX or BLOCK on the same branch
 //   telemetry/denials.jsonl          routing-guard denials
 //   telemetry/struggle.jsonl         one row per operator prompt: the struggle detector's verdict for the session
 //
@@ -37,6 +38,20 @@ export function readRows(file, unread = null) {
 
 const atMs = (r, key = 'at') => (typeof r[key] === 'string' ? Date.parse(r[key]) : NaN);
 
+// A PASS that a later PASS on the same branch replaced within the defect window, with no fix between them, is not counted: only the
+// latest one can be marked with a defect (recordPostPassDefect), so keeping both would read low.
+function latestPasses(passes) {
+  const next = new Map();
+  const out = [];
+  for (const p of [...passes].sort((a, b) => atMs(b) - atMs(a))) {
+    const later = next.get(p.branch);
+    next.set(p.branch, atMs(p));
+    if (later !== undefined && !p.defect && later - atMs(p) <= 7 * DAY_MS) continue;
+    out.push(p);
+  }
+  return out.reverse();
+}
+
 /**
  * All telemetry of a state root, read once: { spawns, denials, struggle, present } where each list is oldest first
  * and `present` says which files exist. Reviewer rows carry `review_verdict` folded from review-verdicts.jsonl.
@@ -45,6 +60,7 @@ export function readTelemetry(root, { unread = null } = {}) {
   const dir = telemetryDirOf(root);
   const spawns = readRows(join(dir, 'spawns.jsonl'), unread);
   const verdicts = readRows(join(dir, 'review-verdicts.jsonl'), unread);
+  const outcomes = readRows(join(dir, 'review-outcomes.jsonl'), unread);
   const denials = readRows(join(dir, 'denials.jsonl'), unread);
   const struggle = readRows(join(dir, 'struggle.jsonl'), unread);
   const by = new Map();
@@ -58,7 +74,17 @@ export function readTelemetry(root, { unread = null } = {}) {
     return by.has(k) ? { ...r, review_verdict: by.get(k) } : r;
   });
   const sortAt = (rows, key) => rows.filter((r) => Number.isFinite(atMs(r, key))).sort((a, b) => atMs(a, key) - atMs(b, key));
+  // Every PASS that names a branch (only those can get an outcome row), API reviews included, with whether a defect followed.
+  const key = (r) => `${r.session_id}|${r.review_of_tool_use_id}`;
+  const defects = new Set((outcomes || []).filter((r) => r.post_pass_defect === true).map(key));
+  const passes = new Map();
+  for (const j of verdicts || []) {
+    if (j.review_verdict !== 'PASS' || !nonEmpty(j.reviewed_branch) || !nonEmpty(j.review_of_tool_use_id)) continue;
+    const writer = nonEmpty(j.reviewed_model) ? `${j.reviewed_model}/${nonEmpty(j.reviewed_effort) || '?'}` : '(unknown)';
+    passes.set(key(j), { at: j.at, sid: nonEmpty(j.session_id) || '(no session)', writer, branch: j.reviewed_branch, defect: defects.has(key(j)) });
+  }
   return {
+    passes: latestPasses([...passes.values()]),
     spawns: sortAt(folded, 'at'),
     denials: sortAt(denials || [], 'at'),
     struggle: sortAt(struggle || [], 'ts'),
@@ -118,6 +144,16 @@ export function telemetryRecords(tel, day, boundary, { first = null } = {}) {
     if (v && firstSeen.get(v) === atMs(r)) rec.firstSeenVersion = true;
     out.push(rec);
   }
+  // PASS verdicts from the day one week before the report day: recordPostPassDefect looks 7 days, so by the end of `day` their
+  // window has closed. One per branch, the latest; a defect after any of that day's PASSes counts for it.
+  const byBranch = new Map();
+  for (const p of tel.passes || []) {
+    const at = atMs(p);
+    if (!(at >= a - 7 * DAY_MS && at < b - 7 * DAY_MS)) continue;
+    const prior = byBranch.get(p.branch);
+    byBranch.set(p.branch, { kind: 'reviewpass', sid: p.sid, writer: p.writer, defect: p.defect || !!(prior && prior.defect) });
+  }
+  out.push(...byBranch.values());
   for (const r of tel.denials) if (inDay(r)) out.push({ kind: 'denial', sid: nonEmpty(r.session_id) || '(no session)', row: r });
   const sess = new Map();
   for (const r of tel.struggle) {

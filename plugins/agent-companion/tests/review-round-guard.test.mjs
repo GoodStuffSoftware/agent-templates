@@ -92,6 +92,7 @@ test('subagent: first review allowed, second denied', () => {
     // another subagent has its own one review
     assert.equal(h.sub('w2', REVIEW()).decision, 'proceed');
     assert.equal(h.denials().length, 1);
+    assert.equal(h.denials()[0].rule, h.denials()[0].detail.split(':')[0], 'the rule is the violation');
     assert.equal(h.rows().filter((r) => r.action === 'denied').length, 1);
   } finally { h.cleanup(); }
 });

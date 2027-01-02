@@ -93,3 +93,62 @@ test('at the limit no other write and no other command is let through', () => {
   assert.equal(handoffExtra({ tool_name: 'PowerShell', tool_input: { command: 'node run.mjs' } }, find), null);
   assert.equal(handoffExtra({ tool_name: 'Agent', tool_input: {} }, find), null);
 });
+
+// An order to write to a file names it whatever its name, even when the brief also lists it as reading.
+const ORDERED = [
+  ['append a section, also read first', back('Read first, in this order: C:/Box/w/drafts/Widget-setup-work.md, then C:/Box/w/drafts/Widget-setup-state.md (stage A results).\nAppend a "Stage B" section to C:/Box/w/drafts/Widget-setup-state.md: commit sha and tests.'), 'C:/Box/w/drafts/Widget-setup-state.md'],
+  ['append through a folder alias', back('W = C:/Box/w. Read first W/drafts/Widget-setup-state.md.\nWhen done, append your results to W/drafts/Widget-setup-state.md.'), 'C:/Box/w/drafts/Widget-setup-state.md'],
+  ['update a file, any name', 'Read C:/Box/w/drafts/progress.md, do the step, then update C:/Box/w/drafts/progress.md.', 'C:/Box/w/drafts/progress.md'],
+  ['carry on from a handoff, then update the handoff file', back('FIRST read C:/Box/w/drafts/gear-rebind-handoff.md (design and plan) and carry on from its exact next step. Also read C:/Box/w/drafts/gear-grouped-handoff.md.\nIf you run long: commit, update the handoff file, and return.'), 'C:/Box/w/drafts/gear-rebind-handoff.md'],
+];
+for (const [name, brief, want] of ORDERED) {
+  test(`brief shape: ${name}`, () => {
+    assert.equal(BD(brief)?.replace(/\\/g, '/'), want);
+  });
+}
+
+test('an order does not reach a file that is only read or mentioned, or one the rules exclude', () => {
+  for (const brief of [
+    'Read C:/Box/w/drafts/Widget-setup-state.md first, then fix the bug.',
+    'The script writes its log to C:/Box/w/drafts/run-log.md. Test it.',
+    'Do not update C:/Box/w/drafts/progress.md.',
+    'Another worker will append, and you must not: append your results to C:/Box/w/drafts/progress.md is its job.',
+    'Then update C:/Box/w/README.md.',
+    'Then update C:/Box/w/.claude/commands/run.md.',
+    'Append a section to C:/Box/w/drafts/a.md and then update C:/Box/w/drafts/b.md.', // two
+    'Read C:/Box/w/drafts/gear-handoff.md and answer. Then update the handoff file.', // nothing says carry on from it
+    'FIRST read C:/Box/w/drafts/gear-handoff.md and carry on from its next step.', // never told to update it
+  ]) assert.equal(BD(brief), null, brief);
+});
+
+test('with an ordered file, every other write stays refused', () => {
+  const find = { record: () => null, deliverable: () => BD(ORDERED[0][1]), platform: 'win32' };
+  const call = (file) => handoffExtra({ tool_name: 'Edit', tool_input: { file_path: file } }, find);
+  assert.equal(call('C:/Box/w/drafts/Widget-setup-state.md'), true);
+  assert.equal(call('C:/Box/w/drafts/Widget-setup-work.md'), null);
+});
+
+// --- 0.36.30: quoted or described text is never an order, and more ways of saying one ------------------------------
+test('a fenced, quoted, example or negated line is no order', () => {
+  for (const brief of [
+    'For example: update C:/Box/w/x.md',
+    'e.g. update C:/Box/w/x.md',
+    'Shape of a brief: \n```\nupdate C:/Box/w/x.md\n```\nDone.',
+    '> append your results to C:/Box/w/x.md',
+    'Never do these: \n- update C:/Box/w/x.md',
+    'Check that the tool can open and write to C:/Box/w/sample.md',
+    'For example: \n- update the handoff file.\nCarry on from C:/Box/w/a-handoff.md.',
+  ]) assert.equal(BD(brief), null, brief);
+});
+
+test('clear orders with more words still name the file', () => {
+  for (const brief of [
+    'Append a Stage B section to C:/Box/w/x.md',
+    'Update the state file C:/Box/w/x.md',
+    'Append to your notes file C:/Box/w/x.md',
+    'When done update C:/Box/w/x.md',
+    'Before returning append your results to C:/Box/w/x.md',
+    'Read the notes, then update C:/Box/w/x.md',
+    'Do the review and append your findings to C:/Box/w/x.md',
+  ]) assert.equal(BD(brief), 'C:/Box/w/x.md', brief);
+});

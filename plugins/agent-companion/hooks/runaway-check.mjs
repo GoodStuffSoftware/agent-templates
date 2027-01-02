@@ -33,7 +33,7 @@ import { declaredHandoffPath } from './lib/handoff-final.mjs';
 import { handoffFileRow, HANDOFF_FILE_LOG } from './lib/handoff-file.mjs';
 import { noticeVariant } from './lib/subagent-context.mjs';
 import { readBrief } from './lib/brief-read.mjs';
-import { existingAutoHandoff } from './lib/auto-handoff.mjs';
+import { existingAutoHandoff, recordBanned } from './lib/auto-handoff.mjs';
 import { payloadDeliverable } from './lib/handoff-append.mjs';
 import {
   measureTranscript, runawayReasons, claimAgentOnce, queueNotice, resolveAgentTranscript, pruneRunawayState,
@@ -179,9 +179,11 @@ function handoffStopGuard(p, path) {
   if (!sig || typeof sig.ctx !== 'number' || sig.ctx < soft) return null;
   const ev = evidenceFor(p, path); // the same reading the lead's notice uses: a handed-off final message, or a handoff file the worker wrote, ends the guard
   if (namesHandoff(msg) && handoffReturnPath(msg, p.cwd, ev)) return null;
-  if (ev.written.size > 0 || !claimOnce(`handoff-end-block-${p.agent_id}`)) return null;
-  if (blockCanTakeEffect(path)) appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'end-block', soft));
+  if (ev.written.size > 0) return null;
   const brief = readBrief(path);
+  if (recordBanned(p, brief)) return null; // the brief forbids writing there: the final reply is the handoff
+  if (!claimOnce(`handoff-end-block-${p.agent_id}`)) return null;
+  if (blockCanTakeEffect(path)) appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'end-block', soft));
   const deliverable = payloadDeliverable(p, brief);
   return { decision: 'block', reason: endGuardText(noticeVariant(brief, p.agent_type), opt('subagent_auto_handoff', true) !== false ? existingAutoHandoff(p, brief) : null, deliverable) };
 }

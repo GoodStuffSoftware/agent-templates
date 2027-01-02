@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, appendFileSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
+import { initRepo, tempRepo } from './git-repo.mjs';
 import { telemetryDir } from '../hooks/lib/context.mjs';
 import { denyText, endGuardText, hardCheck, handoffExtra } from '../hooks/lib/handoff-limit.mjs';
 import { subagentNoticeText, HANDOFF_RETURN, HANDOFF_FIELDS } from '../hooks/lib/subagent-context.mjs';
@@ -36,6 +37,7 @@ const notice = (r) => String(r.json?.hookSpecificOutput?.additionalContext || ''
 // A worker at 118K that has been told (so the plugin wrote its record), then at 155K. `brief` names where outputs go.
 function worker(fx, briefOf, { agentType = 'ac-sonnet-high', pastHard = true, id = '1' } = {}) {
   const AGENT = `worker-stop-test-${id}`;
+  initRepo(fx.dir); // the worker's own tree
   const proj = join(fx.dir, 'projects', 'proj-s');
   const sub = join(proj, SID, 'subagents');
   mkdirSync(sub, { recursive: true });
@@ -335,7 +337,8 @@ test('the hold: every character of its text is as before, whatever the new argum
 test('the hold: what passes and what is refused is as before, even with a record and a deliverable known', () => {
   const find = { record: () => '/w/out/widget-zzzzqqqq-auto-handoff.md', deliverable: () => '/w/out/widget-detail.md', platform: 'linux' };
   const cfg = { on: true, held: true, hard: 150000 };
-  const check = (tool, input) => hardCheck({ tool_name: tool, tool_input: input, agent_type: 'ac-sonnet-high', agent_id: 'a1', session_id: 's' }, { ctx: 10 }, cfg, find);
+  const cwd = tempRepo();
+  const check = (tool, input) => hardCheck({ tool_name: tool, tool_input: input, cwd, agent_type: 'ac-sonnet-high', agent_id: 'a1', session_id: 's' }, { ctx: 10 }, cfg, find);
   // Passes, as before: git, and a handoff .md by Write, Edit, MultiEdit or Read.
   for (const [tool, input] of [['Bash', { command: 'git status' }], ['PowerShell', { command: 'git push' }], ['Write', { file_path: '/w/a-handoff.md' }], ['Read', { file_path: '/w/out/widget-zzzzqqqq-auto-handoff.md' }]]) {
     assert.equal(check(tool, input), null, `${tool} ${JSON.stringify(input)}`);
@@ -457,5 +460,18 @@ test('0.36.24 past the hard limit: a PowerShell command with curly quotes is den
     assert.match(reason(ps), /non-ASCII characters as quotes or spaces/);
     assert.equal(denied(w.call('Bash', { command: curly })), false);
     assert.equal(denied(w.call('PowerShell', { command: "git commit -m 'wip'" })), false);
+  } finally { fx.cleanup(); }
+});
+
+test('a shell edit of the ordered file is refused, naming the file and Write or Edit', () => {
+  const fx = makeFixture();
+  try {
+    const w = worker(fx, (dir) => `TYPE: bounded-feature\nROLE: writer\nRead ${dir}/Widget-setup-state.md first.\nAppend a "Stage B" section to ${dir}/Widget-setup-state.md.`);
+    const del = `${w.dir}/Widget-setup-state.md`;
+    const r = w.call('Bash', { command: `python -c "open('${del}','a').write('x')"` });
+    assert.equal(denied(r), true);
+    assert.ok(reason(r).includes(del), reason(r));
+    assert.match(reason(r), /Write or Edit works on it/);
+    assert.equal(denied(w.call('Edit', { file_path: del })), false);
   } finally { fx.cleanup(); }
 });
