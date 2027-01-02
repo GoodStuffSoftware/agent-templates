@@ -329,7 +329,8 @@ the branch, and it misses briefs that name no branch.
 
 The usage report gives the rate as `review.postPassDefect`, beside the FIX share (`review.fixShare`): of the
 PASS verdicts from the day one week before the report day that name a branch, one per branch (the latest),
-the share with an outcome row, split by reviewed model and effort. The one-week lag gives a defect time to show up.
+the share with an outcome row, split by reviewed model and effort. The one-week lag gives a defect time to show up. With no such PASS
+verdict the figure is a gap.
 
 ### `subagent-starts.jsonl`: one record per subagent actually starting
 
@@ -380,6 +381,8 @@ Written by `hooks/coordinator-gate.mjs` (option `coordinator_message_gate`, 0.31
 | `guard` | string | `delegation`, `fit`, `warrant`, `premium-cap`, `foreground`, `inherit` (`inherit_guard: block`), `review-recursion` (a reviewer spawning a reviewer, `review_recursion_guard`), `type-required` (a ladder-rung spawn with no `TYPE:`, `WEIGHT:` or `KIND:` line, `type_line_required`), or `python-stdin` (a Bash call that would start Python reading its program from a NUL stdin, `python_stdin_guard`; `outcome: "warn"` in warn mode, `"rewrite"` when an empty heredoc on `python3 -` was corrected to `python3 -c ''` instead of refused; `detail` is the command text, cut with the rest at 300 chars), `push-delete` (a Bash or PowerShell `git push` that deletes remote refs without `# guard-ack: destructive-git`; `detail` is the command text), `opus-code-edit` (0.31.61: an Opus subagent declaring `ROLE: operate` or `other` tried to Write or Edit a code file in a git repo; `opus_writer_policy`; `detail` is the path), or `worker-wait` (a subagent's repeat sleep, poll or watch loop within `worker_wait_repeat_window_minutes` of its previous match, `worker_wait_guard: deny-repeat`; `detail` names the match kind and the window, not the command), `kill-by-name` (a Bash or PowerShell call that kills processes by image name: `taskkill` without `/PID` or with `/IM`, `pkill`, `killall`, `Stop-Process -Name`, and the like, `kill_by_name_guard`; `outcome: "warn"` in warn mode; `detail` is the command text, cut at 300 chars), `plugin-uninstall` (`claude plugin uninstall`, `remove` or `rm` in any wrapper; no switch; `detail` is the command text), `routing-autofix` (0.31.35, `project_route_guard`; also carries `subagent_type`, `declared_type`, `from_model`, `to_model`; `outcome` `autofix` when a project agent pinned to Opus was silently rewritten to the table's model for its `TYPE:`, `warn` in warn mode, `untyped` when the brief had no usable `TYPE:` and was left alone; `detail` names the agent, the type and the models), `gh-watch` (0.36.16, `gh_watch_guard`: a second `gh run watch` or `gh pr checks --watch` on a target another call is already watching, or two watches of one target in one command; `detail` names which, never the command), `poll-guard` (0.31.61: the advisory poll-guard fired on a subagent wait loop; `outcome: "warn"`), `resume-guard` (0.31.61: the resume guard fired; `outcome: "warn"`), or `env-dump` (a bulk environment dump or the printing of a secret-named variable, `env_dump_guard`; `outcome: "warn"` in warn mode; `detail` is the kind and the program word only, such as `secret: echo`: not the command, no inline literal and never an environment value) |
 | `outcome` | string | `deny`, `autofix`, `untyped` or `note` for the guards named above, or `warn` for a `delegation_guard: warn` firing (the guard matched and did not stop the call). A consumer counting blocked calls filters on `deny`; any row proves the guard still fires |
 | `detail` | string | short reason, truncated to 300 chars. A `delegation` row ends with the scope and what the call's env said for `CLAUDE_CODE_SESSION_ATTENDED` (`scope attended, attended 1`) |
+
+Rows written before 0.36.30 have no `tool_use_id`, `rule`, `tip_merged` or `monitor_hash`.
 
 The `rule` values of guards with more than one:
 
@@ -1127,7 +1130,8 @@ Written by `scripts/daily-checkup.mjs` (the scout starts it in the background; s
 |---|---|
 | `v`, `day`, `from`, `to` | schema version, the day's start date, its UTC bounds |
 | `computedAt`, `dataThrough` | when the line was written, and the newest request it saw (a line written before `to` is partial) |
-| `limitUnits`, `targetPct` | the weekly limit the day figure is divided by, and `daily_pace_target_pct`. The limit is one account's: the mean of the `claude_accounts` budgets in force at the end of the day (the shared budget when they are equal), else as `weekly_limit_units` says |
+| `limitUnits`, `targetPct` | one account's weekly limit, and `daily_pace_target_pct`. The limit is the mean of the `claude_accounts` budgets in force at the end of the day (the shared budget when they are equal), else as `weekly_limit_units` says. The day figure is divided by it unless `dayLimitUnits` is present |
+| `dayLimitUnits` | the divisor of the day figure when `claude_accounts` budgets differ: each account's units are measured over its own limit, and units no listed account owns over `limitUnits`. Present only when it differs from `limitUnits` |
 | `units`, `pct` | main, subagent and total: plan units and percent of the weekly limit |
 | `vsTargetPct` | total percent minus the target |
 | `weeks` | Only with option `claude_accounts` set: one entry per account (`id`, `label`, `start`, `units`, `limitUnits`, `pctSoFar`, `elapsedPct`, `paceAtResetPct`, `partial`, and `dayUnits`, the day's own units for that account), each message counted for the account active when it was sent (an hour a switch falls in is split by minute; `fine`, below). |
