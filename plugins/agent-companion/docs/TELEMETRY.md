@@ -327,6 +327,10 @@ The decision register's `readSpawnRows()` reads this file once per evaluation an
 an upper bound, not a verdict-quality judgement: it also fires for a re-review after unrelated edits to
 the branch, and it misses briefs that name no branch.
 
+The usage report gives the rate as `review.postPassDefect`, beside the FIX share (`review.fixShare`): of the
+PASS verdicts naming a branch that were given 7 days before the report's day, the share with an outcome row,
+split by reviewed model and effort.
+
 ### `subagent-starts.jsonl`: one record per subagent actually starting
 
 | field | type | meaning |

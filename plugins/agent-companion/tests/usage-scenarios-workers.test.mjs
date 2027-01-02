@@ -111,7 +111,14 @@ function writeTelemetry(root) {
     { at: at('12:30'), session_id: 'sess-w2', tool_use_id: 'tu-5', caller_is_subagent: true, caller_tool_use_id: 'tu-1', declared_type: 'code-review', model: 'opus', review_verdict: 'PASS', guard_version: '0.31.18' },
     { at: at('13:00'), session_id: 'sess-w2', tool_use_id: 'tu-6', caller_is_subagent: true, declared_type: 'bounded-feature', model: 'haiku', guard_version: '0.31.18' },
   ]));
-  writeFileSync(join(dir, 'review-verdicts.jsonl'), jl([{ session_id: 'sess-w2', review_of_tool_use_id: 'tu-4', review_verdict: 'FIX' }]));
+  // PASS verdicts of the day a week before LAST (their 7-day window has closed): two name a branch, one of them defected later.
+  const weekBack = new Date(Date.parse(at('12:00')) - 7 * 86400000).toISOString();
+  const pass = (id, extra = {}) => ({ at: weekBack, session_id: 'sess-w0', review_of_tool_use_id: id, review_verdict: 'PASS', reviewed_branch: `feat/${id}`, reviewed_model: 'sonnet', reviewed_effort: 'medium', ...extra });
+  writeFileSync(join(dir, 'review-verdicts.jsonl'), jl([
+    { session_id: 'sess-w2', review_of_tool_use_id: 'tu-4', review_verdict: 'FIX' },
+    pass('old-1'), pass('old-2'), pass('old-3', { reviewed_branch: null }), pass('today', { at: at('12:00') }),
+  ]));
+  writeFileSync(join(dir, 'review-outcomes.jsonl'), jl([{ at: at('09:00'), session_id: 'sess-w0', review_of_tool_use_id: 'old-1', post_pass_defect: true }]));
   writeFileSync(join(dir, 'denials.jsonl'), jl([{ at: at('10:15'), session_id: 'sess-w1', outcome: 'deny', guard: 'fit' }]));
   writeFileSync(join(dir, 'struggle.jsonl'), jl([
     { ts: at('10:00'), session_id: 'sess-w1', flagged: true },
@@ -187,7 +194,7 @@ function snapshot(dir) {
 const WORKER_IDS = [
   'spawn.rungLadder', 'haiku.likeForLike', 'spawn.startupUnits', 'spawn.categoryMix', 'spawn.pollWaste', 'spawn.gateAt100k', 'spawn.outcomeByRung',
   'spawn.escalations', 'spawn.extraTurns', 'spawn.typeMix', 'spawn.fitOverShare', 'spawn.untypedShare', 'spawn.exploreShape', 'spawn.respawnRate',
-  'spawn.outputPerRequest', 'spawn.pinDeparture', 'spawn.simpleRuns', 'review.fixShare', 'review.size', 'spawn.declaredVsActual',
+  'spawn.outputPerRequest', 'spawn.pinDeparture', 'spawn.simpleRuns', 'review.fixShare', 'review.postPassDefect', 'review.size', 'spawn.declaredVsActual',
   'snag.precisionRecall', 'haiku.spawnsUnits', 'haiku.complianceLeak', 'plugin.versionEvents', 'routine.modelDrift', 'routine.costPerRun', 'routine.missedRuns',
 ];
 const ADAPTED = [
@@ -293,6 +300,9 @@ test('telemetry-backed metrics: pin departures, review verdicts, plugin versions
     near(v('spawn.pinDeparture'), (1 / 6) * 100, 'one of six rows carries the pin departure flag');
     near(v('review.fixShare'), 50, 'one FIX (folded from review-verdicts.jsonl) and one PASS');
     assert.equal(currentOf(res, 'review.fixShare').detail.byReviewerModel.opus.n, 2);
+    const post = currentOf(res, 'review.postPassDefect');
+    near(post.value, 50, 'one of the two week-old PASS verdicts that name a branch');
+    assert.deepEqual(post.detail.byReviewedWriter, { 'sonnet/medium': { defects: 1, n: 2 } });
     const ver = currentOf(res, 'plugin.versionEvents');
     assert.equal(ver.value, 2, 'two guard versions were first seen on the day');
     assert.deepEqual(ver.detail.firstSeen, ['0.31.17', '0.31.18']);
