@@ -23,6 +23,7 @@
 //   in hooks/lib/plan-allowance.mjs, like the allowance note and the session notice:
 //   Sonnet 1, Opus 1.36, Haiku 0.5, Fable 2.75 as shipped; a model that matches no
 //   family counts as Opus, as the study did. 100% = the weekly limit option (default: 100 x units per 1% in plan-weights.json, 2860 units).
+//   With claude_accounts budgets set, 100% on the all-account figures is one account's budget (accountsBudget).
 //
 // --- Incremental scan ------------------------------------------------------------
 //   state/daily-checkup.json holds a byte offset per transcript. A run reads only
@@ -62,7 +63,7 @@ import {
 } from './transcripts.mjs';
 import { planPriceSpecFor, planBaselineModel } from './pricing.mjs';
 import { weeklyLimitUnits, weeklyLimitAt, limitDisagreement, modelWeight } from '../../hooks/lib/plan-allowance.mjs';
-import { configuredAccounts, accountHistory, accountAt, weekStartAt } from '../../hooks/lib/account.mjs';
+import { configuredAccounts, accountHistory, accountAt, accountLimitAt, weekStartAt } from '../../hooks/lib/account.mjs';
 import {
   newFacts, addRequest, addPrompt, pruneFacts, operatorPromptText, toolKindsOf, buildFactsFile, SETTLE_MS,
 } from './usage/facts.mjs';
@@ -814,8 +815,17 @@ export function accountWeeks(state, endMs, accounts, history, limit) {
   return accountSplit(state, endMs, accounts, history, limit).weeks;
 }
 
+// The one weekly figure the all-account lines (the day, `week`, `unattributed`) divide by when claude_accounts gives budgets: the mean of
+// the budgets in force at t (weeklyLimitUnits, then limitChanges), which is the shared budget when they are equal. null: none configured.
+export function accountsBudget(accounts, t) {
+  const v = (accounts || []).map((a) => accountLimitAt(a, t, 0)).filter((x) => x > 0);
+  return v.length ? Math.round((v.reduce((s, x) => s + x, 0) / v.length) * 1e6) / 1e6 : null;
+}
+
 export function buildDayRecord(state, startMs, { limit = weeklyLimitUnits(), target = DEFAULT_PACE_PCT, computedAt = nowMs(), accounts = null, history = null, unread = null } = {}) {
   const endMs = startMs + DAY_MS;
+  // The budgets in force at the end of this day, so a plan change moves the figure from that day on.
+  limit = accountsBudget(accounts, endMs - 1) ?? limit;
   const day = sumHours(state, startMs, endMs);
   const total = day.m + day.s;
   const wStart = weekStartMs(endMs - 1);
@@ -893,8 +903,9 @@ export function checkupOptions() {
   const accounts = configuredAccounts();
   return {
     // One account (no claude_accounts): its limit by weeklyLimitAt (the option weekly_limit_units, else its fitted figure, else 100 x the shipped
-    // units per 1%). With the list set, the day total is across accounts and stays the option or the shipped figure; each account's week has its own.
-    limit: weeklyLimitAt(accounts.length ? { account: null, plan: null, accounts: [] } : { accounts }).limit,
+    // units per 1%). With the list set, the all-account figures use the accounts' budgets (accountsBudget); with no budget in the list, the
+    // option or the shipped figure.
+    limit: accountsBudget(accounts, nowMs()) ?? weeklyLimitAt(accounts.length ? { account: null, plan: null, accounts: [] } : { accounts }).limit,
     target: target > 0 ? target : DEFAULT_PACE_PCT,
     ...(accounts.length ? { accounts, history: accountHistory() } : {}), // option claude_accounts; unset = the single week above
   };

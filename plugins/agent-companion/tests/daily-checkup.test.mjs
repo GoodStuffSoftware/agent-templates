@@ -1062,3 +1062,42 @@ test('an unreadable history or ceiling log is named, and a history that cannot b
     void root;
   } finally { fx.cleanup(); }
 });
+
+// ---- the all-account figures use the configured budgets ----
+const budgets = (second = {}) => JSON.stringify([
+  { id: 'acct-fake-aaa', label: 'first', weekResetUtc: 'Fri 16:00', weeklyLimitUnits: 2350 },
+  { id: 'acct-fake-bbb', label: 'second', weekResetUtc: 'Wed 22:00', weeklyLimitUnits: 2350, ...second },
+]);
+const withBudgets = (json, fn) => {
+  const keys = ['CLAUDE_PLUGIN_OPTION_CLAUDE_ACCOUNTS', 'CLAUDE_PLUGIN_OPTION_WEEKLY_LIMIT_UNITS'];
+  const saved = keys.map((k) => process.env[k]);
+  delete process.env[keys[1]];
+  if (json === null) delete process.env[keys[0]]; else process.env[keys[0]] = json;
+  try { fn(); } finally { keys.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; }); }
+};
+const budgetState = () => ({ hours: { [T('2026-10-10T10:00:00Z') / 3600000]: [235, 0, 0, 0, 0] }, days: {}, scanFromMs: T('2026-10-01T00:00:00Z'), dataThroughMs: T('2026-10-11T07:00:00Z') });
+const budgetDay = (start = '2026-10-10T08:00:00Z') => {
+  const { limit, accounts } = checkupOptions();
+  return buildDayRecord(budgetState(), T(start), { limit, accounts, history: [] });
+};
+
+test('budgets: two accounts at 2350 each divide the all-account figures by 2350', () => withBudgets(budgets(), () => {
+  assert.equal(checkupOptions().limit, 2350);
+  const rec = budgetDay();
+  assert.deepEqual([rec.limitUnits, rec.week.pctSoFar, rec.pct.total, rec.unattributed.pct], [2350, 10, 10, 10]);
+}));
+
+test('budgets: a limit change inside the week applies from the day it is in force', () => withBudgets(
+  budgets({ limitChanges: [{ from: '2026-10-11T12:00:00Z', weeklyLimitUnits: 4700 }] }), () => {
+    assert.equal(budgetDay().limitUnits, 2350, 'the day that ends before the change');
+    const after = budgetDay('2026-10-11T08:00:00Z');
+    assert.equal(after.limitUnits, 3525, 'the mean of 2350 and 4700');
+    assert.equal(after.week.pctSoFar, 6.67);
+  },
+));
+
+test('budgets: no accounts configured keeps the single-account figure', () => withBudgets(null, () => {
+  assert.equal(checkupOptions().limit, weeklyLimitUnits());
+  const { limit } = checkupOptions();
+  assert.equal(buildDayRecord(budgetState(), T('2026-10-10T08:00:00Z'), { limit }).week.pctSoFar, 8.22);
+}));

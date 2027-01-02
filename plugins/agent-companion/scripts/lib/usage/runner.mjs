@@ -557,7 +557,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   ctx.unread.push(...histUnread);
   // The checkup's history record for the day is gone now but the stored day holds figures from it: they stay (and the limit they were divided by).
   const histGone = !hist && !!prior && (isObj(prior.week) || (Array.isArray(prior.weeks) && prior.weeks.length > 0));
-  const limit = hist && hist.dayLimitUnits > 0 ? hist.dayLimitUnits : histGone && prior.totals && prior.totals.limitUnits > 0 ? prior.totals.limitUnits : ctx.limit;
+  const limit = hist && hist.dayLimitUnits > 0 ? hist.dayLimitUnits : hist && hist.weeks && hist.limitUnits > 0 ? hist.limitUnits : histGone && prior.totals && prior.totals.limitUnits > 0 ? prior.totals.limitUnits : ctx.limit;
   const f = store.read(day).facts;
   const resolved = cfg.resolved;
 
@@ -584,7 +584,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   const totals = {
     units: r4(total), main: r4(main), subagent: r4(sub), limitUnits: limit,
     pctOfWeeklyLimit: limit > 0 ? r4((total / limit) * 100) : null,
-    ...(limit !== ctx.limit ? { perAccountLimits: true } : {}),
+    ...((hist && hist.dayLimitUnits > 0) || (histGone && prior.totals && prior.totals.perAccountLimits) ? { perAccountLimits: true } : {}),
     sessions: new Set((f.rows || []).map((r) => r.sid)).size,
     spawns: (f.spawns || []).length,
     shareEstimated: total > 0 ? r4((estimated / total) * 100) : 0,
