@@ -2825,7 +2825,7 @@ export function persistedHoldoutSettings() {
   return holdoutSettingsFrom((key) => scalarOrUndefined(settingsHomeValue(key)) ?? scalarOrUndefined(optionFromSettingsSource(key)?.value));
 }
 // What a holdout row records: the settings in force, the listed names the registry knows (no other text from the option), and
-// whether the saved configuration alone gives the same (false: an environment or project override).
+// whether the saved configuration alone gives the same (false: an environment or per-project setting differs).
 export function holdoutSettingsRecord() {
   const { rate, features } = holdoutSettings();
   const saved = persistedHoldoutSettings();

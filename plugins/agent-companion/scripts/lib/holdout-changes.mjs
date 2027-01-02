@@ -8,7 +8,7 @@ import { REGISTRY } from './feature-registry.mjs';
 export const FLIP_GROUP_MS = 10 * 60 * 1000; // flips this close together are one change, at the earliest
 
 // How far a row's settings reach: '*' = the saved configuration (every session it governs), or the row's project when the session
-// ran with other settings than the saved ones (an environment or project override; the row says persisted: false).
+// ran with other settings than the saved ones (an environment or per-project setting; the row says persisted: false).
 export const holdoutScope = (r) => (r.persisted === false ? `p:${r.project || ''}` : '*');
 
 const recorded = (r) => Number.isFinite(r.rate) && Array.isArray(r.features);
@@ -47,7 +47,7 @@ export function holdoutChanges(rows, now = null, registry = REGISTRY) {
   const saved = last.get('*');
   if (now && saved && key(now) !== key(saved)) add('*', saved._t + 1);
 
-  // Sign 3, walking back in time. A later override row of the same project that agrees with the old row explains it.
+  // Sign 3, walking back in time. A later per-project-setting row of the same project that agrees with the old row explains it.
   let nextSaved = null;
   const nextHere = new Map(); // project -> next row that recorded its settings
   const latest = new Map(); // the settings that contradict -> time of the last contradicted row
