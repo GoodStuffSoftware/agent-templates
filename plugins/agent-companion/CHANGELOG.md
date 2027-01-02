@@ -2,6 +2,12 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.31 — 2027-01-02
+
+### Fixed
+
+- **PowerShell commands can no longer slip a push past the guards.** A backslash or text joined to a quoted word no longer hides a push to main or a remote delete from a worker's git checks.
+
 ## 0.36.30 — 2027-01-02
 
 **Changed: agent-companion lets a stopped worker write the file you named, measures usage against your own account budgets, and records more of what its checks find.**

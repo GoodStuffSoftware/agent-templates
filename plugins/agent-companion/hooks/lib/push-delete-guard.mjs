@@ -22,6 +22,7 @@
 // --prune, --mirror, tags, main, master, the default and guard.mergeTarget, and any command that runs something before the
 // delete (a `cd <dir> &&` is fine) or pushes again after it. A missing ref, a git error or timeout, or any doubt keeps the
 // refusal.
+// For the PowerShell tool the command is read both as bash and as PowerShell, and a delete found by either reading counts.
 // poll-guard.mjs wires it. Fails open.
 
 import { existsSync, statSync } from 'node:fs';
@@ -96,11 +97,23 @@ function parsePush(w) {
   return { dirs, flag, positional };
 }
 
+const IEX = new Set(['iex', 'invoke-expression']);
+
+// In PowerShell `&` and `.` call the command that follows.
+const callWords = (words, shell) => {
+  let w = bareWords(words);
+  if (shell === 'powershell') while (w[0] === '.' || w[0] === '&') w = w.slice(1);
+  return w;
+};
+
 /** The deleting form in one segment's words ('empty-source :x' | '--delete' | ...), or null. */
-export function pushDeleteInWords(rawWords, depth = 0) {
-  const w = bareWords(rawWords);
+export function pushDeleteInWords(rawWords, depth = 0, shell = 'bash') {
+  const w = callWords(rawWords, shell);
   if (!w.length) return null;
   const cmd = base(w[0]);
+  if (shell === 'powershell' && IEX.has(cmd) && depth < 2) {
+    return pushDeleteHits(w.slice(1).filter((a) => !/^-c/i.test(a)).join(' '), depth + 1, shell);
+  }
   if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(cmd) && depth < 2) {
     const i = w.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a));
     return i >= 0 && w[i + 1] !== undefined ? pushDeleteHits(w[i + 1], depth + 1) : null;
@@ -114,13 +127,15 @@ export function pushDeleteInWords(rawWords, depth = 0) {
 }
 
 /** The first deleting push in a command line, or null. Never throws. */
-export function pushDeleteHits(command, depth = 0) {
+export function pushDeleteHits(command, depth = 0, shell = 'bash') {
   try {
     const s = String(command ?? '');
-    if (!/push/.test(s)) return null;
-    for (const seg of scanCommand(s).segments) {
-      const hit = pushDeleteInWords(wordsOf(seg.text), depth);
-      if (hit) return hit;
+    if (!/push/i.test(s)) return null;
+    for (const as of shell === 'powershell' ? ['bash', 'powershell'] : ['bash']) {
+      for (const seg of scanCommand(s, as).segments) {
+        const hit = pushDeleteInWords(wordsOf(seg.text, as), depth, as);
+        if (hit) return hit;
+      }
     }
     return null;
   } catch { return null; }
@@ -223,18 +238,39 @@ export function deletesOnlyMerged(command, cwd, { now = Date.now(), until = Date
 const TIP_MS = 2000;
 // A command that names another repository or moves the folder in a way that is not followed here gives null, not a wrong answer.
 const OTHER_REPO = /--(?:git-dir|work-tree)\b|\bGIT_(?:DIR|WORK_TREE)\s*=|(?:^|[\s;&|(])(?:pushd|popd|Push-Location|Pop-Location)\b/i;
-export function deletedTipMerged(command, cwd, { until = Date.now() + TIP_MS } = {}) {
+// PowerShell's location commands. One plain path after them is followed; anything else leaves the folder unknown (undefined).
+const PS_CD = new Set(['cd', 'chdir', 'sl', 'set-location', 'push-location', 'pushd']);
+const PS_LOST = new Set(['popd', 'pop-location', ...IEX]);
+function psTarget(args) {
+  const a = /^-(?:path|literalpath)$/i.test(args[0] ?? '') ? args.slice(1) : args;
+  const t = a.length === 1 ? a[0] : '';
+  return !t || /^[-+~]|[$`*?[\]]|^\\\\|^[^\\/]{2,}:/.test(t) ? undefined : t.replace(/\\/g, '/');
+}
+
+export function deletedTipMerged(command, cwd, { until = Date.now() + TIP_MS, shell = 'bash' } = {}) {
   try {
-    if (!cwd || OTHER_REPO.test(String(command))) return null;
-    const segments = scanCommand(String(command)).segments;
+    const ps = shell === 'powershell';
+    if (!cwd || (ps ? /--(?:git-dir|work-tree)\b|\bGIT_(?:DIR|WORK_TREE)\b/i : OTHER_REPO).test(String(command))) return null;
+    const segments = scanCommand(String(command), shell).segments;
     // With two deleting pushes one answer cannot stand for both.
-    if (segments.filter((s) => pushDeleteInWords(wordsOf(s.text))).length > 1) return null;
+    if (segments.filter((s) => pushDeleteInWords(wordsOf(s.text, shell), 0, shell)).length > 1) return null;
     let dir = cwd;
     for (const seg of segments) {
-      const w = bareWords(wordsOf(seg.text));
-      if (w[0] === 'cd') { if (!w[1] || /[$`]|^-$/.test(w[1])) return null; dir = resolve(dir, nativePath(unquote(w[1]))); continue; }
+      const words = wordsOf(seg.text, shell);
+      const w = callWords(words, shell);
+      if (ps && w.length) {
+        const cmd = base(w[0]);
+        if (PS_LOST.has(cmd) || words[0] === '.') return null; // a dot-sourced script can move too
+        if (PS_CD.has(cmd)) {
+          const to = psTarget(w.slice(1));
+          if (to === undefined) return null;
+          dir = resolve(dir, nativePath(to));
+          continue;
+        }
+      }
+      if (!ps && w[0] === 'cd') { if (!w[1] || /[$`]|^-$/.test(w[1])) return null; dir = resolve(dir, nativePath(unquote(w[1]))); continue; }
       const push = parsePush(w);
-      if (!push) { if (pushDeleteInWords(w)) return null; continue; } // a wrapped shell: not followed
+      if (!push) { if (pushDeleteInWords(w, 0, shell)) return null; continue; } // a wrapped shell: not followed
       const [remote, ...refs] = push.positional.filter((a) => !/[<>]/.test(a));
       const names = push.flag === '--delete' || push.flag === '-d' ? refs
         : refs.filter((r) => /^\+?:./.test(r)).map((r) => r.replace(/^\+?:/, ''));
@@ -279,11 +315,12 @@ function emptyVariableSource(command) {
 export function pushDeleteGuard(payload, { env = process.env, guardInstalled = commandGuardInstalled, now } = {}) {
   const command = payload?.tool_input?.command;
   if (typeof command !== 'string' || PUSH_DELETE_ACK.test(command)) return null;
-  const hit = pushDeleteHits(command) ?? emptyVariableSource(command);
+  const shell = payload?.tool_name === 'PowerShell' ? 'powershell' : 'bash';
+  const hit = pushDeleteHits(command, 0, shell) ?? emptyVariableSource(command);
   if (!hit) return null;
   if (CLEANUP_GRAMMAR.test(command.trim()) && guardInstalled(env)) return null;
   const until = Date.now() + SHARED_MS;
   if ((hit === '--delete' || hit === '-d') && deletesOnlyMerged(command, payload?.cwd, { now, until })) return null;
   const rule = hit.startsWith('empty-source from empty ') ? 'empty-variable-source' : hit.split(' ')[0];
-  return { kind: 'push-delete', message: PUSH_DELETE_MSG, mode: 'deny', detail: `${hit}: ${command}`, rule, tipMerged: deletedTipMerged(command, payload?.cwd, { until }) };
+  return { kind: 'push-delete', message: PUSH_DELETE_MSG, mode: 'deny', detail: `${hit}: ${command}`, rule, tipMerged: deletedTipMerged(command, payload?.cwd, { until, shell }) };
 }

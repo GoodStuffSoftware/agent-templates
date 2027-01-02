@@ -226,7 +226,36 @@ const HEREDOC = /^([\s\S]*?\s-m[ \t]+)"\$\(cat <<(['"])([A-Za-z_][A-Za-z0-9_]*)\
 // redirects, a lone &, $, backticks, ( ) { } (substitution, expansion, subshell, brace expansion), # (comment), a backslash that starts a word
 // or ends a line. Inside "..." no $, backtick or backslash; inside '...' anything. Each word keeps its quote kind ('single', 'double', or null
 // for bare or mixed) because a commit message must be one quoted literal.
-function scan(s) {
+// 0.36.31: in PowerShell a backslash is an ordinary character, and anything this cannot read as PowerShell would is refused: quoted text with
+// something attached (PowerShell ends the argument at the closing quote, or starts a comment), --%, a splatted @name, and a quoted argument
+// that Windows PowerShell 5.1 would hand to git as none or as more than one.
+const PS_ATTACHED = 'quoted text with something attached to it (PowerShell reads it as separate arguments or a comment); quote the whole argument';
+const PS_NATIVE = 'PowerShell would not pass this quoted text to git as one argument (it is empty, or holds " or a trailing backslash); reword it';
+
+// Would Windows PowerShell 5.1 pass `v` to a program as exactly one argument? It wraps `v` in quotes only when it has a blank outside
+// double quotes and escapes nothing, so the program's own parser can split it, or run it into what follows. Every reading of "" counts.
+function psOneArg(v) {
+  if (!v) return false; // dropped
+  let inq = false;
+  let wrap = false;
+  for (const c of v) { if (c === '"') inq = !inq; else if (!inq && /\s/.test(c)) wrap = true; }
+  const line = wrap ? `"${v}"` : v;
+  return [0, 1, 2].every((mode) => {
+    let q = false;
+    for (let i = 0; i < line.length; i += 1) {
+      let slashes = 0;
+      while (line[i] === '\\') { slashes += 1; i += 1; }
+      if (line[i] === '"') {
+        if (slashes % 2) continue; // a literal quote
+        if (q && line[i + 1] === '"' && mode < 2) { i += 1; if (mode === 1) q = false; } else q = !q;
+      } else if (!q && /[ \t\r\n]/.test(line[i] ?? '')) return false;
+    }
+    return !q;
+  });
+}
+
+function scan(s, shell = 'bash') {
+  const ps = shell === 'powershell';
   const segs = [];
   let words = [];
   let w = null;
@@ -236,7 +265,9 @@ function scan(s) {
     w.v += text;
     if (kind !== 'bare' || w.kinds[w.kinds.length - 1] !== 'bare') w.kinds.push(kind);
   };
+  let bad = null; // PowerShell: a bare word it reads differently
   const endWord = () => {
+    if (ps && w && w.kinds.every((k) => k === 'bare') && (w.v === '--%' || /^@[A-Za-z_?]/.test(w.v))) bad = `"${clip(w.v)}" (PowerShell stop-parsing or splatting) is not allowed`;
     if (w) words.push({ v: w.v, quoted: w.kinds.length === 1 && w.kinds[0] !== 'bare' ? w.kinds[0] : null });
     w = null;
   };
@@ -248,7 +279,16 @@ function scan(s) {
   for (let i = 0; i < s.length; i += 1) {
     const c = s[i];
     const n = s[i + 1];
-    if (c === "'") {
+    if (ps && (c === "'" || c === '"')) {
+      const j = s.indexOf(c, i + 1);
+      if (j < 0) return { why: 'unterminated quote' };
+      const t = s.slice(i + 1, j);
+      if (c === '"' && /[$`]/.test(t)) return { why: 'a "..." string with $ or a backtick (use single quotes)' };
+      if (w || !/^[ \t\r\n;&|]?$/.test(s[j + 1] ?? '')) return { why: PS_ATTACHED };
+      if (!psOneArg(t)) return { why: PS_NATIVE };
+      piece(c === "'" ? 'single' : 'double', t);
+      i = j;
+    } else if (c === "'") {
       const j = s.indexOf("'", i + 1);
       if (j < 0) return { why: 'unterminated quote' };
       piece('single', s.slice(i + 1, j));
@@ -267,14 +307,14 @@ function scan(s) {
     else if (c === '<' || c === '>') return { why: 'a redirect or heredoc outside the one allowed commit-message form' };
     else if (c === '`' || c === '$' || c === '(' || c === ')' || c === '{' || c === '}') return { why: `"${c}" (command substitution, expansion or subshell) is not allowed` };
     else if (c === '#' && !w) return { why: 'a comment is not allowed' };
-    else if (c === '\\') {
+    else if (c === '\\' && !ps) {
       if (!w || n === undefined || n === '\n' || n === '\r') return { why: 'a backslash escape is not allowed here' };
       piece('bare', c + n);
       i += 1;
     } else piece('bare', c);
   }
   endSeg();
-  return { segs };
+  return bad ? { why: bad } : { segs };
 }
 
 // The options each verb may carry, and nothing else (default-deny: git also accepts shortened long options, so a list of bad ones would leak).
@@ -463,7 +503,7 @@ export function gitCheck(command, shell = 'bash', cwd = null) {
     if (command.split('\n').filter((l) => l === h[3]).length !== 1) return 'the heredoc delimiter line must appear exactly once, as the closing line';
     s = `${h[1]}"x"`;
   }
-  const sc = scan(s);
+  const sc = scan(s, shell);
   if (!sc.segs) return sc.why;
   if (!sc.segs.length) return 'empty command';
   const scope = createScope(cwd);
