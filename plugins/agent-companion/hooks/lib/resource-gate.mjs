@@ -436,8 +436,12 @@ function psWords(text) {
   return out;
 }
 
-/** The unquoted words of a segment, redirections removed. */
-export function wordsOf(text, shell = 'bash') {
+/**
+ * The unquoted words of a segment, redirections removed. `exact` reads bash's backslashes as bash does (the push-delete
+ * guard): a backslash-newline is a line continuation, and inside "..." a backslash escapes only `\`, `"`, `$`, a backtick or
+ * a newline. Without it every backslash outside '...' is dropped, which the other guards rely on.
+ */
+export function wordsOf(text, shell = 'bash', { exact = false } = {}) {
   if (shell === 'powershell') return dropRedirects(psWords(text));
   const s = String(text);
   const out = [];
@@ -449,11 +453,13 @@ export function wordsOf(text, shell = 'bash') {
     const c = s[i];
     if (quote === "'") { if (c === "'") quote = ''; else w += c; continue; }
     if (quote === '"') {
-      if (c === '\\' && i + 1 < s.length) { w += s[i + 1]; i += 1; continue; }
+      if (exact && c === '\\' && s[i + 1] === '\n') { i += 1; continue; }
+      if (c === '\\' && i + 1 < s.length && (!exact || '\\"$`'.includes(s[i + 1]))) { w += s[i + 1]; i += 1; continue; }
       if (c === '"') quote = ''; else w += c;
       continue;
     }
     if (c === "'" || c === '"') { quote = c; has = true; continue; }
+    if (exact && c === '\\' && s[i + 1] === '\n') { i += 1; continue; }
     if (c === '\\' && i + 1 < s.length) { w += s[i + 1]; has = true; i += 1; continue; }
     if (/\s/.test(c)) { end(); continue; }
     w += c; has = true;

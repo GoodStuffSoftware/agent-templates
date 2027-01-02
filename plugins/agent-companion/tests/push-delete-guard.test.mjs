@@ -100,3 +100,65 @@ test('hook: an empty-source push is denied, an acked one and a normal one are no
   assert.notEqual(decisionOf(hook('git push origin :refs/heads/topic # guard-ack: destructive-git').json), 'deny');
   assert.notEqual(decisionOf(hook('git push origin HEAD:refs/heads/topic').json), 'deny');
 });
+
+const check = (denied, commands) => {
+  for (const c of commands) assert.equal(Boolean(guard(c)), denied, `${denied ? 'deny' : 'allow'}: ${JSON.stringify(c)}`);
+};
+
+test('guard: a command that runs git for you does not hide the delete', () => {
+  check(true, [
+    'timeout 60 git push origin --delete main',
+    'nice -n 10 git push origin :main',
+    "git branch -r --merged | sed 's#origin/##' | xargs -n1 git push origin --delete",
+    'timeout -s KILL 60 git push origin :main',
+    'env -i git push origin :main',
+    'command git push -d origin main',
+    'nohup git push origin :main',
+    'time -p git push origin :main',
+    'stdbuf -o L git push origin :main',
+    'ionice -c 3 git push origin :main',
+    'sudo -u git git push origin :main',
+    'timeout 60 env LANG=C nice -n 5 git push origin :main',
+    'timeout 60 bash -c "git push origin :main"',
+    'xargs -a /srv/u/names git push origin -d',
+    'xargs -I{} git push origin :{}',
+    'xargs -I % git push origin :refs/heads/%',
+  ]);
+  check(false, [
+    'timeout 60 git push origin HEAD:feat/x',
+    'nice -n 10 git push',
+    "timeout 60 git commit -m 'msg'",
+    'timeout 60 git status',
+    'timeout 60 git push --dry-run origin :main',
+    'xargs -n1 git push origin',
+    'git branch --list | xargs -n1 git log -1',
+    'git branch -r --merged | xargs -I{} echo git push origin --delete {}',
+    'command -v git',
+    'timeout 60 npm test',
+  ]);
+});
+
+test('guard: a backslash-newline joins the lines before the words are read', () => {
+  check(true, [
+    'git -C /srv/u/tree \\\n  push origin --delete main',
+    'git push origin \\\n:main',
+    'git \\\npush origin :main',
+    'git pu\\\nsh origin :main',
+    'git push origin --del\\\nete main',
+    'cd /srv/u/tree && \\\n  git push origin -d main',
+    'bash -c "git push \\\norigin :main"',
+    'timeout 60 \\\n  git push origin :main',
+    // a backslash at the end of a comment continues nothing
+    '# note \\\ngit push origin :main',
+  ]);
+  check(false, [
+    'git push \\\n  -u origin feat/x',
+    'git commit \\\n  -m "msg"',
+    'git -C /srv/u/tree \\\n  status',
+  ]);
+});
+
+test('guard: inside quotes a backslash before a letter stays, as bash keeps it', () => {
+  check(false, ['git "pus\\h" origin :main', "git 'pus\\h' origin :main"]);
+  check(true, ['git pus\\h origin :main', 'git push origin "\\\\" :main', 'bash -c "git pus\\h origin :main"']);
+});

@@ -41,7 +41,11 @@ export const PUSH_DELETE_ACK = /guard-ack:\s*destructive-git\b/;
 const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--exec-path']);
 const PUSH_VALUE_OPTS = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
 const CLEANUP_GRAMMAR = /^git +-C +[A-Za-z]:\/[A-Za-z0-9._/-]* +push +[A-Za-z0-9._-]+(?: +--delete(?: +[A-Za-z0-9._/-]+)+|(?: +:[A-Za-z0-9._/-]+)+)$/;
-const PREFIX_CMDS = new Set(['env', 'command', 'time', 'nohup', 'nice', 'sudo', 'exec']);
+// Commands that run the command given to them.
+const PREFIX_CMDS = new Set(['env', 'command', 'time', 'nohup', 'nice', 'sudo', 'exec', 'timeout', 'xargs', 'stdbuf', 'ionice']);
+// Where that command starts. `echo` and `printf` are here so that a printed preview of a delete is not read as one.
+const PREFIX_TARGETS = new Set(['git', 'bash', 'sh', 'zsh', 'dash', 'ksh', 'echo', 'printf']);
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELL_KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!']);
 
 export const PUSH_DELETE_MSG = 'Remote delete refused: this `git push` deletes refs on the remote (an empty-source refspec `:<ref>` or `+:<ref>`, --delete, -d, --prune or --mirror). '
@@ -57,9 +61,14 @@ const base = (w) => String(w).replace(/\\/g, '/').split('/').pop().replace(/\.ex
 function bareWords(rawWords) {
   let w = rawWords.slice();
   for (;;) {
-    while (w.length && (SHELL_KEYWORDS.has(w[0]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]))) w = w.slice(1);
-    if (w.length && PREFIX_CMDS.has(base(w[0]))) { w = w.slice(1); while (w.length && w[0].startsWith('-')) w = w.slice(1); continue; }
-    return w;
+    while (w.length && (SHELL_KEYWORDS.has(w[0]) || ASSIGNMENT.test(w[0]))) w = w.slice(1);
+    if (!w.length || !PREFIX_CMDS.has(base(w[0]))) return w;
+    // Their options take values (`timeout 60`, `nice -n 10`, `sudo -u bob`, `xargs -n 1`), so go to the command itself. A `git`
+    // followed by `git` is such a value (`sudo -u git git push`).
+    const at = w.findIndex((x, k) => k > 0 && !ASSIGNMENT.test(x) && PREFIX_TARGETS.has(base(x)) && (base(x) !== 'git' || base(w[k + 1] ?? '') !== 'git'));
+    if (at > 0) { w = w.slice(at); continue; }
+    w = w.slice(1);
+    while (w.length && w[0].startsWith('-')) w = w.slice(1);
   }
 }
 
@@ -136,10 +145,10 @@ export function pushDeleteInWords(rawWords, depth = 0, shell = 'bash') {
 const PS_QUOTE_CHARS = /['"\u2018-\u201E]/g;
 
 // Can the command hold a `push` at all? The text is looked at as the shell would join it: PowerShell drops backticks and quotes
-// (`pu`sh`), bash drops the backslash before a letter (`pus\h`).
+// (`pu`sh`), bash drops a backslash-newline and the backslash before a letter (`pus\h`).
 const mentionsPush = (s, shell) => (shell === 'powershell'
   ? /push/i.test(s.replace(/`/g, '').replace(PS_QUOTE_CHARS, ''))
-  : /push/.test(s.replace(/\\([A-Za-z])/g, '$1')));
+  : /push/.test(s.replace(/\\\n/g, '').replace(/\\([A-Za-z])/g, '$1')));
 
 /** The first deleting push in a command line, or null. Never throws. */
 export function pushDeleteHits(command, depth = 0, shell = 'bash') {
@@ -148,7 +157,7 @@ export function pushDeleteHits(command, depth = 0, shell = 'bash') {
     if (!mentionsPush(s, shell)) return null;
     for (const as of shell === 'powershell' ? ['bash', 'powershell'] : ['bash']) {
       for (const seg of scanCommand(s, as).segments) {
-        const hit = pushDeleteInWords(wordsOf(seg.text, as), depth, as);
+        const hit = pushDeleteInWords(wordsOf(seg.text, as, { exact: shell === 'bash' }), depth, as);
         if (hit) return hit;
       }
     }
@@ -332,11 +341,12 @@ export function deletedTipMerged(command, cwd, { until = Date.now() + TIP_MS, sh
     const ps = shell === 'powershell';
     if (!cwd || (ps ? /--(?:git-dir|work-tree)\b|\bGIT_(?:DIR|WORK_TREE)\b/i : OTHER_REPO).test(String(command))) return null;
     const segments = scanCommand(String(command), shell).segments;
+    const wordsIn = (s) => wordsOf(s.text, shell, { exact: !ps });
     // With two deleting pushes one answer cannot stand for both.
-    if (segments.filter((s) => pushDeleteInWords(wordsOf(s.text, shell), 0, shell)).length > 1) return null;
+    if (segments.filter((s) => pushDeleteInWords(wordsIn(s), 0, shell)).length > 1) return null;
     let dir = cwd;
     for (const seg of segments) {
-      const words = wordsOf(seg.text, shell);
+      const words = wordsIn(seg);
       const w = callWords(words, shell);
       if (ps && w.length) {
         const cmd = base(w[0]);
@@ -355,6 +365,7 @@ export function deletedTipMerged(command, cwd, { until = Date.now() + TIP_MS, sh
       const names = push.flag === '--delete' || push.flag === '-d' ? refs
         : refs.filter((r) => /^\+?:./.test(r)).map((r) => r.replace(/^\+?:/, ''));
       if (!push.flag && !names.length) continue;
+      if (words.some((x) => base(x) === 'xargs')) return null; // more names can come from its input
       if (push.flag === '--prune' || push.flag === '--mirror' || !names.length) return null;
       for (const d of push.dirs) { if (!d || /[$`]/.test(d)) return null; dir = resolve(dir, nativePath(unquote(d))); }
       if ([remote, ...names].some((a) => /[$`*]/.test(a))) return null;
