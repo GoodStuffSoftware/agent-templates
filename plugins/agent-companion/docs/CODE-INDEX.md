@@ -131,7 +131,7 @@ A worktree made after the build has no view of its own. Until 0.36.20 a search t
 | Bash `grep`, `rg` | `bash-tail.mjs`, step 1c | Silently rewrites the command to `code-index.mjs grep`, which prints exactly what grep would print, from the candidate files only, and checks each line against the real regex. See the limits below. It also adds `--agent-id <id>` to a `code-index.mjs search` or `outline` call, so the telemetry row names the worker that asked (see [TELEMETRY.md](TELEMETRY.md)). |
 | Read (subagents) | `read-cap.mjs` | With `code_index_read_narrow`: a Read with no range of a file over `read_cap_lines`, where the agent searched a symbol defined in that file in its last five searches, becomes a read of that symbol's lines plus three of context. The existing read-cap note names the range. |
 | Grep tool | `subagent-context.mjs` | A pattern shaped like a definition (one identifier, or a declaration keyword plus one) gets up to three index definitions as extra context. The Grep call itself is not changed. Skipped for a call the [search trial](#search-trial) counts. |
-| Grep, Bash, PowerShell (after) | `code-search-trial.mjs` | With `code_search_trial`: see [Search trial](#search-trial). |
+| Grep, Bash, PowerShell (after) | `code-search-trial.mjs` | With `code_search_trial`: see [Search trial](#search-trial). A failed Bash call reaches it through `bash-exit.mjs`. |
 | Edit, Write, MultiEdit, NotebookEdit (after) | `code-store.mjs` | Appends the path to the repo's dirty list and kicks a catch-up, at most once per 30 seconds per repo. Parsing never runs inside a hook. The first edit in a new worktree also asks for the folder's own view, once per 3 minutes (see [New worktrees](#new-worktrees)). |
 | Session end | `code-store.mjs` | With `transcript_store`: kicks `ingest --session <id>`. |
 | PR merged; branch landed | `pr-wait.mjs`, `git-brief.mjs` | Kicks `sweep --landed <branch>` so the branch's worktree views are dropped. |
@@ -149,7 +149,7 @@ A search counts when every alternative of its pattern is a plain code name (`nam
 - a Grep tool call, without `multiline`;
 - `grep`, `egrep` or `rg` in Bash or PowerShell that searches files, or filters another search or a file's contents (`rg x | grep y`, `cat f | grep y`).
 
-A grep that only filters a command's output (`npm test | grep FAIL`) does not count. Nor do inverted searches, searches outside the repo or in logs, background commands and heredocs. The half is chosen per search: the same agent searching the same names always gets the same side. Nothing is added when the index is stale or has no match. Rows: [TELEMETRY.md](TELEMETRY.md#code-search-trial-rows).
+A grep that only filters a command's output (`npm test | grep FAIL`) does not count. Nor do inverted searches, searches outside the repo or in logs, background commands and heredocs. The half is chosen per search: the same agent searching the same names always gets the same side. With several names, one the index knows is enough, and the added text lists only the names it found. Nothing is added when the index is stale or knows none of them. Rows: [TELEMETRY.md](TELEMETRY.md#code-search-trial-rows).
 
 ## Limits of the shell rewrite
 

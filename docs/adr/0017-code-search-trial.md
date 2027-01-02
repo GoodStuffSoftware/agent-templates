@@ -32,7 +32,18 @@ ADR 0011 holds hooks to a 30 ms target. A lookup can take longer, so this trial 
 - a lookup over 400 ms (soft cap) adds nothing;
 - every lookup row records the time spent (`added_ms`, `lookup_ms`).
 
-Measured times: measured at build, see [CHANGELOG](../../plugins/agent-companion/CHANGELOG.md).
+The trial's lookup skips the one `git grep` that `code-index.mjs search` can run for a declaring line: it is
+synchronous, can take up to 1.5 s, and the cap cannot stop it. On 50 names from this repo, 49 got an answer both with
+and without it, with the same text.
+
+Measured on one Windows machine, on this repo:
+
+| What | Median | p95 |
+|---|---|---|
+| Lookup, one name, in process (50 names) | 16 ms | 55 ms |
+| Whole hook, eligible search, in process (49 searches) | 27 ms | 85 ms |
+| Whole hook as its own node process, with node start (20 runs) | 168 ms | 218 ms |
+| Added to a Bash call with no search (picking the hook rows) | under 1 µs | under 1 µs |
 
 ## What is not covered
 
