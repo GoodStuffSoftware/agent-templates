@@ -123,6 +123,27 @@ T('control half: the same lookup, nothing added', async () => {
   assert.deepEqual([rows[0].arm, rows[0].would_serve, rows[0].served, rows[0].added_chars, rows[0].index_state], ['control', true, false, 0, 'fresh']);
 });
 
+T('exact_definition: true, false and null, in both halves', async () => {
+  const boom = { lookup: { search: () => { throw new Error('boom'); } } };
+  const gone = { lookup: { search: () => ({ ok: true, hits: [
+    { type: 'def', path: 'src/gone.js', start: 1, name: NAME, kind: 'function' },
+    { type: 'text', path: 'src/other.js', line: 1, snippet: `import { ${NAME} }` }] }) } };
+  for (const half of ['served', 'control']) {
+    const one = async (name, deps, tag) => (await run(grepCall(agentIn(half, [name], `ed-${tag}`), name), 'post', deps)).rows[0];
+    const got = async (name, deps, tag) => { const r = await one(name, deps, tag); return [r.arm, r.index_state, r.exact_definition]; };
+    assert.deepEqual(await got(NAME, {}, 'def'), [half, 'fresh', true]);
+    assert.deepEqual(await got('lookupTable', {}, 'text'), [half, 'fresh', false]); // a text match only
+    assert.deepEqual(await got('nothingCalledThis', {}, 'none'), [half, 'fresh', false]);
+    assert.deepEqual(await got(NAME, gone, 'gone'), [half, 'fresh', false]); // the definition's file is gone: dropped, so it does not count
+    assert.deepEqual(await got(NAME, boom, 'err'), [half, 'error', null]);
+  }
+  const logged = (await run(bashCall('ed-count', `grep -c ${NAME} src/users.js`))).rows[0];
+  assert.deepEqual([logged.in_comparison, logged.would_reason, logged.exact_definition], [false, 'count_only', null]);
+  // a failed call is logged only, but its lookup ran
+  const failed = (await run(bashCall('ed-failed', `grep -rn ${NAME} src`), 'failed', { failureDelivers: false })).rows[0];
+  assert.deepEqual([failed.in_comparison, failed.exact_definition], [false, true]);
+});
+
 T('several names: one the index knows is enough, and the text names only that one', async () => {
   const names = ['notHereAlpha', NAME, 'notHereGamma'];
   const { out, rows } = await run(grepCall(agentIn('served', names, 'abc'), names.join('|')));

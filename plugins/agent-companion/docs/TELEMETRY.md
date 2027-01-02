@@ -683,6 +683,7 @@ Written while `code_search_trial` and `code_index` are on: one row per search fo
 | `event` | `post`, or `failed` (a Bash call that exited non-zero) |
 | `tool`, `form`, `list`, `query`, `names` | what was searched; `query` is capped at 300 characters |
 | `names_matched` | the names the index knows; one is enough for an answer, and the added text lists only these |
+| `exact_definition` | `true` when a searched name equals (ignoring case) the name of a definition in a place of an unchanged file that the answer holds or would hold, `false` when the lookup ran and none did, `null` when no lookup ran or it did not finish |
 | `eligible`, `in_comparison` | whether the row counts |
 | `index_state`, `index_hits`, `index_paths`, `index_paths_total` | what the index found; up to 20 repo-relative paths |
 | `grep_paths`, `grep_paths_total` | what the search itself found, up to 20 paths |

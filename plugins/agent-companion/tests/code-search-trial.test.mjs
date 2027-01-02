@@ -172,6 +172,25 @@ test('answerText: at most 3 places a name and 600 characters; empty with nothing
   assert.ok(text.length <= 600 && text.length > 400, String(text.length));
 });
 
+test('answerText: every definition of every name comes before any text match, and the limit cuts text matches first', () => {
+  const dir = 'p/'.repeat(12);
+  const results = Array.from({ length: 5 }, (_, i) => ({ name: `name${i}`, places: [
+    { path: `${dir}def${i}.js`, line: 1, kind: 'function', def: true },
+    { path: `${dir}text${i}.js`, line: 2, kind: '' }, { path: `${dir}more${i}.js`, line: 3, kind: '' }] }));
+  const text = answerText(results);
+  assert.ok(text.length <= 600, String(text.length));
+  for (let i = 0; i < 5; i++) assert.ok(text.includes(`def${i}.js:1 (function)`), `def${i} is missing: ${text}`);
+  assert.ok(text.includes('text0.js:2') && !text.includes('more4.js'), `text matches are cut first: ${text}`);
+  assert.ok(text.lastIndexOf('def4.js') < text.indexOf('text0.js'), text);
+  // one name: its definition and its text match stay in one group
+  assert.equal(answerText([{ name: 'a', places: [{ path: 'd.js', line: 1, kind: '', def: true }, { path: 't.js', line: 2, kind: '' }] }]),
+    '[code-search] From the code index: a: d.js:1, t.js:2');
+  // a definition the limit cut is never traded for a shorter text match
+  const full = [{ name: 'a', places: [{ path: `${'x'.repeat(500)}.js`, line: 1, kind: '', def: true }, { path: 't.js', line: 2, kind: '' }] },
+    { name: 'b', places: [{ path: `${'y'.repeat(100)}.js`, line: 1, kind: '', def: true }] }];
+  assert.ok(!answerText(full).includes('t.js'), answerText(full));
+});
+
 test('grepPaths: files named by the search, repo relative', () => {
   const stdout = `src/a.js:3:x\n./src/b.js:x\n${join(elig, 'src', 'c.js')}:1:x\n12:no path\nplain words here\n/etc/hosts:1:x\n`;
   assert.deepEqual(grepPaths('Bash', { stdout }, { root: elig }), { paths: ['src/a.js', 'src/b.js', 'src/c.js'], total: 3 });
@@ -224,9 +243,17 @@ const T = (name, fn) => test(name, async (t) => { if (skipWhy) return t.skip(ski
 T('lookup: a fresh view answers with file and line, definitions first', async () => {
   const got = await lookup(repo, ['fetchUserRecord'], { deadlineMs: 20_000 });
   assert.equal(got.index_state, 'fresh', JSON.stringify(got));
-  assert.deepEqual(got.hits[0].places[0], { path: 'src/users.js', line: 1, kind: 'function' });
+  assert.deepEqual(got.hits[0].places[0], { path: 'src/users.js', line: 1, kind: 'function', def: true });
   assert.ok(got.paths.includes('src/users.js') && got.paths_total === got.paths.length);
   assert.match(answerText(got.hits), /^\[code-search\] From the code index: fetchUserRecord: src\/users\.js:1 \(function\)/);
+});
+
+T('lookup: a definition goes ahead of a text match that search() listed first; the name is compared ignoring case', async () => {
+  const search = () => ({ ok: true, hits: [
+    { type: 'text', path: 'src/other.js', line: 1, snippet: 'import { fetchUserRecord }' },
+    { type: 'def', path: 'src/users.js', start: 1, name: 'FetchUserRecord', kind: 'function' }] });
+  const got = await lookup(repo, ['fetchUserRecord'], { deadlineMs: 20_000, search });
+  assert.deepEqual(got.hits[0].places.map((p) => [p.path, !!p.def]), [['src/users.js', true], ['src/other.js', false]]);
 });
 
 T('lookup: no match for any name gives no hits and no text', async () => {
