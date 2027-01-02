@@ -277,10 +277,12 @@ export function shellHandoffCheck(command, { record = null, deliverable = null }
 //     DELIVERABLES heading, and
 //   - no word of that sentence marks it as an input (read, evidence, earlier, based on, under review, ...), and no other mention of the same
 //     file does either.
-// Exactly one such file: it is the deliverable. Two or none: null. A placeholder such as <task>-detail.md is not an absolute path, so never one.
+// Exactly one such file: it is the deliverable. Two: null. A placeholder such as <task>-detail.md is not an absolute path, so never one.
+// None: a direct order names it whatever its name ("Append a Stage B section to <path>", "update <path>"; DIRECT_CUES), even when the brief also
+// lists it as reading. So does "update the handoff file" for the one handoff file the brief says to carry on from. Both keep the other exclusions.
 const NAME = /(?:^|[^A-Za-z0-9])(?:detail|plan|review|findings|design)(?:[^A-Za-z0-9].*)?\.md$/i;
 const REPO_DOC = /^(?:readme|changelog|claude|agents|skill|decisions|backlog|todo|memory)\.md$/i;
-const ONLY_OUTPUT = [
+export const ONLY_OUTPUT = [
   /\b(?:only|one|single)\s+output(?:\s+file)?\s+is\s*:?\s*(?:(?:the|a)\s+(?:plan|review|detail|design)\s+file)?$/i, // "Your one output file is <path>"
   /\boutput\s+file\s+is\s*:?$/i,
   /\boutput\s+(?:exactly\s+)?one\s+file\s*[,:]?$/i, // "Output one file, <path>"
@@ -293,7 +295,7 @@ const LEAD = /^\s*(?:(?:\d{1,2}[.)]|[-*])\s+)?[\`"'*]*$/; // all that may stand 
 const ALIAS = /(?:^|[\s(,;])([A-Z][A-Za-z]{0,3})[ \t]*=[ \t]*[\`"']?((?:[A-Za-z]:[\\/]|\/)[^\s"'\`<>|*?()[\]{},;]+)/g; // "W = C:\x\y", then W\notes.md
 
 // Does the path at `at` open a line, or a list item, under an OUTPUT or DELIVERABLES heading?
-function underOutputHeading(text, at) {
+export function underOutputHeading(text, at) {
   const start = text.lastIndexOf('\n', at - 1) + 1;
   if (!LEAD.test(text.slice(start, at))) return false;
   const above = text.slice(Math.max(0, start - 4000), start).split('\n').slice(0, -1);
@@ -305,15 +307,15 @@ function underOutputHeading(text, at) {
   return false;
 }
 const PATH_G = /(?<![A-Za-z0-9_.~\\/-])(?:[A-Za-z]:[\\/]|\/)[^\s"'`<>|*?()[\]{},;]+/g;
-const INPUT_CUE = /\b(?:read|reads|reading|input|inputs|evidence|under review|to review|review of|build from|built from|based on|earlier|previous|prior|existing|reference|references|context|source|sources|see|per|from|given|attached|baseline|spec|follow|follows|following|according|implement|implements|implementing|using|use|uses|consult|check|compare|against|old|older|original|first)\b/i;
+export const INPUT_CUE = /\b(?:read|reads|reading|input|inputs|evidence|under review|to review|review of|build from|built from|based on|earlier|previous|prior|existing|reference|references|context|source|sources|see|per|from|given|attached|baseline|spec|follow|follows|following|according|implement|implements|implementing|using|use|uses|consult|check|compare|against|old|older|original|first)\b/i;
 // Words right after the path that make it an input: "<path> (the plan you work from)".
-const INPUT_AFTER = /^[^\n.!?]{0,60}?\b(?:(?:you|to)\s+(?:work|build|start|read|copy)\s+from|work(?:ing)?\s+from|is\s+(?:the|your)\s+input|your\s+input|for\s+reference|read\s+(?:it|this|that)\s+first)\b/i;
+export const INPUT_AFTER = /^[^\n.!?]{0,60}?\b(?:(?:you|to)\s+(?:work|build|start|read|copy)\s+from|work(?:ing)?\s+from|is\s+(?:the|your)\s+input|your\s+input|for\s+reference|read\s+(?:it|this|that)\s+first)\b/i;
 // Never a deliverable, whatever the brief says: commands, agents and hooks under .claude, and settings files.
 const FORBIDDEN = /[\\/]\.claude[\\/](?:commands|agents|hooks)[\\/]|[\\/]settings(?:\.local)?\.[A-Za-z0-9]+$/i;
-const NOT = /n't\b|\b(?:not|never)\b/i; // a negation in the sentence before the path: it is no instruction to write
-const NOT_AFTER = /^[\s()"'*]*(?:(?:is|are|was|were)\s+not\b|(?:isn|aren|wasn|weren)'t\b|not\s+(?:wanted|needed|required)\b|no need\b)/i; // "Write it to <path> is NOT wanted": a negation right after the path
+export const NOT = /n't\b|\b(?:not|never)\b/i; // a negation in the sentence before the path: it is no instruction to write
+export const NOT_AFTER = /^[\s()"'*]*(?:(?:is|are|was|were)\s+not\b|(?:isn|aren|wasn|weren)'t\b|not\s+(?:wanted|needed|required)\b|no need\b)/i; // "Write it to <path> is NOT wanted": a negation right after the path
 const NOUN = '(?:it|detail|details|detailed notes|plan|review|findings?|notes?|results?|report|output|analysis|answer|deliverable|write-?up|list)';
-const WRITE_CUES = [
+export const WRITE_CUES = [
   new RegExp(`\\b(?:write|writes|save|saves|put|puts|append|store|place)\\s+(?:(?:your|the|all|a|an|my|its|this|that|full|final|longer|detailed|short)\\s+)*${NOUN}(?:\\s+(?:file|document|doc))?(?:\\s+so far)?(?:\\s*,[^,]{0,40},)?\\s+(?:to|in|into|at)\\s*:?\\s*$`, 'i'),
   /\b(?:revise|rewrite)\s+the\s+(?:[\w-]+\s+){0,2}(?:design|plan|review)\s+in$/i, // "revise the design in <path>"
   new RegExp(`\\b${NOUN}\\s+(?:go|goes|belong|belongs)\\s+(?:to|in|into)\\s*:?\\s*$`, 'i'),
@@ -324,6 +326,16 @@ const WRITE_CUES = [
   /\b(?:output|deliverable|report)\s+(?:is|will be|=)\s+(?:the\s+)?(?:(?:plan|detail|review)\s+)?(?:file)?$/i,
   new RegExp(`\\b(?:write|save|put)\\b.*\\band\\s+(?:(?:the|your|a)\\s+)?${NOUN}\\s+(?:to|in|into|at)\\s*$`, 'i'), // "Write A to x and the plan to <path>"
 ];
+const ORDER = '(?:^\\s*(?:(?:\\d{1,2}[.)]|[-*>#])\\s*)*\\**\\s*|[:,(]\\s*|\\b(?:and|then|also|please|finally)\\s+|\\byou\\s+(?:(?:must|should|will|also|then)\\s+)?)';
+const WHAT = '(?:(?:a|an|the|your|my|its|this|that|all|one|short|new|final|full|detailed)\\s+)*(?:"[^"\\n]{1,40}"\\s+|[\\w-]{1,20}\\s+)?(?:section|entry|line|row|notes?|results?|findings?|report|summary|status|outcome|log|details?|it|answer|write-?up|list|table)(?:\\s+(?:file|document))?';
+// The imperative only: "the script writes its log to <path>" describes code, "append your results to <path>" orders the worker.
+const DIRECT_CUES = [
+  new RegExp(`${ORDER}(?:write|append|add|record|save|put)\\s+${WHAT}\\s+(?:to|in|into|at|under)\\s*:?(?:\\s*the)?(?:\\s*file)?$`, 'i'),
+  new RegExp(`${ORDER}(?:update|append\\s+to|write\\s+to)(?:\\s+the)?(?:\\s+file)?$`, 'i'),
+];
+const OTHER_WORKER = /\b(?:another|other|sibling|last)\s+(?:worker|agent|task|job|leg|session)\b/i;
+const HANDOFF_ORDER = new RegExp(`${ORDER}(?:update|append\\s+to)\\s+(?:the|your)\\s+hand-?off(?:\\s+file)?\\b`, 'i');
+const CARRY_ON = /\b(?:carry on|continue|resume|pick up)\b/i;
 const TRIM_TAIL = /[.:;!,)\]]+$/;
 const REL = /(?<![A-Za-z0-9_.~\\/<>-])(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]*[A-Za-z0-9_]\.md(?![A-Za-z0-9_])/g;
 const WHERE = /^\s*(?:in|into|under|inside|next to|beside|alongside)\s/i; // "REVIEW-a.md in that folder"
@@ -386,6 +398,8 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
     const label = declared && new RegExp(`^\\s*(?:[-*>]\\s*)*\\**\\s*${declared[1]}\\s+file\\s*\\**\\s*:$`, 'i');
     const writes = new Map(); // key -> { spelling, ids }
     const inputs = new Set();
+    const direct = new Map(); // key -> path the brief orders this worker to write
+    const carried = new Map(); // key -> handoff file the brief says to carry on from
     for (const m of [...text.matchAll(PATH_G), ...(opts ? text.matchAll(REL) : [])]) {
       let p = m[0].replace(TRIM_TAIL, '');
       const at = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
@@ -407,12 +421,22 @@ export function briefDeliverable(brief, platform = process.platform, opts = null
       const ids = rel ? [`name:${p.slice(p.lastIndexOf('/') + 1).split('\\').pop().toLowerCase()}`, key] : [key];
       const line = text.slice(text.lastIndexOf('\n', m.index - 1) + 1, m.index);
       const before = line.split(/[.!?;]\s+/).pop().replace(/[\s"'`(<[]+$/, '');
+      const base = full ? full.split(/[\\/]/).pop() : '';
+      if (key && !FORBIDDEN.test(full) && !REPO_DOC.test(base) && !NOT.test(before) && !NOT_AFTER.test(text.slice(end, end + 60))) {
+        const order = DIRECT_CUES.map((re) => re.exec(before)).find(Boolean);
+        if (order && !INPUT_CUE.test(order[0]) && !OTHER_WORKER.test(before)) direct.set(key, full);
+        if (/hand-?off/i.test(base) && CARRY_ON.test(text.slice(end, end + 300).split(/[.!?](?=\s)|\n/)[0])) carried.set(key, full);
+      }
       if (INPUT_CUE.test(before) || NOT.test(before) || NOT_AFTER.test(text.slice(end, end + 60)) || INPUT_AFTER.test(text.slice(end, end + 90))) ids.forEach((i) => i && inputs.add(i));
       else if (key && !writes.has(key) && !FORBIDDEN.test(full) && (ONLY_OUTPUT.some((re) => re.test(before))
         || (named && (WRITE_CUES.some((re) => re.test(before)) || label?.test(before) || underOutputHeading(text, m.index))))) writes.set(key, { full, ids });
     }
     const ok = [...writes.values()].filter((w) => !w.ids.some((i) => i && inputs.has(i)));
-    return ok.length === 1 ? ok[0].full : null;
+    if (ok.length) return ok.length === 1 ? ok[0].full : null;
+    const only = (m) => (m.size === 1 ? [...m.values()][0] : null);
+    if (direct.size) return only(direct);
+    const ordered = text.split(/\n|(?<=[.!?;])\s/).some((l) => HANDOFF_ORDER.test(l) && !NOT.test(l.slice(0, l.search(HANDOFF_ORDER) + 40)));
+    return ordered ? only(carried) : null;
   } catch { return null; }
 }
 
