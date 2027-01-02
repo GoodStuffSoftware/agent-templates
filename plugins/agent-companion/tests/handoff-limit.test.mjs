@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, appendFileSync, mkdirSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 import { tempRepo } from './git-repo.mjs';
 import { telemetryDir, stateDir } from '../hooks/lib/context.mjs';
@@ -820,4 +821,23 @@ test('gitCheck(command, powershell): tab, CR and LF still pass; the record and d
     const input = { file_path: rec, content: `caf${Q(0x00E9)} ${Q(0x2018)}x${Q(0x2019)}${Q(0x00A0)}`, new_string: `${Q(0x3000)}`, old_string: 'a' };
     assert.equal(refusal({ tool_name: name, tool_input: input }), null, name);
   }
+});
+
+const AUTO = { ...ON, CLAUDE_PLUGIN_OPTION_SUBAGENT_AUTO_HANDOFF: 'true' };
+test('a slow git: the refusal goes out without writing the record, inside the 5 s handler timeout', () => {
+  const fx = makeFixture();
+  try {
+    const { lead, agentFile } = layout(fx);
+    writeFileSync(agentFile, user('go') + turn('r1', 155000));
+    const preload = join(fx.dir, 'slow-git.mjs');
+    // Each git call takes 800 ms longer (the delay is in this test's preload, not in the code under test).
+    writeFileSync(preload, "import cp from 'node:child_process';\nimport { syncBuiltinESMExports } from 'node:module';\nconst real = cp.spawnSync;\ncp.spawnSync = (cmd, ...rest) => { if (cmd === 'git') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800); return real(cmd, ...rest); };\nsyncBuiltinESMExports();\n");
+    const slow = { ...AUTO, AC_GIT_SCOPE_TIMEOUT_MS: '3500', NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` };
+    const r = run(lead, 'Bash', { command: 'git push origin main' }, slow);
+    assert.equal(denied(r), true, r.stdout + r.stderr);
+    assert.doesNotMatch(reason(r), /The record is at/);
+    // with git answering at its usual speed the same call writes and names the record
+    const next = run(lead, 'Bash', { command: 'git push origin main' }, AUTO);
+    assert.match(reason(next), /The record is at/);
+  } finally { fx.cleanup(); }
 });

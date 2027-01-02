@@ -136,3 +136,21 @@ test('git that does not answer in time refuses the push', () => {
     process.env.AC_GIT_SCOPE_TIMEOUT_MS = saved;
   }
 });
+
+test('a cd that may be skipped leaves the command judged in every folder seen so far', () => {
+  const s = scene('main');
+  git(s.repo, 'worktree', 'add', '-q', '-b', 'feat/y', `${s.root}/wt`);
+  refuse(s.repo, PROTECTED, 'git status || cd ../wt && git push', 'git status || cd ../wt; git push', 'git status && cd ../wt; git push', 'git status || git log && cd ../wt && git push');
+  refuse(s.repo, OUTSIDE, 'git status || cd sub && git -C .. status');
+  pass(s.repo, 'cd ../wt && git push', 'cd sub && git -C .. status');
+});
+
+test('PowerShell cd: ~, a provider drive and wildcards are refused, quoted or not; bash ~ is refused', () => {
+  const s = scene();
+  refuse(s.repo, OUTSIDE, 'cd ~', 'cd ~/x', 'cd ~ && git status');
+  for (const c of ['cd ~', "cd '~'", 'cd "~/x"', "cd '~\\x'; git push", "cd '~/other'; git add -A", 'cd Temp:', "cd 'HKLM:\\x'", 'cd Env:', "cd 'sub*'", 'cd "s?b"', "cd 'a[1]'"]) {
+    assert.match(String(gitCheck(c, 'powershell', s.repo)), OUTSIDE, c);
+  }
+  for (const c of ["Set-Location '~'", "sl '~'", "chdir '~'", "pushd '~'"]) assert.match(String(gitCheck(c, 'powershell', s.repo)), /is not git/, c);
+  assert.equal(gitCheck(`cd '${s.repo}/sub'; git status`, 'powershell', s.repo), null);
+});

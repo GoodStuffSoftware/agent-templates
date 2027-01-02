@@ -77,7 +77,13 @@ export async function grepContext(p) {
     } finally { h.closeQuiet(db); }
   } catch { return ''; }
 }
+// The handler has one deadline: its row in handlers.json gives it 5 s, and a handler stopped there gives no verdict, so the call would run. A record
+// write costs up to 3 s (auto-handoff.mjs), so once this much of the deadline is gone the refusal goes out without writing one.
+const LOOKUP_SPENT_MS = 1500;
+
 if (IS_MAIN) try {
+  const started = Date.now();
+  const spent = () => Date.now() - started > LOOKUP_SPENT_MS;
   const p = readStdin();
   // Knowledge action triggers (lib/knowledge-hook.mjs, docs/KNOWLEDGE.md section B): runs for the lead too, so the lead's early exit is below it.
   const kd = await knowledgeBeforeTool(p);
@@ -139,15 +145,6 @@ if (IS_MAIN) try {
   // deny name it. Never throws; a failed write leaves the old notice wording.
   let briefText = null;
   const getBrief = () => { if (briefText === null) briefText = readBrief(path); return briefText; };
-  let autoPath = null;
-  try {
-    if (handoffOn && opt('subagent_auto_handoff', true) !== false && sig && (kinds.includes('size') || repeatNote)) {
-      if (kinds.includes('size') && claimOnce(`auto-handoff-${p.agent_id}`)) {
-        autoPath = writeAutoHandoff(p, { transcript: path, sig, threshold, hard: hcfg.hard, brief: getBrief() });
-      } else autoPath = existingAutoHandoff(p, getBrief());
-    }
-  } catch { /* advisory */ }
-
   // The worker's own record and the brief's one deliverable (0.36.23): worked out lazily and once, and only for a call the hard limit would refuse (hardCheck
   // asks), so a worker below the limit pays nothing. An error is no answer.
   const autoOn = opt('subagent_auto_handoff', true) !== false;
@@ -158,11 +155,21 @@ if (IS_MAIN) try {
 
   // The hard limit: past it, only the handoff itself goes through (lib/handoff-limit.mjs allowedAtHard), and what handoffExtra adds.
   const hard = hardCheck(p, sig, { ...hcfg, on: handoffOn }, { record: ownRecord, deliverable, platform: process.platform });
+  let autoPath = null;
+  try {
+    // A refused call writes the record below instead (once, not twice); under the release hold it is written here, if there is time.
+    if ((!hard || (hard.held && !spent())) && handoffOn && opt('subagent_auto_handoff', true) !== false && sig && (kinds.includes('size') || repeatNote)) {
+      if (kinds.includes('size') && claimOnce(`auto-handoff-${p.agent_id}`)) {
+        autoPath = writeAutoHandoff(p, { transcript: path, sig, threshold, hard: hcfg.hard, brief: getBrief() });
+      } else autoPath = existingAutoHandoff(p, getBrief());
+    }
+  } catch { /* advisory */ }
+
   if (hard) {
     let autoAtHard = null;
     let refreshed = false; // true only on the refusal where the plugin refreshed the record
     try { // once per agent: refresh the record (the worker's next-steps lines are kept), then name it in the reason
-      if (handoffOn && !hard.held && opt('subagent_auto_handoff', true) !== false && claimOnce(`auto-handoff-hard-${p.agent_id}`)) { autoAtHard = writeAutoHandoff(p, { transcript: path, sig, threshold, hard: hcfg.hard, brief: getBrief(), refresh: true }); refreshed = !!autoAtHard; }
+      if (handoffOn && !hard.held && !spent() && opt('subagent_auto_handoff', true) !== false && claimOnce(`auto-handoff-hard-${p.agent_id}`)) { autoAtHard = writeAutoHandoff(p, { transcript: path, sig, threshold, hard: hcfg.hard, brief: getBrief(), refresh: true }); refreshed = !!autoAtHard; }
       if (!autoAtHard && handoffOn && !hard.held && opt('subagent_auto_handoff', true) !== false) autoAtHard = existingAutoHandoff(p, getBrief());
     } catch { /* advisory */ }
     appendLog(HANDOFF_LOG, hard.row);

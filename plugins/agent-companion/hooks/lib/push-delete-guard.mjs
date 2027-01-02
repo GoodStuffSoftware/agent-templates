@@ -138,7 +138,8 @@ const NAME = '[A-Za-z0-9_][A-Za-z0-9._/-]*';
 const MERGED_DELETE = new RegExp(`^\\s*(?:cd +${DIR} *&& *)?git +(?:-C +${DIR} +)?push +(?:(?:-q|--quiet) +)*`
   + `(?:${REMOTE} +(?:--delete|-d)|(?:--delete|-d) +${REMOTE}) +(${NAME}(?: +${NAME})*)(?: +2>&1)?(?= *(?:$|[;|\\n]|&&))`);
 const GIT_MS = 1500;
-const DEADLINE_MS = 5000; // no call starts after this, so the last one ends inside the 10 s row timeout
+const DEADLINE_MS = 5000; // the merged-branch check's own budget
+const SHARED_MS = 7000; // the merged-branch check and the telemetry lookup together, inside the 10 s row timeout
 const FRESH_MS = 15 * 60 * 1000;
 
 // When this working tree last fetched (FETCH_HEAD), or 0.
@@ -156,14 +157,14 @@ function refUpdatedAt(git, dir, ref) {
   return m ? Number(m[1]) * 1000 : 0;
 }
 
-// Local git only: the hook must never reach the network.
-function gitRunner(deadlineMs = DEADLINE_MS) {
+// Local git only: the hook must never reach the network. No call runs past `until`.
+function gitRunner(until) {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' };
   for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE']) delete env[k];
-  const until = Date.now() + deadlineMs;
   return (cwd, args) => {
-    if (Date.now() > until) throw new Error('out of time');
-    return spawnSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true, timeout: GIT_MS, killSignal: 'SIGKILL' });
+    const left = until - Date.now();
+    if (left < 1) throw new Error('out of time');
+    return spawnSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true, timeout: Math.min(GIT_MS, Math.ceil(left)), killSignal: 'SIGKILL' });
   };
 }
 
@@ -171,7 +172,7 @@ const unquote = (p) => p.replace(/^(["'])(.*)\1$/, '$2');
 const nativePath = (p) => (process.platform === 'win32' ? p.replace(/^\/([a-z])(?=\/|$)/i, '$1:') : p);
 
 /** True only when the command is a delete of branches that are all merged into the remote's default branch. Never throws. */
-export function deletesOnlyMerged(command, cwd, { now = Date.now() } = {}) {
+export function deletesOnlyMerged(command, cwd, { now = Date.now(), until = Date.now() + DEADLINE_MS } = {}) {
   try {
     const m = MERGED_DELETE.exec(command);
     if (!m || !cwd || /\bpush\b/.test(command.slice(m[0].length))) return false;
@@ -179,7 +180,7 @@ export function deletesOnlyMerged(command, cwd, { now = Date.now() } = {}) {
     let dir = cwd;
     for (const d of [cdDir, cDir]) if (d) dir = resolve(dir, nativePath(unquote(d)));
     const remote = r1 ?? r2;
-    const git = gitRunner();
+    const git = gitRunner(Math.min(until, Date.now() + DEADLINE_MS));
     // The tracking refs must describe the remote pushed to, mapped the standard way.
     const fetchUrl = git(dir, ['remote', 'get-url', '--all', remote]);
     const pushUrl = git(dir, ['remote', 'get-url', '--push', '--all', remote]);
@@ -219,12 +220,17 @@ export function deletesOnlyMerged(command, cwd, { now = Date.now() } = {}) {
 // For a refused delete's telemetry row: were the deleted branches' tips already in the remote's default branch? true: every one
 // (the refusal cost nothing but a retry), false: at least one was not (commits would have been lost), null: not known. Read from
 // this clone's tracking refs as they are, no fetch and no freshness test. Never throws.
-const TIP_MS = 2000; // after deletesOnlyMerged's own deadline, and still inside the 10 s row timeout
-export function deletedTipMerged(command, cwd) {
+const TIP_MS = 2000;
+// A command that names another repository or moves the folder in a way that is not followed here gives null, not a wrong answer.
+const OTHER_REPO = /--(?:git-dir|work-tree)\b|\bGIT_(?:DIR|WORK_TREE)\s*=|(?:^|[\s;&|(])(?:pushd|popd|Push-Location|Pop-Location)\b/i;
+export function deletedTipMerged(command, cwd, { until = Date.now() + TIP_MS } = {}) {
   try {
-    if (!cwd) return null;
+    if (!cwd || OTHER_REPO.test(String(command))) return null;
+    const segments = scanCommand(String(command)).segments;
+    // With two deleting pushes one answer cannot stand for both.
+    if (segments.filter((s) => pushDeleteInWords(wordsOf(s.text))).length > 1) return null;
     let dir = cwd;
-    for (const seg of scanCommand(String(command)).segments) {
+    for (const seg of segments) {
       const w = bareWords(wordsOf(seg.text));
       if (w[0] === 'cd') { if (!w[1] || /[$`]|^-$/.test(w[1])) return null; dir = resolve(dir, nativePath(unquote(w[1]))); continue; }
       const push = parsePush(w);
@@ -236,7 +242,7 @@ export function deletedTipMerged(command, cwd) {
       if (push.flag === '--prune' || push.flag === '--mirror' || !names.length) return null;
       for (const d of push.dirs) { if (!d || /[$`]/.test(d)) return null; dir = resolve(dir, nativePath(unquote(d))); }
       if ([remote, ...names].some((a) => /[$`*]/.test(a))) return null;
-      const git = gitRunner(TIP_MS);
+      const git = gitRunner(Math.min(until, Date.now() + TIP_MS));
       const prefix = `refs/remotes/${remote}/`;
       const head = git(dir, ['symbolic-ref', '-q', `${prefix}HEAD`]);
       if (head.status !== 0) return null;
@@ -276,7 +282,8 @@ export function pushDeleteGuard(payload, { env = process.env, guardInstalled = c
   const hit = pushDeleteHits(command) ?? emptyVariableSource(command);
   if (!hit) return null;
   if (CLEANUP_GRAMMAR.test(command.trim()) && guardInstalled(env)) return null;
-  if ((hit === '--delete' || hit === '-d') && deletesOnlyMerged(command, payload?.cwd, { now })) return null;
+  const until = Date.now() + SHARED_MS;
+  if ((hit === '--delete' || hit === '-d') && deletesOnlyMerged(command, payload?.cwd, { now, until })) return null;
   const rule = hit.startsWith('empty-source from empty ') ? 'empty-variable-source' : hit.split(' ')[0];
-  return { kind: 'push-delete', message: PUSH_DELETE_MSG, mode: 'deny', detail: `${hit}: ${command}`, rule, tipMerged: deletedTipMerged(command, payload?.cwd) };
+  return { kind: 'push-delete', message: PUSH_DELETE_MSG, mode: 'deny', detail: `${hit}: ${command}`, rule, tipMerged: deletedTipMerged(command, payload?.cwd, { until }) };
 }

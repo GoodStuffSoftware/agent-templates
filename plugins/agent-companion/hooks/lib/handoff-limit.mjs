@@ -320,6 +320,11 @@ function enterAll(ctx, dirs, word) {
   return out.size && out.size <= 16 ? [...out] : null;
 }
 
+// PowerShell's cd reads `~`, a provider drive (`Temp:`, `HKLM:`) and wildcards even when quoted, so none of them is a plain folder name.
+function psSpecialTarget(t) {
+  return t[0] === '~' || /[*?[\]]/.test(t) || t.replace(/^[A-Za-z]:/, '').includes(':');
+}
+
 // `git add` and `git status`: a path that is absolute or holds `..` must still end up in the tree.
 function badPathspec(ctx, dirs, word) {
   const bare = word.quoted === null;
@@ -414,14 +419,20 @@ function unknownDirPush(ref) {
 
 function checkSegment(words, ctx) {
   const v = words.map((x) => x.v);
-  // After `a && ...` the next command runs where the chain got to; after ; or || it may run in any folder reached so far.
-  if (words.joined !== '&&') ctx.dirs = [...ctx.seen];
+  // After `a && ...` the next command runs where the chain got to; after ; or || it may run in any folder reached so far. Once a cd
+  // may have been skipped, every later command is judged in every folder seen, to the end of the command.
+  if (words.joined === ';') ctx.chainOr = false;
+  if (words.joined === '||') ctx.chainOr = true;
+  if (words.joined !== '&&' || ctx.skipped) ctx.dirs = [...ctx.seen];
   if (v[0] === 'cd') {
     if (v.length !== 2) return 'cd takes exactly one path';
+    if (ctx.shell === 'powershell' && psSpecialTarget(v[1])) return `cd ${clip(v[1])} is ${OUTSIDE}`;
     const next = enterAll(ctx, ctx.dirs, words[1]);
     if (!next) return `cd ${clip(v[1])} is ${OUTSIDE}`;
     ctx.dirs = next;
     for (const d of next) ctx.seen.add(d);
+    // Skipped: after `||`, inside an `||` branch, or in an `&&` chain that a later ; or newline ends.
+    if (ctx.chainOr || (words.joined === '&&' && words.endsLater)) ctx.skipped = true;
     return ctx.seen.size <= 16 ? null : 'too many cd commands';
   }
   if (v[0] !== 'git') return `"${clip(v[0])}" is not git`;
@@ -451,6 +462,7 @@ export function gitCheck(command, shell = 'bash', cwd = null) {
   if (!sc.segs.length) return 'empty command';
   const scope = createScope(cwd);
   const ctx = { scope, shell, dirs: scope.own ? [scope.own] : [], seen: new Set(scope.own ? [scope.own] : []) };
+  sc.segs.forEach((seg, k) => { seg.endsLater = sc.segs.slice(k + 1).some((x) => x.joined === ';'); });
   for (const seg of sc.segs) { const why = checkSegment(seg, ctx); if (why) return why; }
   return null;
 }

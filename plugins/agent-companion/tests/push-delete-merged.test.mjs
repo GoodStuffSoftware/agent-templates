@@ -162,6 +162,11 @@ test('tip_merged: true when every deleted tip is in the default branch, false wh
   ]) assert.equal(deletedTipMerged(c, work), want, c);
   assert.equal(deletedTipMerged('git push origin :merged', null), null, 'no cwd');
   assert.equal(deletedTipMerged('git push origin :merged', root), null, 'not a repository');
+  for (const c of [
+    'git push origin :merged && git push origin :unmerged', 'git --git-dir=/srv/u/other/.git push origin :merged',
+    'GIT_DIR=/srv/u/other/.git git push origin :merged', 'git --work-tree=/srv/u/other push origin :merged', 'pushd /srv/u; git push origin :merged',
+  ]) assert.equal(deletedTipMerged(c, work), null, c);
+  assert.equal(deletedTipMerged('git push origin :merged', work, { until: Date.now() - 1 }), null, 'no time left');
 });
 
 test('tip_merged is written on the refusal row', () => {
