@@ -2050,6 +2050,44 @@ test('0.31.84 verdicts: an operator ack or clear hold gives unknown; a later lea
   assert.equal(j.episodes.length, 3); assert.equal(j.episodesWithoutVerdict, 1);
 });
 
+test('outcomes: acted is only a flag a lead found real; dismissed, operator-answered and open are counted apart, and status shows the share', () => {
+  assert.deepEqual(S.outcomeCounts(), { flags: 0, acted: 0, dismissed: 0, answered: 0, open: 0, actedShare: null });
+  assert.doesNotMatch(W.status(T), /flags acted on/, 'no flags, no share line');
+  S.openFlag({ version: '1', flags: flag, at: T });
+  assert.equal(S.episodes()[0].outcome, 'open');
+  assert.ok(humanAck(T + 60e3));
+  assert.equal(S.episodes()[0].outcome, 'answered');
+  assert.equal(rowsOf('verdict')[0].outcome, 'answered');
+  assert.equal(S.recordVerdict({ verdict: 'real', cause: 'a real regression' }).ok, true);
+  assert.equal(rowsOf('verdict')[1].outcome, 'acted');
+  assert.equal(S.episodes()[0].outcome, 'acted');
+  S.clear({ at: T + HOUR });
+  S.openFlag({ version: '2', flags: [{ name: 'queue-denied', value: 9 }], at: T + 30 * HOUR });
+  assert.equal(S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + 31 * HOUR }).ok, true);
+  assert.equal(rowsOf('dismiss')[0].outcome, 'dismissed');
+  S.openFlag({ version: '3', flags: [{ name: 'worker-bash-fail', value: 9 }], at: T + 60 * HOUR });
+  assert.deepEqual(S.outcomeCounts(), { flags: 3, acted: 1, dismissed: 1, answered: 0, open: 1, actedShare: 0.333 });
+  assert.match(W.status(T + 61 * HOUR), /flags acted on 1 of 3 \(33%\): dismissed 1, answered 0, open 1/);
+  assert.deepEqual(JSON.parse(W.status(T + 61 * HOUR, { json: true })).outcomes, { flags: 3, acted: 1, dismissed: 1, answered: 0, open: 1, actedShare: 0.333 });
+});
+
+test('outcomes: a reopened dismissal is open again, and rows written before the field read the same', () => {
+  S.openFlag({ version: '1', flags: flag, at: T });
+  S.dismissFlag({ cause: 'miscount', reason: GOOD_REASON, at: T + 60e3 });
+  assert.ok(S.reopenFlag({ at: T + 2 * 60e3 }));
+  assert.equal(rowsOf('reopen')[0].outcome, 'open');
+  assert.equal(S.episodes()[0].outcome, 'open');
+  const old = [
+    { event: 'flag-open', episode: 'a' }, { event: 'verdict', episode: 'a', verdict: 'real', by: 'lead' },
+    { event: 'flag-open', episode: 'b' }, { event: 'dismiss', episode: 'b' },
+    { event: 'flag-open', episode: 'c' }, { event: 'verdict', episode: 'c', verdict: 'unknown', by: 'operator' },
+    { event: 'flag-open', episode: 'd' }, { event: 'verdict', episode: 'd', verdict: 'nonsense' },
+  ];
+  assert.deepEqual(S.episodes(old).map((e) => e.outcome), ['acted', 'dismissed', 'answered', 'open']);
+  assert.equal(S.outcomeOf(null), 'open');
+  assert.equal(S.outcomeOf(undefined), 'open');
+});
+
 test('0.31.84 an ack typed during a hold answers the flag as unknown (operator) and the hold stays; the tick keeps confirming a clear', () => {
   startHold();
   assert.ok(humanAck(T + 2 * HOUR));

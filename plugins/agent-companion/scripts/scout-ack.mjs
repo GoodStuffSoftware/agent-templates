@@ -6,7 +6,8 @@
 //   node scout-ack.mjs add <kind> --note "<text>" [--match "<detail text>"]
 //                          [--days N | --expires YYYY-MM-DD]
 //   node scout-ack.mjs remove <id>
-//   node scout-ack.mjs prompt-audited <set id>... | all     record that prompt texts were audited (see the prompt_audit_due signal)
+//   node scout-ack.mjs prompt-audited <set id>... | all [--found N] [--fixed N]
+//                          record that prompt texts were audited (see the prompt_audit_due signal), with the problems found and fixed
 //
 // An ack stops a signal counting as unacknowledged until it expires (default 14 days),
 // or until the signal changes materially (see scripts/lib/scout-handoff.mjs). `--match`
@@ -45,7 +46,7 @@ function positionals() {
 }
 function usage(msg) {
   if (msg) process.stderr.write(`scout-ack: ${msg}\n`);
-  process.stderr.write('usage: scout-ack.mjs show | list [--json] | add <kind> --note "<text>" [--match "<text>"] [--days N | --expires YYYY-MM-DD] | remove <id> | prompt-audited <set id>... | all\n');
+  process.stderr.write('usage: scout-ack.mjs show | list [--json] | add <kind> --note "<text>" [--match "<text>"] [--days N | --expires YYYY-MM-DD] | remove <id> | prompt-audited <set id>... | all [--found N] [--fixed N]\n');
   process.exit(2);
 }
 
@@ -132,8 +133,15 @@ if (cmd === 'prompt-audited') {
   if (!wanted.length) usage(`prompt-audited needs a set id (${known.join(', ')}) or "all"`);
   const bad = wanted.filter((id) => !known.includes(id));
   if (bad.length) usage(`unknown prompt text set: ${bad.join(', ')} (known: ${known.join(', ')})`);
-  recordAudit(wanted);
-  process.stdout.write(`recorded a prompt audit now for ${wanted.join(', ')}\n`);
+  const counts = {};
+  for (const name of ['found', 'fixed']) {
+    const raw = flag(name);
+    if (raw === undefined) continue;
+    if (!/^\d+$/.test(raw)) usage(`--${name} needs a whole number`);
+    counts[name] = Number(raw);
+  }
+  recordAudit(wanted, counts);
+  process.stdout.write(`recorded a prompt audit now for ${wanted.join(', ')} (found ${counts.found ?? 'not given'}, fixed ${counts.fixed ?? 'not given'})\n`);
   process.exit(0);
 }
 

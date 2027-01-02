@@ -25,12 +25,45 @@ test('a grant with no wait writes one row with every field', async () => {
     assert.deepEqual(rows[0], {
       ts: rows[0].ts, id: a.id, kind: 'run', label: 'first', project: 'proj-a', requested: { box: 4, pool: 1 }, ramMb: 2000,
       waitedMs: 0, waitedBy: {}, limiting: [], backfilled: false, overCapacity: false, held: { box: 0, ramMb: 0 },
+      overlapRuns: 0, freeRamMb: Math.round(w.free / (1024 * 1024)),
     });
     assert.equal(typeof rows[0].ts, 'number');
     const b = await w.acq({ box: 2, label: 'second' });
     assert.deepEqual(grantRows(w)[1].held, { box: 4, ramMb: 2000 }, 'held at grant time counts the first lease');
     a.release(); b.release();
   } finally { w.done(); }
+});
+
+test('overlapRuns counts the heavy runs and old-format locks already held, not pid-bound leases', async () => {
+  const w = makeWorld();
+  try {
+    const a = await w.acq({ box: 2, label: 'a' });
+    const bound = await w.acq({ box: 1, label: 'daemon', bindPid: 4242 });
+    const b = await w.acq({ box: 2, label: 'b' });
+    writeFileSync(join(w.legacy, 'slot-1.lock'), JSON.stringify({ pid: 4243, startedAt: w.t, worktree: 'wt-old' }));
+    const c = await w.acq({ box: 1, label: 'c' });
+    assert.deepEqual(grantRows(w).map((r) => [r.label, r.overlapRuns]), [['a', 0], ['daemon', 1], ['b', 1], ['c', 3]]);
+    a.release(); bound.release(); b.release(); c.release();
+  } finally { w.done(); }
+});
+
+test('freeRamMb is null when free memory cannot be read, and the grant still goes through', async () => {
+  for (const freemem of [() => { throw new Error('no read'); }, () => undefined, () => -1]) {
+    const w = makeWorld({ freemem });
+    try {
+      const a = await w.acq({ box: 1, label: 'blind' });
+      const [row] = grantRows(w);
+      assert.equal(row.freeRamMb, null);
+      assert.equal(row.overlapRuns, 0);
+      a.release();
+    } finally { w.done(); }
+  }
+});
+
+test('grant rows without overlapRuns and freeRamMb still summarise', () => {
+  const s = summarizeGrants([{ ts: 1, waitedMs: 10, waitedBy: { box: 10 }, limiting: ['box'] }, { ts: 2, waitedMs: 0, overlapRuns: null, freeRamMb: null }]);
+  assert.equal(s.count, 2);
+  assert.equal(s.waited, 1);
 });
 
 test('a wait is attributed to the resource that blocked it: 3 polls on a lane, then 2 on RAM', async () => {

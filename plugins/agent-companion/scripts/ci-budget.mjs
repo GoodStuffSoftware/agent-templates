@@ -1911,12 +1911,21 @@ function heldAtGrant(ctx, state) {
   return { box: totals(ctx, state).held, ramMb: state.leases.reduce((a, l) => a + num(l.ramMb), 0) };
 }
 
+// What the grant waited out or not: the heavy runs already running (`run` and `full` leases that are not pid-bound daemons, and
+// old-format locks) and the machine's free memory. A value that cannot be read is null.
+function harmAtGrant(ctx, state) {
+  let overlapRuns = null; let freeRamMb = null;
+  try { overlapRuns = state.leases.filter((l) => (l.kind === 'run' || l.kind === 'full') && !(l.boundPid > 0)).length + state.legacy.length; } catch { /* no ledger view */ }
+  try { const bytes = ctx.freemem(); if (Number.isFinite(bytes) && bytes >= 0) freeRamMb = Math.round(bytes / MB); } catch { /* no memory read */ }
+  return { overlapRuns, freeRamMb };
+}
+
 /**
  * One row in grants.jsonl per grant (docs/resource-queue.md): ts, id, kind, label, project, requested
  * ({box, <lane>: units}), ramMb, waitedMs, waitedBy ({resource: ms} while it waited), limiting (the resources
  * that blocked it at any point), backfilled (+ backfillKind blocked | safe-extra | lane-room | room | shadow | extra, shadowAt, see evaluateFit; expDurMs of the
  * request; blockedBy up to 3 ids that blocked it while it waited; agedHead when its cpu need was capped), overCapacity (+ overCap: what it went over), held ({box, ramMb}
- * before this grant). Never throws.
+ * before this grant), overlapRuns (heavy runs already running at the grant) and freeRamMb (free memory then). Never throws.
  */
 function recordGrant(ctx, lease, f) {
   try {
@@ -1929,6 +1938,7 @@ function recordGrant(ctx, lease, f) {
       ...(f.backfillKind ? { backfillKind: f.backfillKind } : {}), ...(f.shadowAt > 0 ? { shadowAt: Math.round(f.shadowAt) } : {}),
       ...(f.expDurMs > 0 ? { expDurMs: Math.round(f.expDurMs) } : {}), ...(f.blockedBy?.length ? { blockedBy: f.blockedBy.slice(0, 3) } : {}),
       ...(f.agedHead ? { agedHead: true } : {}), ...(f.overCap?.length ? { overCap: f.overCap } : {}), held: f.held ?? { box: 0, ramMb: 0 },
+      overlapRuns: f.overlapRuns ?? null, freeRamMb: f.freeRamMb ?? null,
     });
   } catch { /* a log failure never blocks the queue */ }
 }
@@ -1936,9 +1946,10 @@ function recordGrant(ctx, lease, f) {
 // ci-local's own queue (full and targeted leases): box is the only resource, so a wait is a box wait.
 function grantBoxLease(ctx, s, lo, extra = {}) {
   const held = heldAtGrant(ctx, s);
+  const harm = harmAtGrant(ctx, s);
   const lease = createLease(ctx, lo);
   const w = Math.max(0, lease.waitedMs ?? 0);
-  recordGrant(ctx, lease, { label: lo.label, box: lo.units, waitedMs: w, waitedBy: w > 0 ? { box: w } : {}, limiting: w > 0 ? ['box'] : [], held, ...extra });
+  recordGrant(ctx, lease, { label: lo.label, box: lo.units, waitedMs: w, waitedBy: w > 0 ? { box: w } : {}, limiting: w > 0 ? ['box'] : [], held, ...harm, ...extra });
   return lease;
 }
 
@@ -3365,6 +3376,7 @@ export async function acquireResources(opts = {}) {
     const alive = req.bindPid > 0 && ctx.isAlive(req.bindPid);
     if (req.bindPid > 0 && !alive) ctx.log(`resource-queue: the bound pid ${req.bindPid} is not running any more; the lease belongs to this process instead.`);
     const held = heldAtGrant(ctx, s);
+    const harm = harmAtGrant(ctx, s);
     const lease = createLease(ctx, {
       kind: 'run', units, label, waitedMs: ctx.now() - begin, resources: req.named, ramMb: req.ramMb, gpuMemMb: req.gpuMemMb, tid: id,
       limits: opts.limits ?? null, monitored: Boolean(opts.monitored), group: req.group, bindPid: alive ? req.bindPid : 0, ...mark,
@@ -3374,7 +3386,7 @@ export async function acquireResources(opts = {}) {
     accrue(ctx.now());
     recordGrant(ctx, lease, {
       label, box: units, named: req.named, ramMb: req.ramMb, waitedMs: ctx.now() - begin,
-      waitedBy: Object.fromEntries(Object.entries(waitedBy).map(([k, v]) => [k, Math.round(v)])), limiting: [...limited], held, expDurMs: req.expDurMs ?? 0, blockedBy: lastBlockedBy, ...extra,
+      waitedBy: Object.fromEntries(Object.entries(waitedBy).map(([k, v]) => [k, Math.round(v)])), limiting: [...limited], held, ...harm, expDurMs: req.expDurMs ?? 0, blockedBy: lastBlockedBy, ...extra,
     });
     return lease;
   };
