@@ -80,7 +80,6 @@ const SELF = fileURLToPath(import.meta.url);
 const IS_MAIN = (() => { try { return !!process.argv[1] && realpathSync(resolvePath(SELF)) === realpathSync(resolvePath(process.argv[1])); } catch { return false; } })();
 const CI_CLI = resolvePath(SELF, '..', '..', 'scripts', 'code-index.mjs').replace(/\\/g, '/');
 const CI_SHADOW_EVERY = 20;
-const CI_LOGS_CONFIG = /(^|[\\/])(logs?|\.env)([\\/]|$)|\.(log|json|ya?ml|toml|ini|cfg|conf|env|properties|lock)$/i;
 const CI_IDENT = /^[A-Za-z_][A-Za-z0-9_]{2,}$/;
 
 // Shadow check (plan section 2). One rewrite in CI_SHADOW_EVERY also runs the real grep, in a detached hidden copy of this script
@@ -129,7 +128,7 @@ export async function codeIndexRewrite(p, command, { random = Math.random } = {}
     if (!parsed.ok) return pass('parse');
     const comp = g.compileGrepPattern(parsed);
     if (comp.error) return pass('pattern');
-    if (parsed.operands.some((o) => CI_LOGS_CONFIG.test(o))) return pass('logs-config');
+    if (parsed.operands.some((o) => h.CI_LOGS_CONFIG.test(o))) return pass('logs-config');
     const root = h.findRoot(p.cwd || process.cwd());
     if (!root) return pass('no-repo');
     const r = await h.loadRepos();

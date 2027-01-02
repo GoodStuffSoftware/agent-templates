@@ -27,6 +27,9 @@ export function gateOn(...names) {
 /** <state>/state/code-index (not created here). */
 export function indexDir() { return join(stateDir(), 'code-index'); }
 
+/** A grep operand that names logs, env or config files: the index does not answer for those (bash-tail's grep rewrite and the code search trial). */
+export const CI_LOGS_CONFIG = /(^|[\\/])(logs?|\.env)([\\/]|$)|\.(log|json|ya?ml|toml|ini|cfg|conf|env|properties|lock)$/i;
+
 let _repos;
 /** repos.mjs (hashId, normPath, readHead, gitDirs), loaded once. */
 export async function loadRepos() { return (_repos ??= await import('../../scripts/lib/code-index/repos.mjs')); }
