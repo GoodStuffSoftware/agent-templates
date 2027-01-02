@@ -10,7 +10,9 @@
 //               subagent_context_notice_repeat_tokens (default 15000) while the context keeps growing
 //   hard limit  (option subagent_context_hard_tokens, default 150000)    a PreToolUse deny of everything except what a handoff
 //               needs: Write/Edit/Read of a .md file whose name contains "handoff", and Bash/PowerShell that is only git add,
-//               commit, push, status, diff or log with the options listed per verb below (cd to a path is allowed in front of them)
+//               commit, push, status, diff or log with the options listed per verb below (cd to a path is allowed in front of them).
+//               cd, git -C and the paths of add and status stay in the worker's own tree, and no push goes to main, master, the
+//               default branch or the merge target (lib/git-scope.mjs)
 //   switch      subagent_handoff_limits (default on); exemptions subagent_handoff_exempt_types (comma list, default empty)
 // Switch off, or an exempt agent type: the whole handoff mechanism (notice, repeats, deny) does nothing for that worker;
 // the compaction note is separate and unchanged. Any error: do nothing (the hook fails open).
@@ -26,6 +28,7 @@ import { opt, telemetryDir } from './context.mjs';
 import { isHandoffPath as isHandoffPathShared, bashHandoffNames, createEvidence, plannedHandoff, HANDOFF_PATH_MAX as HANDOFF_PATH_MAX_SHARED } from './handoff-final.mjs';
 import { readStamp, writeStamp, HANDOFF_RETURN, HANDOFF_FIELDS, kTokens, nameablePath, EDIT_RECORD, EDIT_RECORD_REFRESHED, deliverableNote } from './subagent-context.mjs';
 import { shellHandoffCheck, samePath } from './handoff-append.mjs';
+import { createScope } from './git-scope.mjs';
 
 export const HANDOFF_LOG = 'handoff-limit.jsonl';
 export const HANDOFF_SOFT_DEFAULT = 110000;
@@ -217,6 +220,7 @@ function scan(s) {
   const segs = [];
   let words = [];
   let w = null;
+  let joined = ';'; // how the next segment follows the one before it
   const piece = (kind, text) => {
     if (!w) w = { v: '', kinds: [] };
     w.v += text;
@@ -226,7 +230,11 @@ function scan(s) {
     if (w) words.push({ v: w.v, quoted: w.kinds.length === 1 && w.kinds[0] !== 'bare' ? w.kinds[0] : null });
     w = null;
   };
-  const endSeg = () => { endWord(); if (words.length) segs.push(words); words = []; };
+  const endSeg = (op = ';') => {
+    endWord();
+    if (words.length) { words.joined = joined; segs.push(words); joined = op; } else if (op !== ';') joined = op;
+    words = [];
+  };
   for (let i = 0; i < s.length; i += 1) {
     const c = s[i];
     const n = s[i + 1];
@@ -244,8 +252,8 @@ function scan(s) {
       i = j;
     } else if (c === ' ' || c === '\t') endWord();
     else if (c === ';' || c === '\n' || c === '\r') endSeg();
-    else if (c === '&') { if (n !== '&') return { why: 'background & is not allowed' }; endSeg(); i += 1; }
-    else if (c === '|') { if (n !== '|') return { why: 'a pipe is not allowed' }; endSeg(); i += 1; }
+    else if (c === '&') { if (n !== '&') return { why: 'background & is not allowed' }; endSeg('&&'); i += 1; }
+    else if (c === '|') { if (n !== '|') return { why: 'a pipe is not allowed' }; endSeg('||'); i += 1; }
     else if (c === '<' || c === '>') return { why: 'a redirect or heredoc outside the one allowed commit-message form' };
     else if (c === '`' || c === '$' || c === '(' || c === ')' || c === '{' || c === '}') return { why: `"${c}" (command substitution, expansion or subshell) is not allowed` };
     else if (c === '#' && !w) return { why: 'a comment is not allowed' };
@@ -281,10 +289,59 @@ function outsidePath(v) {
   return [v, v.replace(/\\/g, '')].some((x) => x.split(/[\\/]/).includes('..'));
 }
 
-function checkGit(v, words) {
+const OUTSIDE = 'outside your own repository and worktrees';
+
+// The ways the shell may read a path word (cd or git -C), or null when it cannot be told where it points: `~`, `-`, a glob, or
+// a PowerShell array. Bash drops the backslashes of a bare word.
+function readings(word, shell) {
+  const t = word.v;
+  const bare = word.quoted === null;
+  if (bare && (t[0] === '~' || /[*?[]/.test(t) || (shell === 'powershell' && t.includes(',')))) return null;
+  if (t[0] === '-') return null;
+  return bare && shell === 'bash' && t.includes('\\') ? [...new Set([t, t.replace(/\\(.)/g, '$1')])] : [t];
+}
+
+// Every folder `cd <word>` or `git -C <word>` can reach from `dirs`, or null when one of them may be outside the tree.
+function enterAll(ctx, dirs, word) {
+  const spellings = readings(word, ctx.shell);
+  if (!spellings) return null;
+  const out = new Set();
+  for (const d of dirs) {
+    for (const p of spellings) {
+      const found = ctx.scope.enter(d, p);
+      if (!found) return null;
+      for (const f of found) out.add(f);
+    }
+  }
+  return out.size && out.size <= 16 ? [...out] : null;
+}
+
+// `git add` and `git status`: a path that is absolute or holds `..` must still end up in the tree.
+function badPathspec(ctx, dirs, word) {
+  const bare = word.quoted === null;
+  if (bare && word.v[0] === '~') return true;
+  const parts = bare && ctx.shell === 'powershell' ? word.v.split(',') : [word.v];
+  return parts.some((part) => {
+    const spellings = bare && ctx.shell === 'bash' ? [part, part.replace(/\\(.)/g, '$1')] : [part];
+    return spellings.some((t) => {
+      if (bare && t.split(/[\\/]/).some((x) => x[0] === '.' && /[*?[]/.test(x))) return true; // .* can match ..
+      if (!outsidePath(t)) return false;
+      if (t[0] === ':') return true; // pathspec magic with ..
+      return !dirs.length || !dirs.every((d) => ctx.scope.pathInside(d, t));
+    });
+  });
+}
+
+function checkGit(v, words, ctx) {
   let i = 1;
+  let dirs = ctx.dirs;
   while (i < v.length) {
-    if (v[i] === '-C') { if (v[i + 1] === undefined) return 'git -C needs a path'; i += 2; } else if (v[i] === '--no-pager') i += 1; else break;
+    if (v[i] === '-C') {
+      if (v[i + 1] === undefined) return 'git -C needs a path';
+      dirs = enterAll(ctx, dirs, words[i + 1]);
+      if (!dirs) return `git -C ${clip(v[i + 1])} is ${OUTSIDE}`;
+      i += 2;
+    } else if (v[i] === '--no-pager') i += 1; else break;
   }
   const verb = v[i];
   if (!FLAGS[verb]) return verb === undefined ? 'git with no command' : `git ${clip(verb)} is not allowed (only git add, commit, push, status, diff, log; no -c, --git-dir or other global option)`;
@@ -320,6 +377,10 @@ function checkGit(v, words) {
     }
     pos.push(t);
   }
+  if (verb === 'add' || verb === 'status') {
+    const bad = args.find((w) => pos.includes(w.v) && badPathspec(ctx, dirs, w));
+    if (bad) return `git ${verb} ${clip(bad.v)}: the path is ${OUTSIDE}`;
+  }
   if (verb === 'commit') {
     if (!msg) return "git commit needs -m '<message>' (or -F <handoff file>)";
     if (pos.length) return 'git commit takes no paths here (git add them first)';
@@ -331,26 +392,47 @@ function checkGit(v, words) {
     if (ref !== undefined && ref !== 'HEAD' && !BRANCH.test(ref) && !(ref.startsWith('HEAD:') && BRANCH.test(ref.slice(5)))) {
       return `git push ref "${clip(ref)}" must be a branch name, HEAD or HEAD:<branch> (no + and no leading :)`;
     }
+    for (const d of dirs.length ? dirs : [null]) {
+      const why = d === null ? unknownDirPush(ref) : ctx.scope.push(d, pos[0], ref);
+      if (why) return why;
+    }
   }
   if ((verb === 'diff' || verb === 'log') && pos.some(outsidePath)) return `git ${verb}: no absolute path and no .. in a path or ref`;
   return null;
 }
 
-function checkSegment(words) {
-  const v = words.map((x) => x.v);
-  if (v[0] === 'cd') return v.length === 2 ? null : 'cd takes exactly one path';
-  if (v[0] !== 'git') return `"${clip(v[0])}" is not git`;
-  return checkGit(v, words);
+// With no working folder in the payload only a named branch other than main or master can be judged.
+function unknownDirPush(ref) {
+  const dst = ref && ref.startsWith('HEAD:') ? ref.slice(5) : ref;
+  if (dst === undefined || dst === 'HEAD') return 'the current branch cannot be read; name the branch: git push <remote> <branch>';
+  return /^(?:(?:refs\/)?heads\/)?(?:main|master|head)$/i.test(dst) ? `git push to ${clip(dst)} is not allowed; push your own branch` : null;
 }
 
-// null when the whole command is plain git add, commit, push, status, diff or log (a leading `cd <path>` is a no-op and passes), joined by &&, ||, ; or
+function checkSegment(words, ctx) {
+  const v = words.map((x) => x.v);
+  // After `a && ...` the next command runs where the chain got to; after ; or || it may run in any folder reached so far.
+  if (words.joined !== '&&') ctx.dirs = [...ctx.seen];
+  if (v[0] === 'cd') {
+    if (v.length !== 2) return 'cd takes exactly one path';
+    const next = enterAll(ctx, ctx.dirs, words[1]);
+    if (!next) return `cd ${clip(v[1])} is ${OUTSIDE}`;
+    ctx.dirs = next;
+    for (const d of next) ctx.seen.add(d);
+    return ctx.seen.size <= 16 ? null : 'too many cd commands';
+  }
+  if (v[0] !== 'git') return `"${clip(v[0])}" is not git`;
+  return checkGit(v, words, ctx);
+}
+
+// null when the whole command is plain git add, commit, push, status, diff or log (with `cd <path>` in front), joined by &&, ||, ; or
 // newlines, with only the options allowed per verb (FLAGS above); otherwise the reason it was refused. Any pipe, redirect, background &, command
 // substitution or backtick is refused; a commit message is one quoted literal, a quoted-delimiter heredoc in the one anchored shape, or -F <handoff .md>.
 // 0.36.24: `shell` is 'powershell' for the PowerShell tool. Windows PowerShell 5.1 ends a string at the curly quotes U+2018 to U+201E and splits
 // an argument at U+00A0, U+0085, U+1680, U+2000-200A, U+2028, U+2029, U+202F, U+205F and U+3000, which scan() (ASCII only) cannot see, so a PowerShell
 // command with any character outside printable ASCII, tab, CR and LF is refused. Bash is unchanged.
 export const PS_NON_ASCII = /[^\x20-\x7E\t\r\n]/;
-export function gitCheck(command, shell = 'bash') {
+// 0.36.30: `cwd` is the worker's working folder (the payload's). cd and git -C must stay in its tree, and pushes are judged there.
+export function gitCheck(command, shell = 'bash', cwd = null) {
   if (typeof command !== 'string' || !command.trim()) return 'empty command';
   if (command.length > 20000) return 'the command is too long';
   if (shell === 'powershell' && PS_NON_ASCII.test(command)) return 'PowerShell reads some non-ASCII characters as quotes or spaces. Use plain ASCII, run it in Bash, or write the text into your record or deliverable with Write or Edit.';
@@ -363,17 +445,19 @@ export function gitCheck(command, shell = 'bash') {
   const sc = scan(s);
   if (!sc.segs) return sc.why;
   if (!sc.segs.length) return 'empty command';
-  for (const seg of sc.segs) { const why = checkSegment(seg); if (why) return why; }
+  const scope = createScope(cwd);
+  const ctx = { scope, shell, dirs: scope.own ? [scope.own] : [], seen: new Set(scope.own ? [scope.own] : []) };
+  for (const seg of sc.segs) { const why = checkSegment(seg, ctx); if (why) return why; }
   return null;
 }
-export const gitOnly = (command) => gitCheck(command) === null;
+export const gitOnly = (command, cwd = null) => gitCheck(command, 'bash', cwd) === null;
 
 // Why a call would be refused past the hard limit: null when it passes, else a string (for Bash and PowerShell the specific reason).
 export function refusal(p) {
   const name = String((p && p.tool_name) || '');
   const input = (p && p.tool_input && typeof p.tool_input === 'object') ? p.tool_input : {};
   if (name === 'Write' || name === 'Edit' || name === 'MultiEdit' || name === 'Read') return isHandoffPath(input.file_path) ? null : 'not a handoff .md file';
-  if (name === 'Bash' || name === 'PowerShell') return gitCheck(input.command, name === 'PowerShell' ? 'powershell' : 'bash');
+  if (name === 'Bash' || name === 'PowerShell') return gitCheck(input.command, name === 'PowerShell' ? 'powershell' : 'bash', p.cwd);
   return 'not allowed';
 }
 export const allowedAtHard = (p) => refusal(p) === null;
