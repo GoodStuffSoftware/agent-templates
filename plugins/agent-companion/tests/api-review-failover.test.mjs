@@ -87,6 +87,12 @@ test('main API credit error: the runner fails over to the overflow org and the r
     assert.equal(row.target_tried, PRIMARY);
     assert.equal(row.target_used, 'ov');
     assert.equal(row.failover_reason, 'credit');
+    const text = readFileSync(join(r.fx.stateDir, 'telemetry', 'api-reviews.jsonl'), 'utf8');
+    const priced = text.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    assert.equal(priced.length, 1);
+    assert.equal(priced[0].target_tried, PRIMARY);
+    assert.equal(priced[0].target_used, 'ov');
+    assert.ok(!text.includes(K0) && !text.includes(KO), 'target names only, never a key');
   } finally { r.fx.cleanup(); }
 });
 

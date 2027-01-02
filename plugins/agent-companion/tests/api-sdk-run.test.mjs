@@ -684,6 +684,8 @@ test('api-review: a stubbed run writes one api-reviews row (0.35.0)', async () =
     assert.equal(rows.length, 1);
     assert.equal(rows[0].session_id, 'sess-ar');
     assert.equal(rows[0].route, 'api');
+    assert.equal(rows[0].target_tried, 'primary');
+    assert.equal(rows[0].target_used, 'primary');
     assert.equal(rows[0].risk, 'mid');
     assert.equal(typeof rows[0].model, 'string');
     assert.equal(typeof rows[0].usd, 'number');
