@@ -7,7 +7,7 @@ import { makeFixture, runScript } from './helpers.mjs'; // sandboxes state paths
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, existsSync, utimesSync,
+  mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, existsSync, utimesSync, appendFileSync,
 } from 'node:fs';
 import { join, relative, dirname } from 'node:path';
 import { userInfo } from 'node:os';
@@ -513,4 +513,23 @@ test('the 6b library files make no model call, start no process, never wait, wri
   for (const rel of ['scripts/lib/usage/metrics/workers.mjs', 'scripts/lib/usage/metrics/routine.mjs']) {
     assert.ok(!/node:fs|node:os|node:path/.test(readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')), `${rel} is pure`);
   }
+});
+
+test('review.postPassDefect counts one PASS per branch: two PASSes and then a FIX are one defected branch', () => {
+  const fx = makeFixture();
+  try {
+    const root = fx.stateDir;
+    seed(root, fx);
+    writeTelemetry(root);
+    const dir = join(root, 'telemetry');
+    const first = Date.parse(`${LAST}T12:00:00.000Z`) - 7 * 86400000;
+    const pass = (id, ms) => ({ at: new Date(ms).toISOString(), session_id: 'sess-w0', review_of_tool_use_id: id, review_verdict: 'PASS', reviewed_branch: 'feat/twice', reviewed_model: 'sonnet', reviewed_effort: 'medium' });
+    appendFileSync(join(dir, 'review-verdicts.jsonl'), jl([pass('re-1', first), pass('re-2', first + 3600000)]));
+    // recordPostPassDefect marks the latest PASS on the branch only
+    appendFileSync(join(dir, 'review-outcomes.jsonl'), jl([{ at: `${LAST}T09:30:00.000Z`, session_id: 'sess-w0', review_of_tool_use_id: 're-2', post_pass_defect: true }]));
+    run(root, writeRoutines(fx));
+    const post = currentOf(readResult(root, LAST), 'review.postPassDefect');
+    near(post.value, 200 / 3, 'old-1 and feat/twice of three branches');
+    assert.deepEqual(post.detail.byReviewedWriter, { 'sonnet/medium': { defects: 2, n: 3 } });
+  } finally { fx.cleanup(); }
 });

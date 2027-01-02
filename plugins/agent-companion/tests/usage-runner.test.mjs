@@ -646,3 +646,27 @@ test('with claude_accounts budgets a past day is divided by the budget in force 
     fx.cleanup();
   }
 });
+
+test('editing a past account budget revises that stored day, though today\'s budget is unchanged', () => {
+  const fx = makeFixture();
+  const key = 'CLAUDE_PLUGIN_OPTION_CLAUDE_ACCOUNTS';
+  const saved = process.env[key];
+  const account = (limitChanges) => JSON.stringify([{ id: 'acct-fake-aaa', label: 'first', weekResetUtc: 'Fri 16:00', weeklyLimitUnits: 2350, limitChanges }]);
+  try {
+    const root = fx.stateDir;
+    seedDays(root, FIRST, '2026-10-03');
+    const opts = { nowT: Date.parse('2026-10-04T12:00:00Z'), limitUnits: 2350 };
+    process.env[key] = account([]);
+    run(root, opts);
+    assert.equal(readResult(root, '2026-10-02').totals.limitUnits, 2350);
+    process.env[key] = account([{ from: '2026-10-02T08:00:00Z', weeklyLimitUnits: 4700 }, { from: '2026-10-03T08:00:00Z', weeklyLimitUnits: 2350 }]);
+    run(root, opts);
+    const res = readResult(root, '2026-10-02');
+    assert.equal(res.totals.limitUnits, 4700);
+    assert.match(res.revisions[res.revisions.length - 1].reason, /account budget for the day changed/);
+    assert.equal(readResult(root, FIRST).revision, 1);
+  } finally {
+    if (saved === undefined) delete process.env[key]; else process.env[key] = saved;
+    fx.cleanup();
+  }
+});

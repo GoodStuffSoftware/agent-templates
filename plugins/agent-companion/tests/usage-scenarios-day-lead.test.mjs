@@ -487,3 +487,35 @@ test('accounts: a forced re-run of one day rebuilds its checkup record; the resu
     fx.cleanup();
   }
 });
+
+test('meter.reconcile with two budgeted accounts compares the meter with the sampled account, and is a gap when that account cannot be told', () => {
+  const fx = makeFixture();
+  try {
+    const root = fx.stateDir;
+    seed(root);
+    const weeks = [
+      { id: 'acct-fake-aaa', label: 'first', start: WEEK_START, limitUnits: 2860, pctSoFar: 4, partial: false },
+      { id: 'acct-fake-bbb', label: 'second', start: WEEK_START, limitUnits: 1430, pctSoFar: 20, partial: false },
+    ];
+    writeHistory(root, [JSON.stringify({ ...JSON.parse(historyLine(LAST)), weeks })]);
+    const sample = JSON.parse(meterLine('2026-10-10T20:00:00.000Z', 18));
+    // no tag and no switch history: nothing says whose meter this is
+    writeMeter(root, [JSON.stringify(sample)]);
+    run(root);
+    const cmp = scenarioOf(readResult(root, LAST), 'meter.reconcile').comparisons[0];
+    assert.equal(cmp.status, 'gap');
+    assert.match(cmp.why, /cannot be told/);
+    // tagged, with a dated switch history so the later use can be placed too: 20% of the second week, less the late row as a
+    // share of its own 1430 units (2%), against 18
+    const sw = join(fx.dir, '.claude', 'session-sync', 'accounts', 'switch-history.json');
+    mkdirSync(dirname(sw), { recursive: true });
+    writeFileSync(sw, JSON.stringify([{ at: '2026-10-09T00:00:00.000Z', acct: 'acct-fake-bbb' }]));
+    writeMeter(root, [JSON.stringify({ ...sample, acct: 'acct-fake-bbb' })]);
+    run(root);
+    const r = currentOf(readResult(root, LAST), 'meter.reconcile');
+    assert.notEqual(r.value, null);
+    near(r.value, 0, 'gap of the sampled account');
+    assert.equal(r.detail.account, 'second');
+    near(r.detail.weekToDateAtDayEndPct, 20, 'the sampled account week');
+  } finally { fx.cleanup(); }
+});
