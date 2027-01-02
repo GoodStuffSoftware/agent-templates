@@ -24,7 +24,7 @@ try {
   if (r.action === 'pass') passthrough();
   appendLog('scope-tripwire.jsonl', { at: new Date().toISOString(), session_id: p.session_id, action: r.action, ...r.row });
   if (r.action === 'deny') {
-    try { recordDenial('scope-tripwire', p, r.reason); } catch { /* telemetry never blocks */ }
+    try { recordDenial('scope-tripwire', p, r.reason, 'deny', { rule: r.row.kind }); } catch { /* telemetry never blocks */ }
     deny(r.reason);
   }
   process.stdout.write(JSON.stringify({

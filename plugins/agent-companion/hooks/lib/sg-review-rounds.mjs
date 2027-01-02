@@ -342,7 +342,7 @@ export function leadDenyText(key) {
 }
 
 // ---- the count: written only when the spawn goes through -----------------------------------------------------------
-let pending = null; // { rows: [review-rounds rows], denial: [guard, payload, detail, outcome] | null }
+let pending = null; // { rows: [review-rounds rows], denial: [guard, payload, detail, outcome, extra] | null }
 
 // Called by allowWith (hooks/lib/sg-helpers.mjs) when the spawn is allowed: writes the counted row(s). A denied spawn never
 // gets here, so a review denied later in the hook (premium cap, warrant) does not burn the one allowance.
@@ -412,12 +412,12 @@ export function reviewRoundGuard({ isReview, isCanary, p, input, brief, subagent
     if (mode === 'warn') {
       pending = {
         rows: [{ ...base, action: 'warned', reason: violation.reason, counted: true }],
-        denial: ['review-round', p, `${violation.reason} (warn): ${input?.subagent_type || 'an agent'}`, 'warn'],
+        denial: ['review-round', p, `${violation.reason} (warn): ${input?.subagent_type || 'an agent'}`, 'warn', { rule: violation.reason }],
       };
       return { note: `agent-companion (review_round_guard: warn): ${violation.text}` };
     }
     appendLog('review-rounds.jsonl', { ...base, action: 'denied', reason: violation.reason, counted: false });
-    recordDenial('review-round', p, `${violation.reason}: ${input?.subagent_type || 'an agent'}`);
+    recordDenial('review-round', p, `${violation.reason}: ${input?.subagent_type || 'an agent'}`, 'deny', { rule: violation.reason });
     // 0.31.91: the denied attempt is a spawns.jsonl row too (no tool_use_id: nothing ran), so telemetry and the release watch see it.
     // No change_key here: it is derived from the brief, and spawns.jsonl is uploaded when telemetry is on
     // (review-rounds.jsonl keeps it, local only). Consumers that count spawns must skip denied rows.

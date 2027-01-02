@@ -3405,7 +3405,9 @@ export function appendLog(name, record) {
 // to raise. Call this BEFORE deny(), which exits the process. `outcome` is
 // 'deny' unless a guard in warn mode records that it matched and let the
 // call run ('warn': delegation_guard: warn) — still proof the guard fires.
-export function recordDenial(guard, payload, detail, outcome = 'deny') {
+// `rule` names which rule of the guard matched (the guard name when it has one rule) and `tool_use_id` ties the row to the call, so
+// a catch can be judged from the transcript; a build whose hook input has no tool_use_id writes null. `extra` adds guard fields.
+export function recordDenial(guard, payload, detail, outcome = 'deny', { rule = guard, ...extra } = {}) {
   appendLog('denials.jsonl', {
     at: new Date().toISOString(),
     session_id: String(payload?.session_id ?? ''),
@@ -3414,9 +3416,12 @@ export function recordDenial(guard, payload, detail, outcome = 'deny') {
     // can be told apart from a lead's; a lead's row carries no agent_id field at all.
     ...(callerIsSubagent(payload) ? { agent_id: String(payload.agent_id) } : {}),
     tool_name: payload?.tool_name,
+    tool_use_id: typeof payload?.tool_use_id === 'string' && payload.tool_use_id ? payload.tool_use_id : null,
     guard,
+    rule: String(rule),
     outcome,
     detail: String(detail ?? '').slice(0, 300),
+    ...extra,
   });
 }
 

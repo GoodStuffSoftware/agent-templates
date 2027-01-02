@@ -123,6 +123,8 @@ test('above the hard limit: only the handoff goes through; everything else, an A
     }
     const d = rows().filter((x) => x.action === 'deny');
     assert.equal(d.length, no.length + 1, 'every deny is one row');
+    const refusals = readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl'));
+    assert.deepEqual([...new Set(refusals.map((x) => `${x.guard} ${x.rule}`))], ['handoff-hard-limit context-limit']);
     assert.deepEqual([d[0].limit, d[0].tokens, d[0].tool, d[0].agent_id], ['hard', 155000, 'Bash', AGENT]);
   } finally { fx.cleanup(); }
 });

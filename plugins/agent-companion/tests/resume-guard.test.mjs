@@ -224,6 +224,10 @@ test('hook: past 5m TTL with a large context -> fires, names the doctrine and an
     assert.ok(res.json.systemMessage.includes('5m cache TTL'), res.json.systemMessage);
     assert.ok(res.json.systemMessage.includes('fresh ladder worker'));
     assert.ok(res.json.systemMessage.includes('~155K tokens'), res.json.systemMessage);
+    // the agent that sends the message gets the same text, and no permission decision
+    assert.equal(res.json.hookSpecificOutput.hookEventName, 'PreToolUse');
+    assert.equal(res.json.hookSpecificOutput.additionalContext, res.json.systemMessage);
+    assert.equal('permissionDecision' in res.json.hookSpecificOutput, false);
   } finally {
     cleanup();
     rmSync(root, { recursive: true, force: true });
@@ -546,6 +550,8 @@ test('hook: a fire is logged to denials.jsonl as guard resume-guard, outcome war
     assert.equal(rows.length, 1);
     assert.equal(rows[0].guard, 'resume-guard');
     assert.equal(rows[0].outcome, 'warn');
+    assert.equal(rows[0].rule, 'idle-past-ttl');
+    assert.equal(rows[0].tool_use_id, null);
     assert.equal(rows[0].tool_name, 'SendMessage');
     assert.equal(rows[0].session_id, 'sid-1');
     assert.match(rows[0].detail, /idle \d+m past 5m TTL, ~\d+K tokens/);

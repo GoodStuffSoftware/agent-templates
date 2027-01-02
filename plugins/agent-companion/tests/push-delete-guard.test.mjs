@@ -72,6 +72,25 @@ test('guard: the merged-branch clean-up form is left to the command guard only w
   assert.ok(guard('git -C C:/work/repo push origin --delete topic && echo x', () => true), 'not the whole command: denied');
 });
 
+test('guard: option values are not mistaken for a delete, and the first deleting option names the rule', () => {
+  for (const c of [
+    'git push -o d origin main',
+    'git push -odelete origin main',
+    'git push --push-option --delete origin main',
+    'git push --repo -d origin main',
+    'git push -fn origin -d topic',
+  ]) assert.equal(guard(c), null, c);
+  for (const [c, rule] of [
+    ['git push --prune --delete origin topic', '--prune'],
+    ['git push -d --mirror origin topic', '-d'],
+    ['git push --repo origin --delete topic', '--delete'],
+    ['git -C /work/repo -c a=b push origin -d topic', '-d'],
+    ['git --git-dir /work/.git push origin :topic', 'empty-source'],
+    ['git push -o ci.skip origin :topic', 'empty-source'],
+    ['M=; git push origin $M:refs/heads/topic', 'empty-variable-source'],
+  ]) assert.equal(guard(c)?.rule, rule, c);
+});
+
 const hook = (command) => runHook('hooks/poll-guard.mjs', { tool_name: 'Bash', tool_input: { command }, session_id: 's-pd' });
 
 test('hook: an empty-source push is denied, an acked one and a normal one are not', () => {

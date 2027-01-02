@@ -12,7 +12,7 @@ try {
   if (!['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(p.tool_name) || !callerIsSubagent(p)) passthrough();
   const r = checkOpusCodeEdit(p);
   if (r.action !== 'deny') passthrough();
-  try { recordDenial('opus-code-edit', p, `${r.row.role}: ${r.row.file}`); } catch { /* telemetry never blocks */ }
+  try { recordDenial('opus-code-edit', p, `${r.row.role}: ${r.row.file}`, 'deny', { rule: `role-${r.row.role}` }); } catch { /* telemetry never blocks */ }
   deny(r.reason);
 } catch { /* fail open */ }
 passthrough();

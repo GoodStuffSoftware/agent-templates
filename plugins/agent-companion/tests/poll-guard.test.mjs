@@ -511,10 +511,41 @@ test('hook: a hint is logged to denials.jsonl as guard poll-guard, outcome warn;
     assert.equal(rows[0].tool_name, 'ScheduleWakeup');
     assert.equal(rows[0].session_id, 'poll-guard-log-1');
     assert.match(rows[0].detail, /^schedule-wakeup-noop-streak: ScheduleWakeup$/);
+    assert.equal(rows[0].monitor_hash, null, 'no Monitor command to hash');
     // no history: no hint, no row
     const quiet = writeTranscript(dir, []);
     runHook('hooks/poll-guard.mjs', { session_id: 'poll-guard-log-2', tool_name: 'ScheduleWakeup', tool_input: call, transcript_path: quiet });
     assert.equal(readJsonl(file).length, 1);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('hook: Monitor warning rows carry the call id and a command hash, so a re-armed loop can be told from a new one', () => {
+  const fx = makeFixture();
+  try {
+    const watch = { description: 'watch cleanup worker', timeout_ms: 60000 };
+    const transcriptPath = writeTranscript(fx.dir, [
+      backgroundAgentLaunch('2026-01-01T00:00:00Z'),
+      assistantToolUse('Monitor', watch, '2026-01-01T00:00:05Z'),
+      assistantToolUse('Monitor', watch, '2026-01-01T00:01:05Z'),
+    ]);
+    const fire = (id, command) => runHook('hooks/poll-guard.mjs', {
+      session_id: 'poll-guard-hash', tool_name: 'Monitor', tool_use_id: id,
+      tool_input: { ...watch, command }, transcript_path: transcriptPath,
+    });
+    fire('toolu_a', 'tail -f a.log');
+    fire('toolu_b', 'tail -f a.log');
+    fire('toolu_c', 'tail -f b.log');
+    // a loop that re-checks is refused, and its row is hashed the same way
+    fire('toolu_d', SPIN);
+    const rows = readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl'));
+    assert.deepEqual(rows.map((r) => r.tool_use_id), ['toolu_a', 'toolu_b', 'toolu_c', 'toolu_d']);
+    assert.deepEqual(rows.map((r) => r.outcome), ['warn', 'warn', 'warn', 'deny']);
+    for (const r of rows) assert.match(r.monitor_hash, /^[0-9a-f]{16}$/);
+    assert.equal(rows[0].monitor_hash, rows[1].monitor_hash);
+    assert.notEqual(rows[0].monitor_hash, rows[2].monitor_hash);
+    assert.equal(JSON.stringify(rows).includes('a.log'), false, 'the command is not stored');
   } finally {
     fx.cleanup();
   }
