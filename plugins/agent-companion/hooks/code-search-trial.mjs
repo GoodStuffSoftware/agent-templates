@@ -52,6 +52,7 @@ export async function handle(p, event = 'post', deps = {}) {
       names, names_matched: [], eligible, in_comparison: eligible,
       index_state: null, index_hits: 0, index_paths: [], index_paths_total: 0, grep_paths: own.paths, grep_paths_total: own.total,
       would_serve: false, would_reason: eligible ? 'error' : got.reason, served: false, added_chars: 0, added_ms: 0, lookup_ms: null,
+      exact_definition: null,
     };
 
     let text = '';
@@ -62,6 +63,8 @@ export async function handle(p, event = 'post', deps = {}) {
       Object.assign(row, {
         index_state: r.index_state, lookup_ms: r.lookup_ms, index_hits: r.hits.reduce((n, x) => n + x.places.length, 0),
         index_paths: r.paths, index_paths_total: r.paths_total, names_matched: r.hits.map((x) => x.name),
+        // stale_file: the lookup ran and every place was dropped. Any other state but fresh: no finished lookup to judge.
+        exact_definition: r.index_state === 'fresh' || r.index_state === 'stale_file' ? r.hits.some((x) => x.places.some((y) => y.def)) : null,
       });
       // One name the index knows is enough: the text lists the names it found.
       text = r.index_state === 'fresh' ? t.answerText(r.hits) : '';

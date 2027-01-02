@@ -555,17 +555,18 @@ export function noteRepeat(sessionId, agentId, id, toolUseId, now = Date.now()) 
 
 // ---------------------------------------------------------------- the index --
 
-/** The places of one name in a search result that have a line: definitions and declaring lines first, as search() orders them. */
+/** The places of one name in a search result that have a line: definitions of exactly that name first (`def: true`), then the text
+ * matches in the order search() gave them. */
 function placesOf(name, hits) {
   const want = name.toLowerCase();
   const places = []; const seen = new Set();
-  for (const h of hits) {
-    let line = null; let kind = '';
-    if (h.type === 'def' && String(h.name).toLowerCase() === want) { line = h.start; kind = h.kind || ''; }
+  for (const h of [...hits].sort((a, b) => (b.type === 'def') - (a.type === 'def'))) { // stable: search()'s order inside each kind
+    let line = null; let kind = ''; let def = false;
+    if (h.type === 'def' && String(h.name).toLowerCase() === want) { line = h.start; kind = h.kind || ''; def = true; }
     else if (h.type === 'text' && h.line && (String(h.snippet).toLowerCase().includes(want) || String(h.snippet).length >= SNIPPET_CUT)) line = h.line;
     if (!line || seen.has(`${h.path}:${line}`)) continue;
     seen.add(`${h.path}:${line}`);
-    places.push({ path: h.path, line, kind });
+    places.push({ path: h.path, line, kind, ...(def ? { def } : {}) });
   }
   return places;
 }
@@ -574,7 +575,7 @@ function placesOf(name, hits) {
  * Ask the code index for the names, read only, in the repo at `root`. Never throws and never writes.
  * Returns { index_state, hits, paths, paths_total, lookup_ms }: index_state is 'fresh', 'stale' (head moved), 'dirty' (edits not yet
  * indexed), 'stale_file' (every place found is in a file changed since it was indexed), 'no_view', 'no_index', 'error' or 'timeout';
- * only 'fresh' carries hits ([{ name, places: [{ path, line, kind }] }], names
+ * only 'fresh' carries hits ([{ name, places: [{ path, line, kind, def? }] }], names
  * with no place left out) and paths (repo relative, the first 20; paths_total counts all).
  * `search` and `now` are test seams.
  */
@@ -631,18 +632,23 @@ export async function lookup(root, names, { deadlineMs = TRIAL_SOFT_MS, search, 
   } finally { closeQuiet(db); }
 }
 
-/** The text added next to a served search: up to 3 file:line places per name, at most ANSWER_MAX characters; '' when there is none. */
+/**
+ * The text added next to a served search: up to 3 file:line places per name, at most ANSWER_MAX characters; '' when there is none.
+ * The definitions of every name come before any text match, and once the limit has cut a definition no text match is added.
+ */
 export function answerText(results) {
-  let out = '';
-  for (const r of results ?? []) {
-    let part = '';
-    for (const p of (r.places ?? []).slice(0, PLACES_PER_NAME)) {
-      const place = `${p.path}:${p.line}${p.kind ? ` (${p.kind})` : ''}`;
-      const next = part ? `${part}, ${place}` : `${r.name}: ${place}`;
-      if ((out ? `${out}; ` : ANSWER_HEAD).length + next.length > ANSWER_MAX) break;
-      part = next;
+  let out = ''; let last = null; let defCut = false;
+  for (const defs of [true, false]) {
+    if (!defs && defCut && out) break;
+    for (const r of results ?? []) {
+      for (const p of (r.places ?? []).slice(0, PLACES_PER_NAME)) {
+        if (!!p.def !== defs) continue;
+        const place = `${p.path}:${p.line}${p.kind ? ` (${p.kind})` : ''}`;
+        const next = last === r.name ? `, ${place}` : `${out ? '; ' : ANSWER_HEAD}${r.name}: ${place}`;
+        if (out.length + next.length > ANSWER_MAX) { defCut ||= defs; break; }
+        out += next; last = r.name;
+      }
     }
-    if (part) out = out ? `${out}; ${part}` : `${ANSWER_HEAD}${part}`;
   }
   return out;
 }
