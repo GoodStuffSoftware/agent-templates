@@ -439,7 +439,7 @@ test('a worker\'s foreground repeat of a gh watch is denied, not rewritten into 
     assert.equal(denied(c.poll), true);
     assert.match(reason(c.poll), /another task is already watching this run/);
     assert.deepEqual(watchRows(dir).filter((r) => r.action === 'deny').map((r) => r.agent_id), ['w5']);
-    assert.ok(tel(dir, 'denials.jsonl').some((d) => d.guard === 'gh-watch' && d.outcome === 'deny' && !/9006/.test(d.detail)));
+    assert.ok(tel(dir, 'denials.jsonl').some((d) => d.guard === 'gh-watch' && d.outcome === 'deny' && d.rule === 'claimed-target' && !/9006/.test(d.detail)));
   } finally { cleanup(); }
 });
 

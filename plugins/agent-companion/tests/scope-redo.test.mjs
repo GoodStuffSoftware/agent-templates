@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { makeFixture, runHook, decisionOf } from './helpers.mjs';
+import { makeFixture, runHook, decisionOf, readJsonl } from './helpers.mjs';
 import { briefSketch, sketchSimilarity, briefBody, firstUserText } from '../hooks/lib/brief-match.mjs';
 import { LOOKUP_DENY_REASON, WRITER_DENY_REASON, LOOKUP_WARN_NOTE, WRITER_WARN_NOTE, WRITER_WARN_THIRD_NOTE, isNamedOrExempt, isTempFile } from '../hooks/lib/scope-tripwire.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
@@ -42,13 +42,14 @@ const LOOKUP_BRIEF = 'TYPE: research\nROLE: lookup\n\nFind out how the rate limi
 const WRITER_BRIEF = 'TYPE: bounded-feature\nROLE: writer\n\nAdd a --dry-run flag to scripts/prune.mjs and cover it in tests/prune.test.mjs. Write notes to notes/prune-dry-run.md.';
 
 test('tripwire: a lookup helper is denied at its first unrequested new file, with the approved reason', () => {
-  const { dir, cleanup } = makeFixture();
+  const { dir, stateDir, cleanup } = makeFixture();
   try {
     const r = writeFile(dir, 'a1', LOOKUP_BRIEF, join(dir, 'scripts', 'probe.mjs'));
     assert.equal(r.status, 0, r.stderr);
     assert.equal(decisionOf(r.json), 'deny');
     assert.equal(r.json.hookSpecificOutput.permissionDecisionReason, 'Your brief asks for no new files: report the proposal instead.');
     assert.equal(LOOKUP_DENY_REASON, 'Your brief asks for no new files: report the proposal instead.');
+    assert.equal(readJsonl(join(stateDir, 'telemetry', 'denials.jsonl'))[0].rule, 'lookup');
     // The same file again is still denied (a retry does not reset the count).
     assert.equal(decisionOf(writeFile(dir, 'a1', LOOKUP_BRIEF, join(dir, 'scripts', 'probe.mjs')).json), 'deny');
   } finally { cleanup(); }

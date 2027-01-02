@@ -81,7 +81,7 @@ test('(b) a worktree-isolated subagent in the main checkout is denied a tracked 
     assert.match(r.reason, /git worktree add/);
     assert.match(r.reason, /EnterWorktree/);
     assert.equal(r.reason.includes('\n'), false);
-    assert.equal(readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl')).some((x) => x.guard === 'main-checkout'), true);
+    assert.equal(readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl')).some((x) => x.guard === 'main-checkout' && typeof x.rule === 'string' && x.rule !== 'main-checkout'), true, 'the rule is the signal that marked the checkout');
   } finally { fx.cleanup(); }
 });
 

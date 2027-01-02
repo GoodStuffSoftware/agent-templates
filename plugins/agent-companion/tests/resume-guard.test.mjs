@@ -546,6 +546,8 @@ test('hook: a fire is logged to denials.jsonl as guard resume-guard, outcome war
     assert.equal(rows.length, 1);
     assert.equal(rows[0].guard, 'resume-guard');
     assert.equal(rows[0].outcome, 'warn');
+    assert.equal(rows[0].rule, 'idle-past-ttl');
+    assert.equal(rows[0].tool_use_id, null);
     assert.equal(rows[0].tool_name, 'SendMessage');
     assert.equal(rows[0].session_id, 'sid-1');
     assert.match(rows[0].detail, /idle \d+m past 5m TTL, ~\d+K tokens/);

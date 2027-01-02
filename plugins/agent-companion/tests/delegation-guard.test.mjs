@@ -132,7 +132,8 @@ test('block: a real main-thread payload is counted and the call reaching the thr
     assert.equal(r.decision, 'deny');
     assert.match(r.reason, /threshold is 4/);
     assert.match(r.reason, /Edit call was NOT run/);
-    assert.deepEqual(h.denials().map((d) => [d.guard, d.outcome, d.tool_name]), [['delegation', 'deny', 'Edit']]);
+    assert.deepEqual(h.denials().map((d) => [d.guard, d.rule, d.outcome, d.tool_name]), [['delegation', 'delegation', 'deny', 'Edit']]);
+    assert.match(h.denials()[0].tool_use_id, /^toolu_/);
     assert.equal(h.streaks()[h.SID].fired, 1);
   } finally { h.cleanup(); }
 });

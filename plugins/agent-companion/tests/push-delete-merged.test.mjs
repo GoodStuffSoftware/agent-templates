@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { realTmpdir } from './helpers.mjs';
-import { pushDeleteGuard } from '../hooks/lib/push-delete-guard.mjs';
+import { realTmpdir, makeFixture, runHook, readJsonl } from './helpers.mjs';
+import { pushDeleteGuard, deletedTipMerged } from '../hooks/lib/push-delete-guard.mjs';
 
 const root = mkdtempSync(join(realTmpdir(), `ac-pdm-${process.pid}-`));
 process.on('exit', () => { try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
@@ -139,6 +139,41 @@ test('must refuse: --mirror and --prune', () => {
 
 test('must refuse: delete of a backup/* ref holding unique commits', () => {
   assert.equal(refused('git push origin --delete backup/unmerged-old'), true);
+});
+
+test('tip_merged: true when every deleted tip is in the default branch, false when one is not, null when unknown', () => {
+  for (const [c, want] of [
+    ['git push origin --delete merged', true],
+    ['git push origin :merged', true],
+    ['git push origin -d merged merged-two 2>&1 | tail -2', true],
+    [`git -C ${fwd(work)} push origin +:refs/heads/merged`, true],
+    ['git push origin --delete unmerged', false],
+    ['git push origin --delete merged unmerged', false],
+    ['git push origin :unmerged', false],
+    ['git push origin --delete no-such-branch', null],
+    ['git push origin --delete v1', null],
+    ['git push origin --delete refs/tags/v1', null],
+    ['git push origin --delete main', null],
+    ['git push origin --delete "$B"', null],
+    ['git push --prune origin', null],
+    ['git push --mirror origin', null],
+    [`bash -c 'git push origin :merged'`, null],
+    ['git status', null],
+  ]) assert.equal(deletedTipMerged(c, work), want, c);
+  assert.equal(deletedTipMerged('git push origin :merged', null), null, 'no cwd');
+  assert.equal(deletedTipMerged('git push origin :merged', root), null, 'not a repository');
+});
+
+test('tip_merged is written on the refusal row', () => {
+  for (const [command, want] of [['git push origin :merged', true], ['git push origin :unmerged', false]]) {
+    const fx = makeFixture();
+    try {
+      runHook('hooks/poll-guard.mjs', { session_id: 's-pdm', tool_name: 'Bash', tool_input: { command }, cwd: work, tool_use_id: 'toolu_p' });
+      const [row] = readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl'));
+      assert.equal(row.tip_merged, want, command);
+      assert.equal(row.tool_use_id, 'toolu_p');
+    } finally { fx.cleanup(); }
+  }
 });
 
 test('must refuse: a push url that differs from the fetch url, and a mergeTarget branch', () => {
