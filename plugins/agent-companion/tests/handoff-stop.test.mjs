@@ -459,3 +459,16 @@ test('0.36.24 past the hard limit: a PowerShell command with curly quotes is den
     assert.equal(denied(w.call('PowerShell', { command: "git commit -m 'wip'" })), false);
   } finally { fx.cleanup(); }
 });
+
+test('a shell edit of the ordered file is refused, naming the file and Write or Edit', () => {
+  const fx = makeFixture();
+  try {
+    const w = worker(fx, (dir) => `TYPE: bounded-feature\nROLE: writer\nRead ${dir}/Widget-setup-state.md first.\nAppend a "Stage B" section to ${dir}/Widget-setup-state.md.`);
+    const del = `${w.dir}/Widget-setup-state.md`;
+    const r = w.call('Bash', { command: `python -c "open('${del}','a').write('x')"` });
+    assert.equal(denied(r), true);
+    assert.ok(reason(r).includes(del), reason(r));
+    assert.match(reason(r), /Write or Edit works on it/);
+    assert.equal(denied(w.call('Edit', { file_path: del })), false);
+  } finally { fx.cleanup(); }
+});
